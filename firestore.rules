@@ -1,0 +1,2722 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core Primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.matches('^[a-zA-Z0-9_\\-]{1,128}$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOwnerEmail() {
+      return isSignedIn()
+        && request.auth.token.email is string
+        && request.auth.token.email.lower() == 'am0502881@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
+
+    function teacherData() {
+      return get(/databases/$(database)/documents/teachers/$(request.auth.uid)).data;
+    }
+
+    function isActiveAssistantDoc() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && exists(/databases/$(database)/documents/teachers/$(request.auth.uid))
+        && teacherData().active == true;
+    }
+
+    function isTeacher() {
+      return isOwnerEmail() || isActiveAssistantDoc();
+    }
+
+    function hasAnyTeacherPerm(perms) {
+      return isOwnerEmail() || (
+        isActiveAssistantDoc()
+        && ('permissions' in teacherData())
+        && teacherData().permissions is list
+        && teacherData().permissions.hasAny(perms)
+      );
+    }
+
+    function hasTeacherPermission(perm) {
+      return isOwnerEmail() || (
+        isActiveAssistantDoc()
+        && ('permissions' in teacherData())
+        && teacherData().permissions is list
+        && (perm in teacherData().permissions)
+      );
+    }
+
+    function diplomaMemberData() {
+      return get(/databases/$(database)/documents/diplomaMembers/$(request.auth.uid)).data;
+    }
+
+    function isActiveDiplomaMemberDoc() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && exists(/databases/$(database)/documents/diplomaMembers/$(request.auth.uid))
+        && diplomaMemberData().active == true;
+    }
+
+    function isDiplomaMember() {
+      return isOwnerEmail() || isActiveDiplomaMemberDoc();
+    }
+
+    function memberHasUnscopedDept() {
+      return !('departmentId' in diplomaMemberData()) || diplomaMemberData().departmentId == '';
+    }
+
+    function isDiplomaAnyAdmin() {
+      return isActiveDiplomaMemberDoc()
+        && diplomaMemberData().role in ['dept_admin', 'track_admin', 'course_admin'];
+    }
+
+    function isDiplomaMaster() {
+      return isOwnerEmail() || (
+        isActiveDiplomaMemberDoc()
+        && diplomaMemberData().role in ['dept_admin', 'track_admin', 'course_admin']
+        && ('adminAccessMode' in diplomaMemberData())
+        && diplomaMemberData().adminAccessMode == 'full_diploma_director'
+      );
+    }
+
+    function isDiplomaDeptAdmin() {
+      return isDiplomaAnyAdmin();
+    }
+
+    function memberCoversDept(deptId) {
+      return diplomaMemberData().role == 'track_admin'
+        || memberHasUnscopedDept()
+        || diplomaMemberData().departmentId == deptId
+        || ('assignedDepartmentIds' in diplomaMemberData() && diplomaMemberData().assignedDepartmentIds is list && deptId in diplomaMemberData().assignedDepartmentIds);
+    }
+
+    function canAccessDiplomaDept(deptId) {
+      return isDiplomaMaster() || (
+        isActiveDiplomaMemberDoc() && (
+          deptId == 'dept_general'
+          || deptId == 'shared'
+          || memberCoversDept(deptId)
+        )
+      );
+    }
+
+    function isDiplomaDeptAdminOf(deptId) {
+      return isDiplomaMaster() || (isDiplomaAnyAdmin() && memberCoversDept(deptId));
+    }
+
+    function hasDiplomaAdminAnyPerm(deptId, perms) {
+      return isDiplomaMaster() || (
+        isDiplomaAnyAdmin()
+        && memberCoversDept(deptId)
+        && (
+          !('adminPermissions' in diplomaMemberData())
+          || (diplomaMemberData().adminPermissions is list && diplomaMemberData().adminPermissions.hasAny(perms))
+        )
+      );
+    }
+
+    function hasDiplomaAdminPerm(deptId, perm) {
+      return hasDiplomaAdminAnyPerm(deptId, [perm]);
+    }
+
+    function canListDiplomaDeptDoc() {
+      return isDiplomaMaster() || (isDiplomaMember() && (memberHasUnscopedDept() || resource.data.departmentId == 'dept_general' || resource.data.departmentId == diplomaMemberData().departmentId));
+    }
+
+    function canGetDiplomaDeptDoc() {
+      return isDiplomaMaster() || (isDiplomaMember() && canAccessDiplomaDept(existing().departmentId));
+    }
+
+    function hasDiplomaCourseAdminAnyPerm(courseId, perms) {
+      return isDiplomaMaster() || (
+        isDiplomaAnyAdmin()
+        && (
+          diplomaMemberData().role in ['track_admin', 'dept_admin']
+          || ('assignedCourseIds' in diplomaMemberData() && diplomaMemberData().assignedCourseIds is list && courseId in diplomaMemberData().assignedCourseIds)
+        )
+        && (
+          !('adminPermissions' in diplomaMemberData())
+          || (diplomaMemberData().adminPermissions is list && diplomaMemberData().adminPermissions.hasAny(perms))
+        )
+      );
+    }
+
+    function hasDiplomaCourseAdminPerm(courseId, perm) {
+      return hasDiplomaCourseAdminAnyPerm(courseId, [perm]);
+    }
+
+    function hasGlobalDiplomaPerm(perm) {
+      return isDiplomaMaster() || (
+        isDiplomaAnyAdmin()
+        && (!('adminPermissions' in diplomaMemberData())
+          || (diplomaMemberData().adminPermissions is list && perm in diplomaMemberData().adminPermissions))
+      );
+    }
+
+    function hasUserLink() {
+      return isSignedIn() && exists(/databases/$(database)/documents/userLinks/$(request.auth.uid));
+    }
+
+    function userLinkData() {
+      return get(/databases/$(database)/documents/userLinks/$(request.auth.uid)).data;
+    }
+
+    function isLinkedStudent(studentId) {
+      return hasUserLink()
+        && userLinkData().role == 'student'
+        && userLinkData().studentId == studentId;
+    }
+
+    function isLinkedParentOf(studentId) {
+      return hasUserLink()
+        && userLinkData().role == 'parent'
+        && (userLinkData().studentId == studentId || studentId in userLinkData().studentIds);
+    }
+
+    // Validation Helpers
+    function isValidTeacher(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'active', 'createdAt'])
+        && data.keys().hasOnly([
+          'uid', 'email', 'displayName', 'role', 'active', 'createdAt', 'permissions',
+          'scopedStages', 'scopedDivisionIds', 'scopedSubjects', 'allowDiplomaAccess'
+        ])
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.email is string && data.email.size() <= 200
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 150
+        && data.role in ['owner', 'assistant']
+        && data.active is bool
+        && (!('permissions' in data) || (data.permissions is list && data.permissions.size() <= 20))
+        && (!('scopedStages' in data) || (data.scopedStages is list && data.scopedStages.size() <= 20))
+        && (!('scopedDivisionIds' in data) || (data.scopedDivisionIds is list && data.scopedDivisionIds.size() <= 30))
+        && (!('scopedSubjects' in data) || (data.scopedSubjects is list && data.scopedSubjects.size() <= 30))
+        && (!('allowDiplomaAccess' in data) || data.allowDiplomaAccess is bool)
+        && data.createdAt is string && data.createdAt.size() <= 40;
+    }
+
+    function isValidUserLink(data) {
+      return data.keys().hasAll(['uid', 'role', 'studentId', 'inviteHash', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'role', 'studentId', 'studentIds', 'parentPhone', 'inviteHash', 'createdAt'])
+        && data.uid is string && data.uid == request.auth.uid && data.uid.size() <= 128
+        && data.role in ['student', 'parent']
+        && data.studentId is string && data.studentId.size() >= 1 && data.studentId.size() <= 128
+        && data.inviteHash is string && data.inviteHash.size() >= 32 && data.inviteHash.size() <= 128
+        && data.createdAt is string && data.createdAt.size() <= 40;
+    }
+
+    function isValidPortalInvite(data) {
+      return data.keys().hasAll(['inviteHash', 'role', 'studentId', 'used', 'createdAt'])
+        && data.keys().hasOnly(['inviteHash', 'role', 'studentId', 'studentIds', 'parentPhone', 'used', 'claimedByUid', 'createdAt'])
+        && data.inviteHash is string && data.inviteHash.size() >= 32 && data.inviteHash.size() <= 128
+        && data.role in ['student', 'parent']
+        && data.studentId is string && data.studentId.size() >= 1 && data.studentId.size() <= 128
+        && data.used is bool
+        && data.createdAt is string && data.createdAt.size() <= 40;
+    }
+
+    function isValidPreviewInvite(data) {
+      return data.keys().hasAll(['token', 'active', 'teacherName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['token', 'active', 'label', 'teacherName', 'heroTagline', 'teacherBio', 'stages', 'subjects', 'systems', 'createdAt', 'updatedAt'])
+        && data.token is string && data.token.size() >= 16 && data.token.size() <= 128
+        && data.active is bool
+        && data.teacherName is string && data.teacherName.size() >= 1 && data.teacherName.size() <= 120
+        && (!('stages' in data) || (data.stages is list && data.stages.size() <= 20))
+        && (!('subjects' in data) || (data.subjects is list && data.subjects.size() <= 30))
+        && (!('systems' in data) || (data.systems is list && data.systems.size() <= 20))
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidPlatformInvite(data) {
+      return data.keys().hasAll(['inviteId', 'inviteType', 'active', 'label', 'maxUses', 'usedCount', 'teacherName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'inviteId', 'inviteType', 'active', 'label', 'recipientName', 'maxUses', 'usedCount',
+          'expiresAt', 'lastOpenedAt', 'teacherName', 'heroTagline', 'teacherBio', 'stages',
+          'subjects', 'systems', 'preselectedStage', 'preselectedGrade', 'preselectedSubject',
+          'diplomaInviteCode', 'usageLogs', 'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.inviteId is string && data.inviteId.size() >= 16 && data.inviteId.size() <= 128
+        && data.inviteType in ['showcase', 'student_register', 'diploma_join']
+        && data.active is bool
+        && data.label is string && data.label.size() >= 1 && data.label.size() <= 160
+        && data.maxUses is number && data.maxUses >= 0 && data.maxUses <= 10000
+        && data.usedCount is number && data.usedCount >= 0 && data.usedCount <= 1000000
+        && data.teacherName is string && data.teacherName.size() >= 1 && data.teacherName.size() <= 120
+        && (!('stages' in data) || (data.stages is list && data.stages.size() <= 20))
+        && (!('subjects' in data) || (data.subjects is list && data.subjects.size() <= 30))
+        && (!('systems' in data) || (data.systems is list && data.systems.size() <= 20))
+        && (!('usageLogs' in data) || (data.usageLogs is list && data.usageLogs.size() <= 40))
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidGroup(data) {
+      return data.keys().hasAll(['id', 'name', 'stage', 'grade', 'system', 'subject', 'monthlyFee', 'status', 'createdAt'])
+        && data.keys().hasOnly(['id', 'name', 'stage', 'grade', 'system', 'subject', 'monthlyFee', 'scheduleSummary', 'color', 'status', 'createdAt'])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 160
+        && data.stage is string && data.stage.size() >= 1 && data.stage.size() <= 80
+        && data.grade is string && data.grade.size() >= 1 && data.grade.size() <= 80
+        && data.system is string && data.system.size() >= 1 && data.system.size() <= 80
+        && data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 80
+        && data.monthlyFee is number && data.monthlyFee >= 0
+        && data.status in ['active', 'paused']
+        && data.createdAt is string && data.createdAt.size() <= 40;
+    }
+
+    function isValidStudent(data) {
+      return data.keys().hasAll(['id', 'fullName', 'parentName', 'parentPhone', 'stage', 'grade', 'system', 'subjects', 'groupIds', 'enrolledAt', 'isArchived', 'createdAt'])
+        && data.keys().hasOnly(['id', 'fullName', 'studentPhone', 'parentName', 'parentPhone', 'stage', 'grade', 'system', 'subjects', 'groupIds', 'monthlyFee', 'enrolledAt', 'notes', 'followUpPlan', 'studentCode', 'parentCode', 'isArchived', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 160
+        && data.parentName is string && data.parentName.size() >= 2 && data.parentName.size() <= 160
+        && data.parentPhone is string && data.parentPhone.size() <= 30
+        && data.stage is string && data.stage.size() <= 80
+        && data.grade is string && data.grade.size() <= 80
+        && data.system is string && data.system.size() <= 80
+        && data.subjects is list && data.subjects.size() <= 15
+        && data.groupIds is list && data.groupIds.size() <= 15
+        && data.isArchived is bool
+        && data.createdAt is string && data.createdAt.size() <= 40;
+    }
+
+    function isValidStudentSelfEnrollUpdate(data) {
+      return data.id == existing().id
+        && data.fullName == existing().fullName
+        && data.parentName == existing().parentName
+        && data.parentPhone == existing().parentPhone
+        && data.stage == existing().stage
+        && data.grade == existing().grade
+        && data.system == existing().system
+        && data.enrolledAt == existing().enrolledAt
+        && data.isArchived == false
+        && existing().isArchived == false
+        && data.createdAt == existing().createdAt
+        && data.subjects is list && data.subjects.size() >= 1 && data.subjects.size() <= 15 && data.subjects[0] is string
+        && data.groupIds is list && data.groupIds.size() >= 1 && data.groupIds.size() <= 15 && data.groupIds[0] is string
+        && data.monthlyFee is number && data.monthlyFee >= 0 && data.monthlyFee <= 50000
+        && data.updatedAt is string && data.updatedAt.size() >= 1 && data.updatedAt.size() <= 40
+        && data.diff(existing()).affectedKeys().hasOnly(['subjects', 'groupIds', 'monthlyFee', 'updatedAt']);
+    }
+
+    function isValidStudentPortalSelfEnrollUpdate(data, studentId) {
+      return data.keys().hasAll(['studentId', 'fullName', 'updatedAt'])
+        && data.keys().hasOnly([
+          'studentId', 'fullName', 'stage', 'grade', 'system', 'subjects', 'groupIds',
+          'monthlyFee', 'totalPaid', 'attendanceSummary', 'evaluationsSummary',
+          'paymentsSummary', 'examResultsSummary', 'lessonMastery', 'skillMastery',
+          'followUpPlan', 'teacherFeedback', 'updatedAt'
+        ])
+        && data.studentId == studentId
+        && data.studentId == existing().studentId
+        && data.fullName == existing().fullName
+        && data.subjects is list && data.subjects.size() >= 1 && data.subjects.size() <= 15 && data.subjects[0] is string
+        && data.groupIds is list && data.groupIds.size() >= 1 && data.groupIds.size() <= 15 && data.groupIds[0] is string
+        && data.monthlyFee is number && data.monthlyFee >= 0 && data.monthlyFee <= 50000
+        && data.updatedAt is string && data.updatedAt.size() >= 1 && data.updatedAt.size() <= 40
+        && data.diff(existing()).affectedKeys().hasOnly(['subjects', 'groupIds', 'monthlyFee', 'updatedAt']);
+    }
+
+    function isValidExam(data) {
+      return data.keys().hasAll(['id', 'title', 'grade', 'subject', 'totalMarks', 'durationMinutes', 'questions', 'published', 'createdAt'])
+        && data.keys().hasOnly([
+          'id', 'title', 'examCategory', 'examPurpose', 'stage', 'grade', 'system', 'subject', 'unit', 'lesson',
+          'totalMarks', 'durationMinutes', 'questionCount', 'questions', 'targetGroupIds',
+          'targetStudentIds', 'startAt', 'endAt', 'maxAttempts', 'showResultsAfterSubmit',
+          'showAnswersToStudents', 'published', 'sealedKey', 'instructions', 'createdAt', 'updatedAt',
+          'variantLabel', 'blueprint', 'paperDesign', 'versions', 'shuffleQuestions', 'antiCheat',
+          'unlockRule', 'linkedVideoId', 'linkedWhiteboardId', 'versionNumber', 'revisionHistory'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 220
+        && data.totalMarks is number && data.totalMarks > 0
+        && data.durationMinutes is number && data.durationMinutes > 0
+        && data.questions is list && data.questions.size() <= 250
+        && data.published is bool
+        && (!('unlockRule' in data) || data.unlockRule is map)
+        && (!('linkedVideoId' in data) || (data.linkedVideoId is string && data.linkedVideoId.size() <= 128))
+        && (!('linkedWhiteboardId' in data) || (data.linkedWhiteboardId is string && data.linkedWhiteboardId.size() <= 128))
+        && (!('versionNumber' in data) || (data.versionNumber is number && data.versionNumber >= 1 && data.versionNumber <= 5000))
+        && (!('revisionHistory' in data) || (data.revisionHistory is list && data.revisionHistory.size() <= 15))
+        && data.createdAt is string && data.createdAt.size() <= 40;
+    }
+
+    function isValidAttemptCreate(data) {
+      return data.keys().hasAll(['id', 'examId', 'studentId', 'studentUid', 'attemptNumber', 'status', 'startedAt'])
+        && data.keys().hasOnly([
+          'id', 'examId', 'examTitle', 'studentId', 'studentName', 'studentUid',
+          'attemptNumber', 'status', 'answers', 'maxScore', 'startedAt', 'serverStartedMs'
+        ])
+        && data.studentUid == request.auth.uid
+        && data.status == 'in_progress'
+        && data.attemptNumber is number && data.attemptNumber >= 1 && data.attemptNumber <= 10
+        && data.startedAt is string && data.startedAt.size() <= 40
+        && data.serverStartedMs == request.time.toMillis();
+    }
+
+    function isValidAttemptStudentUpdate(data) {
+      return data.keys().hasAll(['id', 'examId', 'studentId', 'studentUid', 'attemptNumber', 'status', 'startedAt'])
+        && data.keys().hasOnly([
+          'id', 'examId', 'examTitle', 'studentId', 'studentName', 'studentUid',
+          'attemptNumber', 'status', 'answers', 'objectiveScore', 'essayScore',
+          'totalScore', 'maxScore', 'gradingReceipt', 'questionBreakdown', 'aiEssayFeedback',
+          'teacherFeedback', 'tabSwitchCount', 'startedAt', 'serverStartedMs', 'submittedAt'
+        ])
+        && data.studentUid == existing().studentUid
+        && data.examId == existing().examId
+        && data.studentId == existing().studentId
+        && data.attemptNumber == existing().attemptNumber
+        && data.startedAt == existing().startedAt
+        && existing().status == 'in_progress'
+        && data.status in ['in_progress', 'submitted'];
+    }
+
+    function isValidHomeworkCreate(data) {
+      return data.keys().hasAll(['id', 'studentId', 'studentUid', 'title', 'status', 'createdAt'])
+        && data.keys().hasOnly([
+          'id', 'studentId', 'studentName', 'studentUid', 'grade', 'subject',
+          'title', 'notes', 'imageDataUrl', 'textAnswer', 'status', 'createdAt'
+        ])
+        && data.studentUid == request.auth.uid
+        && isLinkedStudent(data.studentId)
+        && data.status == 'submitted'
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && data.createdAt is string && data.createdAt.size() <= 40;
+    }
+
+    function isValidExpense(data) {
+      return data.keys().hasAll(['id', 'title', 'category', 'amount', 'date', 'monthKey', 'createdAt'])
+        && data.keys().hasOnly(['id', 'title', 'category', 'amount', 'date', 'monthKey', 'notes', 'createdAt'])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && data.amount is number && data.amount >= 0
+        && data.createdAt is string && data.createdAt.size() <= 40;
+    }
+
+    function isValidJoinRequestCreate(data) {
+      return data.keys().hasAll(['id', 'uid', 'studentName', 'parentName', 'parentPhone', 'grade', 'subject', 'status', 'createdAt'])
+        && data.keys().hasOnly([
+          'id', 'uid', 'studentName', 'studentPhone', 'parentName', 'parentPhone',
+          'stage', 'grade', 'system', 'subject', 'subjects', 'preferredGroupId',
+          'diplomaDepartmentId', 'diplomaDepartmentName', 'notes', 'status', 'createdAt'
+        ])
+        && data.uid == request.auth.uid
+        && data.status == 'pending'
+        && data.studentName is string && data.studentName.size() >= 2 && data.studentName.size() <= 160
+        && (!('studentPhone' in data) || (data.studentPhone is string && data.studentPhone.size() <= 30))
+        && (!('subjects' in data) || (data.subjects is list && data.subjects.size() <= 15))
+        && (!('diplomaDepartmentId' in data) || (data.diplomaDepartmentId is string && data.diplomaDepartmentId.size() <= 128))
+        && (!('diplomaDepartmentName' in data) || (data.diplomaDepartmentName is string && data.diplomaDepartmentName.size() <= 140))
+        && data.parentName is string && data.parentName.size() >= 2 && data.parentName.size() <= 160
+        && data.parentPhone is string && data.parentPhone.size() >= 6 && data.parentPhone.size() <= 30
+        && data.createdAt is string && data.createdAt.size() <= 40;
+    }
+
+    function isValidPracticeSessionCreate(data) {
+      return data.keys().hasAll(['id', 'studentId', 'studentUid', 'subject', 'grade', 'totalQuestions', 'correctCount', 'scorePct', 'createdAt'])
+        && data.keys().hasOnly([
+          'id', 'studentId', 'studentUid', 'subject', 'grade', 'lesson', 'unit', 'skill',
+          'difficultyReached', 'totalQuestions', 'correctCount', 'scorePct', 'answeredQuestionIds',
+          'pointsEarned', 'mode', 'createdAt'
+        ])
+        && data.studentUid == request.auth.uid
+        && isLinkedStudent(data.studentId)
+        && data.totalQuestions is number && data.totalQuestions >= 1 && data.totalQuestions <= 100
+        && data.correctCount is number && data.correctCount >= 0
+        && data.scorePct is number && data.scorePct >= 0 && data.scorePct <= 100
+        && data.createdAt is string && data.createdAt.size() <= 40;
+    }
+
+    function isValidAchievementWrite(data, studentId) {
+      return data.keys().hasAll(['studentId', 'points', 'updatedAt'])
+        && data.keys().hasOnly([
+          'studentId', 'points', 'weeklyGoalSessions', 'weeklyCompletedSessions', 'streakDays',
+          'earnedBadges', 'certificates', 'savedLibraryIds', 'completedActivityIds', 'recentRewards', 'updatedAt'
+        ])
+        && data.studentId == studentId
+        && data.points is number && data.points >= 0
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidPointReward(data) {
+      return data.keys().hasAll(['id', 'studentId', 'studentName', 'points', 'reason', 'reasonLabel', 'createdAt'])
+        && data.keys().hasOnly([
+          'id', 'studentId', 'studentName', 'groupId', 'groupName',
+          'points', 'reason', 'reasonLabel', 'sourceId', 'notes', 'createdAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.studentId is string && data.studentId.size() >= 1 && data.studentId.size() <= 128
+        && data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 160
+        && data.points is number && data.points >= 1 && data.points <= 1000
+        && data.reason in ['early_attendance', 'full_exam_score', 'homework_excellence', 'participation', 'custom']
+        && data.reasonLabel is string && data.reasonLabel.size() >= 1 && data.reasonLabel.size() <= 200
+        && data.createdAt is string && data.createdAt.size() <= 40;
+    }
+
+    function isValidGroupLeaderboard(data) {
+      return data.keys().hasAll(['groupId', 'groupName', 'studentCount', 'totalPoints', 'averagePoints', 'updatedAt'])
+        && data.keys().hasOnly([
+          'groupId', 'groupName', 'stage', 'grade', 'subject', 'color',
+          'studentCount', 'totalPoints', 'averagePoints', 'earlyAttendanceCount', 'fullScoreCount', 'updatedAt'
+        ])
+        && data.groupId is string && data.groupId.size() >= 1 && data.groupId.size() <= 128
+        && data.groupName is string && data.groupName.size() >= 1 && data.groupName.size() <= 160
+        && data.studentCount is number && data.studentCount >= 0
+        && data.totalPoints is number && data.totalPoints >= 0
+        && data.averagePoints is number && data.averagePoints >= 0
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidRewardStoreItem(data) {
+      return data.keys().hasAll(['id', 'title', 'pointsCost', 'category', 'stock', 'active', 'createdAt'])
+        && data.keys().hasOnly(['id', 'title', 'description', 'pointsCost', 'category', 'stock', 'active', 'createdAt'])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && data.pointsCost is number && data.pointsCost >= 1 && data.pointsCost <= 5000
+        && data.category in ['certificate', 'booklet', 'discount', 'privilege', 'gift']
+        && data.stock is number && data.stock >= 0
+        && data.active is bool
+        && data.createdAt is string && data.createdAt.size() <= 40;
+    }
+
+    function isValidRewardRedemptionCreate(data) {
+      return data.keys().hasAll(['id', 'itemId', 'itemTitle', 'pointsCost', 'studentId', 'studentName', 'studentUid', 'status', 'createdAt'])
+        && data.keys().hasOnly([
+          'id', 'itemId', 'itemTitle', 'pointsCost', 'studentId', 'studentName', 'studentUid',
+          'status', 'teacherNote', 'createdAt', 'resolvedAt'
+        ])
+        && data.studentUid == request.auth.uid
+        && isLinkedStudent(data.studentId)
+        && data.status == 'pending'
+        && data.pointsCost is number && data.pointsCost >= 1 && data.pointsCost <= 5000
+        && data.createdAt is string && data.createdAt.size() <= 40;
+    }
+
+    function isValidMakeupRequestCreate(data) {
+      return data.keys().hasAll(['id', 'studentId', 'studentName', 'studentUid', 'grade', 'subject', 'missedDate', 'targetGroupId', 'targetGroupName', 'status', 'createdAt'])
+        && data.keys().hasOnly([
+          'id', 'studentId', 'studentName', 'studentUid', 'grade', 'subject', 'missedDate',
+          'targetGroupId', 'targetGroupName', 'targetSlotSummary', 'reason', 'status', 'createdAt'
+        ])
+        && data.studentUid == request.auth.uid
+        && isLinkedStudent(data.studentId)
+        && data.status == 'pending'
+        && data.createdAt is string && data.createdAt.size() <= 40;
+    }
+
+    function isValidStudentQuestionCreate(data) {
+      return data.keys().hasAll(['id', 'studentId', 'studentName', 'studentUid', 'grade', 'subject', 'questionText', 'status', 'createdAt'])
+        && data.keys().hasOnly([
+          'id', 'studentId', 'studentName', 'studentUid', 'grade', 'subject', 'lesson',
+          'questionText', 'imageDataUrl', 'status', 'teacherAnswer', 'answeredAt', 'convertedToBank', 'createdAt'
+        ])
+        && data.studentUid == request.auth.uid
+        && isLinkedStudent(data.studentId)
+        && data.status == 'open'
+        && data.questionText is string && data.questionText.size() >= 3 && data.questionText.size() <= 3000
+        && data.createdAt is string && data.createdAt.size() <= 40;
+    }
+
+    function isValidDiplomaTrack(data) {
+      return data.keys().hasAll(['id', 'name', 'code', 'sortOrder', 'active', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'name', 'code', 'description', 'icon', 'color', 'sortOrder', 'active', 'archived', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 160
+        && data.code is string && data.code.size() >= 1 && data.code.size() <= 64
+        && (!('description' in data) || (data.description is string && data.description.size() <= 600))
+        && (!('icon' in data) || (data.icon is string && data.icon.size() <= 32))
+        && (!('color' in data) || (data.color is string && data.color.size() <= 32))
+        && data.sortOrder is number && data.sortOrder >= 0 && data.sortOrder <= 1000
+        && data.active is bool
+        && (!('archived' in data) || data.archived is bool)
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidDiplomaCohort(data) {
+      return data.keys().hasAll(['id', 'name', 'academicYear', 'trackIds', 'active', 'sortOrder', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'name', 'academicYear', 'description', 'trackIds', 'active', 'archived', 'sortOrder', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 160
+        && data.academicYear is string && data.academicYear.size() >= 2 && data.academicYear.size() <= 60
+        && (!('description' in data) || (data.description is string && data.description.size() <= 500))
+        && data.trackIds is list && data.trackIds.size() <= 50
+        && data.active is bool
+        && (!('archived' in data) || data.archived is bool)
+        && data.sortOrder is number && data.sortOrder >= 0 && data.sortOrder <= 1000
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidDiplomaDepartment(data) {
+      return data.keys().hasAll(['id', 'name', 'courses', 'active', 'sortOrder', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'name', 'description', 'courses', 'color', 'icon', 'trackId', 'trackName',
+          'cohortIds', 'adminUids', 'isShared', 'archived', 'active', 'sortOrder', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 140
+        && (!('description' in data) || (data.description is string && data.description.size() <= 500))
+        && data.courses is list && data.courses.size() <= 80 && (data.courses.size() == 0 || data.courses[0] is string)
+        && (!('color' in data) || (data.color is string && data.color.size() <= 32))
+        && (!('icon' in data) || (data.icon is string && data.icon.size() <= 32))
+        && (!('trackId' in data) || (data.trackId is string && data.trackId.size() <= 128))
+        && (!('trackName' in data) || (data.trackName is string && data.trackName.size() <= 160))
+        && (!('cohortIds' in data) || (data.cohortIds is list && data.cohortIds.size() <= 50))
+        && (!('adminUids' in data) || (data.adminUids is list && data.adminUids.size() <= 30))
+        && (!('isShared' in data) || data.isShared is bool)
+        && (!('archived' in data) || data.archived is bool)
+        && data.active is bool
+        && data.sortOrder is number && data.sortOrder >= 0 && data.sortOrder <= 1000
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidDiplomaCourse(data) {
+      return data.keys().hasAll(['id', 'name', 'courseType', 'isShared', 'trackIds', 'departmentIds', 'cohortIds', 'sortOrder', 'published', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'name', 'description', 'icon', 'accentColor', 'imageUrl', 'courseType', 'isShared',
+          'trackIds', 'departmentIds', 'cohortIds', 'adminUid', 'adminName',
+          'sortOrder', 'published', 'archived', 'librarySections', 'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 180
+        && (!('description' in data) || (data.description is string && data.description.size() <= 1000))
+        && (!('icon' in data) || (data.icon is string && data.icon.size() <= 32))
+        && (!('accentColor' in data) || (data.accentColor is string && data.accentColor.size() <= 32))
+        && (!('imageUrl' in data) || (data.imageUrl is string && data.imageUrl.size() <= 1000))
+        && data.courseType in ['shared_core', 'theoretical', 'practical', 'methodology', 'specialization_core']
+        && data.isShared is bool
+        && data.trackIds is list && data.trackIds.size() <= 50
+        && data.departmentIds is list && data.departmentIds.size() <= 50
+        && data.cohortIds is list && data.cohortIds.size() <= 50
+        && (!('adminUid' in data) || (data.adminUid is string && data.adminUid.size() <= 128))
+        && (!('adminName' in data) || (data.adminName is string && data.adminName.size() <= 150))
+        && data.sortOrder is number && data.sortOrder >= 0 && data.sortOrder <= 1000
+        && data.published is bool
+        && (!('archived' in data) || data.archived is bool)
+        && (!('librarySections' in data) || (data.librarySections is list && data.librarySections.size() <= 40))
+        && (!('createdByUid' in data) || (data.createdByUid is string && data.createdByUid.size() <= 128))
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidDiplomaUnit(data) {
+      return data.keys().hasAll(['id', 'courseId', 'title', 'sortOrder', 'approvalStatus', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'courseId', 'title', 'description', 'sortOrder', 'approvalStatus',
+          'createdByUid', 'createdByName', 'approvedByUid', 'approvedByName', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.courseId is string && data.courseId.size() >= 1 && data.courseId.size() <= 128
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 220
+        && (!('description' in data) || (data.description is string && data.description.size() <= 1000))
+        && data.sortOrder is number && data.sortOrder >= 0 && data.sortOrder <= 1000
+        && data.approvalStatus in ['draft', 'pending_review', 'approved', 'archived']
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidDiplomaLesson(data) {
+      return data.keys().hasAll(['id', 'courseId', 'unitId', 'title', 'sortOrder', 'approvalStatus', 'explanation', 'videoLinks', 'attachments', 'linkedTaskIds', 'linkedExamIds', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'courseId', 'unitId', 'title', 'sortOrder', 'approvalStatus', 'explanation',
+          'summary', 'activitiesText', 'exercisesText', 'videoLinks', 'attachments',
+          'linkedTaskIds', 'linkedExamIds', 'createdByUid', 'createdByName',
+          'approvedByUid', 'approvedByName', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.courseId is string && data.courseId.size() >= 1 && data.courseId.size() <= 128
+        && data.unitId is string && data.unitId.size() >= 1 && data.unitId.size() <= 128
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 220
+        && data.sortOrder is number && data.sortOrder >= 0 && data.sortOrder <= 1000
+        && data.approvalStatus in ['draft', 'pending_review', 'approved', 'archived']
+        && data.explanation is string && data.explanation.size() <= 60000
+        && (!('summary' in data) || (data.summary is string && data.summary.size() <= 8000))
+        && (!('activitiesText' in data) || (data.activitiesText is string && data.activitiesText.size() <= 8000))
+        && (!('exercisesText' in data) || (data.exercisesText is string && data.exercisesText.size() <= 8000))
+        && data.videoLinks is list && data.videoLinks.size() <= 20
+        && data.attachments is list && data.attachments.size() <= 30
+        && data.linkedTaskIds is list && data.linkedTaskIds.size() <= 30
+        && data.linkedExamIds is list && data.linkedExamIds.size() <= 30
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidDiplomaSource(data) {
+      return data.keys().hasAll(['id', 'title', 'courseName', 'bookName', 'extractedText', 'focusPoints', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'title', 'trackId', 'departmentId', 'departmentName', 'courseId', 'courseName',
+          'unitId', 'lessonId', 'bookName', 'folderSection', 'lessonName',
+          'docCategory', 'resourceLink', 'fileDataUrl', 'fileMime',
+          'extractedText', 'fileName', 'summary', 'focusPoints', 'preDiplomaEssentials', 'comparisons', 'citations',
+          'approvalStatus', 'approvedForExams', 'approvedByUid', 'approvedByName',
+          'examApprovedByUid', 'examApprovedByName', 'reviewedByUid', 'reviewedByName', 'rejectionReason', 'revisionRequestedNote',
+          'createdByUid', 'createdByName', 'versionNumber', 'revisionHistory', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 220
+        && data.courseName is string && data.courseName.size() >= 1 && data.courseName.size() <= 140
+        && data.bookName is string && data.bookName.size() >= 1 && data.bookName.size() <= 200
+        && (!('docCategory' in data) || data.docCategory in ['pdf_memo', 'revision', 'lecture_notes', 'book', 'summary', 'presentation', 'drill', 'past_paper', 'question_bank_file'])
+        && (!('fileDataUrl' in data) || (data.fileDataUrl is string && data.fileDataUrl.size() <= 650000))
+        && data.extractedText is string && data.extractedText.size() <= 250000
+        && data.focusPoints is list && data.focusPoints.size() <= 100
+        && (!('preDiplomaEssentials' in data) || (data.preDiplomaEssentials is list && data.preDiplomaEssentials.size() <= 60))
+        && (!('comparisons' in data) || (data.comparisons is list && data.comparisons.size() <= 40))
+        && (!('citations' in data) || (data.citations is list && data.citations.size() <= 20))
+        && (!('approvalStatus' in data) || data.approvalStatus in ['draft', 'pending_review', 'needs_revision', 'approved', 'rejected', 'archived'])
+        && (!('approvedForExams' in data) || data.approvedForExams is bool)
+        && (!('rejectionReason' in data) || (data.rejectionReason is string && data.rejectionReason.size() <= 600))
+        && (!('revisionRequestedNote' in data) || (data.revisionRequestedNote is string && data.revisionRequestedNote.size() <= 600))
+        && (!('versionNumber' in data) || (data.versionNumber is number && data.versionNumber >= 1 && data.versionNumber <= 5000))
+        && (!('revisionHistory' in data) || (data.revisionHistory is list && data.revisionHistory.size() <= 15))
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidDiplomaBankQuestion(data) {
+      return data.keys().hasAll(['id', 'courseName', 'questionType', 'prompt', 'difficulty', 'marks', 'approvalStatus', 'createdByUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'trackId', 'departmentId', 'courseId', 'courseName', 'unitId', 'lessonId',
+          'questionType', 'prompt', 'options', 'correctIndex', 'correctAnswer', 'acceptedAnswers',
+          'matchingPairs', 'orderingItems', 'rubric', 'explanation', 'focusTip',
+          'difficulty', 'marks', 'approvalStatus', 'createdByUid', 'createdByName', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.courseName is string && data.courseName.size() >= 1 && data.courseName.size() <= 160
+        && data.questionType in ['mcq', 'true_false', 'fill_blank', 'short_answer', 'essay', 'matching', 'ordering']
+        && data.prompt is string && data.prompt.size() >= 2 && data.prompt.size() <= 3000
+        && (!('options' in data) || (data.options is list && data.options.size() <= 8))
+        && (!('correctIndex' in data) || (data.correctIndex is number && data.correctIndex >= 0 && data.correctIndex <= 7))
+        && (!('correctAnswer' in data) || (data.correctAnswer is string && data.correctAnswer.size() <= 2000))
+        && (!('acceptedAnswers' in data) || (data.acceptedAnswers is list && data.acceptedAnswers.size() <= 20))
+        && (!('matchingPairs' in data) || (data.matchingPairs is list && data.matchingPairs.size() <= 15))
+        && (!('orderingItems' in data) || (data.orderingItems is list && data.orderingItems.size() <= 15))
+        && (!('rubric' in data) || (data.rubric is string && data.rubric.size() <= 3000))
+        && data.difficulty in ['easy', 'medium', 'hard']
+        && data.marks is number && data.marks >= 0.5 && data.marks <= 100
+        && data.approvalStatus in ['draft', 'pending_review', 'approved', 'archived']
+        && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidDiplomaExam(data) {
+      return data.keys().hasAll(['id', 'title', 'courseName', 'durationMinutes', 'questions', 'includesMistakesCount', 'mode', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'title', 'trackId', 'departmentId', 'departmentName', 'courseId', 'courseName',
+          'unitId', 'lessonId', 'bookName', 'lessonName', 'durationMinutes',
+          'questions', 'richQuestions', 'questionTypes', 'sourceIds', 'includesMistakesCount', 'mode',
+          'examOrigin', 'examKind', 'totalMarks', 'passingScorePct', 'answerRevealPolicy', 'isPrivate', 'allowedCohortIds',
+          'publishedToDept', 'startAt', 'openAt', 'closeAt', 'maxAttempts', 'allowPause',
+          'shuffleQuestions', 'shuffleOptions', 'randomSubsetCount', 'sourceFolderFilter',
+          'isPastPaper', 'examYear', 'examTerm', 'questionStyle', 'instructions', 'createdByRole',
+          'createdByUid', 'createdByName', 'unlockRule', 'linkedVideoId', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 220
+        && (!('trackId' in data) || (data.trackId is string && data.trackId.size() <= 128))
+        && (!('departmentId' in data) || (data.departmentId is string && data.departmentId.size() <= 128))
+        && (!('departmentName' in data) || (data.departmentName is string && data.departmentName.size() <= 140))
+        && (!('courseId' in data) || (data.courseId is string && data.courseId.size() <= 128))
+        && data.courseName is string && data.courseName.size() >= 1 && data.courseName.size() <= 140
+        && data.durationMinutes is number && data.durationMinutes >= 1 && data.durationMinutes <= 300
+        && data.questions is list && data.questions.size() <= 120
+        && (!('richQuestions' in data) || (data.richQuestions is list && data.richQuestions.size() <= 120))
+        && (!('questionTypes' in data) || (data.questionTypes is list && data.questionTypes.size() <= 10))
+        && (!('sourceIds' in data) || (data.sourceIds is list && data.sourceIds.size() <= 30))
+        && data.includesMistakesCount is number && data.includesMistakesCount >= 0
+        && data.mode in ['standard', 'mistakes_drill', 'pre_diploma']
+        && (!('examOrigin' in data) || data.examOrigin in ['official', 'student_self'])
+        && (!('examKind' in data) || data.examKind in ['practice', 'official'])
+        && (!('totalMarks' in data) || (data.totalMarks is number && data.totalMarks >= 1 && data.totalMarks <= 1000))
+        && (!('passingScorePct' in data) || (data.passingScorePct is number && data.passingScorePct >= 0 && data.passingScorePct <= 100))
+        && (!('answerRevealPolicy' in data) || data.answerRevealPolicy in ['immediate', 'after_close', 'never'])
+        && (!('isPrivate' in data) || data.isPrivate is bool)
+        && (!('allowedCohortIds' in data) || (data.allowedCohortIds is list && data.allowedCohortIds.size() <= 50))
+        && (!('publishedToDept' in data) || data.publishedToDept is bool)
+        && (!('startAt' in data) || (data.startAt is string && data.startAt.size() <= 40))
+        && (!('openAt' in data) || (data.openAt is string && data.openAt.size() <= 40))
+        && (!('closeAt' in data) || (data.closeAt is string && data.closeAt.size() <= 40))
+        && (!('maxAttempts' in data) || (data.maxAttempts is number && data.maxAttempts >= 0 && data.maxAttempts <= 100))
+        && (!('allowPause' in data) || data.allowPause is bool)
+        && (!('shuffleQuestions' in data) || data.shuffleQuestions is bool)
+        && (!('shuffleOptions' in data) || data.shuffleOptions is bool)
+        && (!('randomSubsetCount' in data) || (data.randomSubsetCount is number && data.randomSubsetCount >= 1 && data.randomSubsetCount <= 120))
+        && (!('sourceFolderFilter' in data) || (data.sourceFolderFilter is string && data.sourceFolderFilter.size() <= 160))
+        && (!('isPastPaper' in data) || data.isPastPaper is bool)
+        && (!('examYear' in data) || (data.examYear is string && data.examYear.size() <= 20))
+        && (!('examTerm' in data) || (data.examTerm is string && data.examTerm.size() <= 40))
+        && (!('questionStyle' in data) || data.questionStyle in ['mcq4', 'true_false', 'mixed'])
+        && (!('instructions' in data) || (data.instructions is string && data.instructions.size() <= 1500))
+        && (!('createdByRole' in data) || data.createdByRole in ['owner', 'dept_admin', 'track_admin', 'course_admin', 'member'])
+        && (!('createdByUid' in data) || (data.createdByUid is string && data.createdByUid.size() <= 128))
+        && (!('createdByName' in data) || (data.createdByName is string && data.createdByName.size() <= 150))
+        && (!('unlockRule' in data) || data.unlockRule is map)
+        && (!('linkedVideoId' in data) || (data.linkedVideoId is string && data.linkedVideoId.size() <= 128))
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidDiplomaAttempt(data) {
+      return data.keys().hasAll(['id', 'examId', 'examTitle', 'courseName', 'totalQuestions', 'correctCount', 'wrongCount', 'scorePct', 'durationUsedSeconds', 'answers', 'wrongQuestionIds', 'breakdown', 'createdAt'])
+        && data.keys().hasOnly([
+          'id', 'examId', 'examTitle', 'departmentId', 'departmentName', 'courseId', 'courseName', 'examOrigin',
+          'totalQuestions', 'correctCount', 'wrongCount', 'scorePct', 'passed', 'durationUsedSeconds',
+          'averageSecondsPerQuestion', 'answers', 'subjectiveAnswers', 'matchingAnswers', 'orderingAnswers', 'essayEvaluations',
+          'flaggedIds', 'tabSwitchCount', 'speedBonusPoints', 'wrongQuestionIds', 'breakdown', 'ownerUid', 'ownerName', 'createdAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.examId is string && data.examId.size() >= 1 && data.examId.size() <= 128
+        && data.examTitle is string && data.examTitle.size() >= 1 && data.examTitle.size() <= 220
+        && (!('departmentId' in data) || (data.departmentId is string && data.departmentId.size() <= 128))
+        && (!('departmentName' in data) || (data.departmentName is string && data.departmentName.size() <= 140))
+        && (!('courseId' in data) || (data.courseId is string && data.courseId.size() <= 128))
+        && data.courseName is string && data.courseName.size() >= 1 && data.courseName.size() <= 140
+        && (!('examOrigin' in data) || data.examOrigin in ['official', 'student_self'])
+        && data.totalQuestions is number && data.totalQuestions >= 1 && data.totalQuestions <= 120
+        && data.correctCount is number && data.correctCount >= 0
+        && data.wrongCount is number && data.wrongCount >= 0
+        && data.scorePct is number && data.scorePct >= 0 && data.scorePct <= 100
+        && (!('passed' in data) || data.passed is bool)
+        && data.durationUsedSeconds is number && data.durationUsedSeconds >= 0
+        && (!('averageSecondsPerQuestion' in data) || (data.averageSecondsPerQuestion is number && data.averageSecondsPerQuestion >= 0))
+        && data.answers is map
+        && (!('subjectiveAnswers' in data) || data.subjectiveAnswers is map)
+        && (!('matchingAnswers' in data) || data.matchingAnswers is map)
+        && (!('orderingAnswers' in data) || data.orderingAnswers is map)
+        && (!('essayEvaluations' in data) || data.essayEvaluations is map)
+        && (!('flaggedIds' in data) || (data.flaggedIds is list && data.flaggedIds.size() <= 120))
+        && (!('tabSwitchCount' in data) || (data.tabSwitchCount is number && data.tabSwitchCount >= 0 && data.tabSwitchCount <= 500))
+        && (!('speedBonusPoints' in data) || (data.speedBonusPoints is number && data.speedBonusPoints >= 0 && data.speedBonusPoints <= 500))
+        && data.wrongQuestionIds is list && data.wrongQuestionIds.size() <= 120
+        && data.breakdown is list && data.breakdown.size() <= 120
+        && (!('ownerUid' in data) || (data.ownerUid is string && data.ownerUid.size() <= 128))
+        && (!('ownerName' in data) || (data.ownerName is string && data.ownerName.size() <= 150))
+        && data.createdAt is string && data.createdAt.size() <= 40;
+    }
+
+    function isValidDiplomaMistake(data) {
+      return data.keys().hasAll(['id', 'questionHash', 'courseName', 'prompt', 'options', 'correctIndex', 'correctAnswer', 'lastChosenAnswer', 'explanation', 'focusTip', 'wrongCount', 'consecutiveCorrect', 'status', 'lastWrongAt', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'questionHash', 'departmentId', 'departmentName', 'courseName', 'bookName', 'lessonName', 'prompt', 'options',
+          'correctIndex', 'correctAnswer', 'lastChosenAnswer', 'explanation', 'focusTip',
+          'aiReinforcementNote', 'wrongCount', 'consecutiveCorrect', 'status', 'pinned',
+          'ownerUid', 'ownerName', 'lastWrongAt', 'lastReviewedAt', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.questionHash is string && data.questionHash.size() >= 4 && data.questionHash.size() <= 128
+        && (!('departmentId' in data) || (data.departmentId is string && data.departmentId.size() <= 128))
+        && (!('departmentName' in data) || (data.departmentName is string && data.departmentName.size() <= 140))
+        && data.courseName is string && data.courseName.size() >= 1 && data.courseName.size() <= 140
+        && data.prompt is string && data.prompt.size() >= 2 && data.prompt.size() <= 2000
+        && data.options is list && data.options.size() >= 2 && data.options.size() <= 6
+        && data.correctIndex is number && data.correctIndex >= 0 && data.correctIndex <= 5
+        && data.correctAnswer is string && data.correctAnswer.size() >= 1 && data.correctAnswer.size() <= 1000
+        && data.lastChosenAnswer is string && data.lastChosenAnswer.size() <= 1000
+        && data.explanation is string && data.explanation.size() <= 3000
+        && data.focusTip is string && data.focusTip.size() <= 1500
+        && data.wrongCount is number && data.wrongCount >= 1
+        && data.consecutiveCorrect is number && data.consecutiveCorrect >= 0
+        && data.status in ['active_reminder', 'mastered']
+        && (!('ownerUid' in data) || (data.ownerUid is string && data.ownerUid.size() <= 128))
+        && (!('ownerName' in data) || (data.ownerName is string && data.ownerName.size() <= 150))
+        && data.lastWrongAt is string && data.lastWrongAt.size() <= 40
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidDiplomaInvite(data) {
+      return data.keys().hasAll(['inviteId', 'displayName', 'active', 'used', 'createdAt'])
+        && data.keys().hasOnly([
+          'inviteId', 'displayName', 'assignedEmail', 'phone', 'memberRole', 'adminAccessMode', 'trackId', 'trackName',
+          'departmentId', 'departmentName', 'cohortId', 'cohortName',
+          'universityName', 'facultyName', 'academicDepartment', 'academicQualification', 'selectedTeachingSubjects', 'sourceJoinRequestId',
+          'assignedTrackIds', 'assignedDepartmentIds', 'assignedCourseIds',
+          'inviteMode', 'maxUses', 'usedCount', 'expiresAt', 'adminExpiresAt', 'adminPermissions',
+          'notes', 'active', 'used', 'claimedByUid', 'claimedByName', 'revokedAt', 'revokedByUid', 'createdAt'
+        ])
+        && data.inviteId is string && data.inviteId.size() >= 4 && data.inviteId.size() <= 128
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 150
+        && (!('memberRole' in data) || data.memberRole in ['member', 'dept_admin', 'track_admin', 'course_admin'])
+        && (!('adminAccessMode' in data) || data.adminAccessMode in ['scoped', 'full_diploma_director'])
+        && (!('adminExpiresAt' in data) || (data.adminExpiresAt is string && data.adminExpiresAt.size() <= 40))
+        && (!('selectedTeachingSubjects' in data) || (data.selectedTeachingSubjects is list && data.selectedTeachingSubjects.size() <= 20))
+        && (!('assignedTrackIds' in data) || (data.assignedTrackIds is list && data.assignedTrackIds.size() <= 20))
+        && (!('assignedDepartmentIds' in data) || (data.assignedDepartmentIds is list && data.assignedDepartmentIds.size() <= 30))
+        && (!('assignedCourseIds' in data) || (data.assignedCourseIds is list && data.assignedCourseIds.size() <= 50))
+        && (!('inviteMode' in data) || data.inviteMode in ['single', 'multi'])
+        && (!('maxUses' in data) || (data.maxUses is number && data.maxUses >= 0 && data.maxUses <= 5000))
+        && (!('usedCount' in data) || (data.usedCount is number && data.usedCount >= 0 && data.usedCount <= 5000))
+        && (!('adminPermissions' in data) || (data.adminPermissions is list && data.adminPermissions.size() <= 20))
+        && data.active is bool
+        && data.used is bool
+        && data.createdAt is string && data.createdAt.size() <= 40;
+    }
+
+    function isValidDiplomaMember(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'role', 'active', 'inviteId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'uid', 'displayName', 'email', 'phone', 'role', 'adminAccessMode', 'adminExpiresAt', 'trackId', 'trackName', 'departmentId', 'departmentName',
+          'cohortId', 'cohortName', 'universityName', 'facultyName', 'academicDepartment', 'academicQualification', 'selectedTeachingSubjects',
+          'assignedTrackIds', 'assignedDepartmentIds', 'assignedCourseIds',
+          'adminPermissions', 'points', 'studyStreakDays', 'lastStreakDate', 'earnedBadges', 'lastActiveAt',
+          'active', 'inviteId', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 150
+        && data.role in ['member', 'dept_admin', 'track_admin', 'course_admin']
+        && (!('adminAccessMode' in data) || data.adminAccessMode in ['scoped', 'full_diploma_director'])
+        && (!('adminExpiresAt' in data) || (data.adminExpiresAt is string && data.adminExpiresAt.size() <= 40))
+        && (!('selectedTeachingSubjects' in data) || (data.selectedTeachingSubjects is list && data.selectedTeachingSubjects.size() <= 20))
+        && (!('assignedTrackIds' in data) || (data.assignedTrackIds is list && data.assignedTrackIds.size() <= 20))
+        && (!('assignedDepartmentIds' in data) || (data.assignedDepartmentIds is list && data.assignedDepartmentIds.size() <= 30))
+        && (!('assignedCourseIds' in data) || (data.assignedCourseIds is list && data.assignedCourseIds.size() <= 50))
+        && (!('adminPermissions' in data) || (data.adminPermissions is list && data.adminPermissions.size() <= 20))
+        && (!('points' in data) || (data.points is number && data.points >= 0 && data.points <= 1000000))
+        && (!('studyStreakDays' in data) || (data.studyStreakDays is number && data.studyStreakDays >= 0 && data.studyStreakDays <= 5000))
+        && (!('earnedBadges' in data) || (data.earnedBadges is list && data.earnedBadges.size() <= 40))
+        && data.active is bool
+        && data.inviteId is string && data.inviteId.size() >= 4 && data.inviteId.size() <= 128
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function diplomaInviteMatchesMember(memberData, inviteData) {
+      return (
+        (
+          ('memberRole' in inviteData && memberData.role == inviteData.memberRole)
+          || (!('memberRole' in inviteData) && memberData.role == 'member')
+          || (('adminAccessMode' in inviteData) && inviteData.adminAccessMode == 'full_diploma_director' && memberData.role in ['dept_admin', 'track_admin', 'course_admin'])
+        )
+        && ((!('departmentId' in inviteData) && !('departmentId' in memberData)) || ('departmentId' in inviteData && memberData.departmentId == inviteData.departmentId))
+        && (
+          (!('adminAccessMode' in inviteData) && (!('adminAccessMode' in memberData) || memberData.adminAccessMode == 'scoped'))
+          || ('adminAccessMode' in inviteData && ('adminAccessMode' in memberData) && memberData.adminAccessMode == inviteData.adminAccessMode)
+        )
+        && (
+          (!('adminExpiresAt' in inviteData) && !('adminExpiresAt' in memberData))
+          || ('adminExpiresAt' in inviteData && 'adminExpiresAt' in memberData && memberData.adminExpiresAt == inviteData.adminExpiresAt)
+        )
+        && (
+          (('adminAccessMode' in inviteData) && inviteData.adminAccessMode == 'full_diploma_director')
+          || !('adminPermissions' in inviteData)
+          || (('adminPermissions' in memberData) && memberData.adminPermissions == inviteData.adminPermissions)
+        )
+      );
+    }
+
+    function canRedeemDiplomaInvite(inviteData) {
+      return inviteData.active == true
+        && (
+          ((!('inviteMode' in inviteData) || inviteData.inviteMode == 'single') && inviteData.used == false)
+          || (('inviteMode' in inviteData) && inviteData.inviteMode == 'multi'
+            && (!('maxUses' in inviteData) || inviteData.maxUses == 0 || !('usedCount' in inviteData) || inviteData.usedCount < inviteData.maxUses))
+        );
+    }
+
+    function isValidDiplomaJoinRequest(data) {
+      return data.keys().hasAll(['id', 'fullName', 'phone', 'diplomaFlag', 'trackId', 'trackName', 'departmentId', 'departmentName', 'requestedCourseIds', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'uid', 'applicantType', 'academicTitle', 'requestedRole', 'specialtyBio',
+          'fullName', 'email', 'phone', 'whatsappPhone', 'diplomaFlag', 'trackId', 'trackName',
+          'departmentId', 'departmentName', 'cohortId', 'cohortName',
+          'universityCategory', 'universityName', 'facultyName', 'diplomaGrantingCollege', 'academicDepartment', 'unknownDepartmentFlag',
+          'academicQualification', 'selectedTeachingSubjects', 'requestedCourseIds',
+          'notes', 'status', 'statusHistory', 'adminNotes', 'reviewedByUid', 'reviewedByName',
+          'issuedInviteCode', 'activationExpiresAt', 'revokedAt', 'activatedAt', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && (!('applicantType' in data) || data.applicantType in ['student', 'faculty_admin'])
+        && (!('academicTitle' in data) || (data.academicTitle is string && data.academicTitle.size() <= 120))
+        && (!('requestedRole' in data) || data.requestedRole in ['member', 'dept_admin', 'track_admin', 'course_admin'])
+        && (!('specialtyBio' in data) || (data.specialtyBio is string && data.specialtyBio.size() <= 600))
+        && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 160
+        && data.phone is string && data.phone.size() >= 5 && data.phone.size() <= 30
+        && data.diplomaFlag is bool
+        && data.trackId is string && data.trackId.size() >= 1 && data.trackId.size() <= 128
+        && data.trackName is string && data.trackName.size() >= 1 && data.trackName.size() <= 160
+        && data.departmentId is string && data.departmentId.size() >= 1 && data.departmentId.size() <= 128
+        && data.departmentName is string && data.departmentName.size() >= 1 && data.departmentName.size() <= 160
+        && (!('universityCategory' in data) || data.universityCategory in ['azhar', 'public', 'national', 'private'])
+        && (!('diplomaGrantingCollege' in data) || (data.diplomaGrantingCollege is string && data.diplomaGrantingCollege.size() <= 160))
+        && (!('unknownDepartmentFlag' in data) || data.unknownDepartmentFlag is bool)
+        && (!('selectedTeachingSubjects' in data) || (data.selectedTeachingSubjects is list && data.selectedTeachingSubjects.size() <= 20))
+        && data.requestedCourseIds is list && data.requestedCourseIds.size() <= 50
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000))
+        && data.status in ['new', 'under_review', 'needs_info', 'approved', 'code_issued', 'activated', 'rejected']
+        && (!('statusHistory' in data) || (data.statusHistory is list && data.statusHistory.size() <= 30))
+        && (!('adminNotes' in data) || (data.adminNotes is string && data.adminNotes.size() <= 1000))
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidDiplomaPersonalLibraryItem(data) {
+      return data.keys().hasAll(['id', 'ownerUid', 'itemType', 'title', 'isFavorite', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'ownerUid', 'itemType', 'title', 'courseId', 'courseName', 'sourceId',
+          'lessonId', 'examId', 'taskId', 'noteText', 'resourceUrl', 'isFavorite', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
+        && data.itemType in ['file_bookmark', 'note', 'self_exam_ref', 'task_ref', 'learning_log']
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 220
+        && (!('noteText' in data) || (data.noteText is string && data.noteText.size() <= 8000))
+        && (!('resourceUrl' in data) || (data.resourceUrl is string && data.resourceUrl.size() <= 1000))
+        && data.isFavorite is bool
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidDiplomaChat(data) {
+      return data.keys().hasAll(['id', 'senderUid', 'senderName', 'senderRole', 'text', 'createdAt'])
+        && data.keys().hasOnly([
+          'id', 'departmentId', 'departmentName', 'senderUid', 'senderName', 'senderRole', 'text',
+          'courseName', 'attachmentType', 'attachmentId', 'attachmentTitle', 'createdAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && (!('departmentId' in data) || (data.departmentId is string && data.departmentId.size() <= 128))
+        && (!('departmentName' in data) || (data.departmentName is string && data.departmentName.size() <= 140))
+        && data.senderUid is string && data.senderUid == request.auth.uid && data.senderUid.size() <= 128
+        && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 150
+        && data.senderRole in ['owner', 'dept_admin', 'track_admin', 'course_admin', 'member']
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 4000
+        && (!('courseName' in data) || (data.courseName is string && data.courseName.size() <= 140))
+        && (!('attachmentType' in data) || data.attachmentType in ['source', 'exam'])
+        && (!('attachmentId' in data) || (data.attachmentId is string && data.attachmentId.size() <= 128))
+        && (!('attachmentTitle' in data) || (data.attachmentTitle is string && data.attachmentTitle.size() <= 220))
+        && data.createdAt is string && data.createdAt.size() <= 40;
+    }
+
+    function isValidDiplomaTask(data) {
+      return data.keys().hasAll(['id', 'departmentId', 'courseName', 'title', 'taskType', 'createdByUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'departmentId', 'departmentName', 'scopeMode', 'targetTrackIds', 'targetDepartmentIds',
+          'courseId', 'courseName', 'unitId', 'lessonId', 'title', 'description',
+          'taskType', 'dueDate', 'maxScore', 'allowLate', 'allowResubmit', 'workMode', 'submissionMode', 'publishStatus',
+          'attachmentUrl', 'attachmentDataUrl', 'attachmentFileName', 'attachmentFileMime', 'linkedSourceIds', 'linkedSourceTitles',
+          'createdByUid', 'createdByName', 'versionNumber', 'revisionHistory', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.departmentId is string && data.departmentId.size() >= 1 && data.departmentId.size() <= 128
+        && (!('departmentName' in data) || (data.departmentName is string && data.departmentName.size() <= 140))
+        && (!('scopeMode' in data) || data.scopeMode in ['shared', 'specialization', 'multi_dept'])
+        && (!('targetTrackIds' in data) || (data.targetTrackIds is list && data.targetTrackIds.size() <= 30))
+        && (!('targetDepartmentIds' in data) || (data.targetDepartmentIds is list && data.targetDepartmentIds.size() <= 30))
+        && (!('courseId' in data) || (data.courseId is string && data.courseId.size() <= 128))
+        && data.courseName is string && data.courseName.size() >= 1 && data.courseName.size() <= 140
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 220
+        && (!('description' in data) || (data.description is string && data.description.size() <= 4000))
+        && data.taskType in ['assignment', 'sheet', 'project', 'reading']
+        && (!('dueDate' in data) || (data.dueDate is string && data.dueDate.size() <= 40))
+        && (!('maxScore' in data) || (data.maxScore is number && data.maxScore >= 1 && data.maxScore <= 1000))
+        && (!('allowLate' in data) || data.allowLate is bool)
+        && (!('allowResubmit' in data) || data.allowResubmit is bool)
+        && (!('workMode' in data) || data.workMode in ['individual', 'group'])
+        && (!('submissionMode' in data) || data.submissionMode in ['file', 'link', 'text', 'any'])
+        && (!('publishStatus' in data) || data.publishStatus in ['draft', 'published', 'archived'])
+        && (!('attachmentUrl' in data) || (data.attachmentUrl is string && data.attachmentUrl.size() <= 1000))
+        && (!('attachmentDataUrl' in data) || (data.attachmentDataUrl is string && data.attachmentDataUrl.size() <= 650000))
+        && (!('attachmentFileName' in data) || (data.attachmentFileName is string && data.attachmentFileName.size() <= 220))
+        && (!('attachmentFileMime' in data) || (data.attachmentFileMime is string && data.attachmentFileMime.size() <= 120))
+        && (!('linkedSourceIds' in data) || (data.linkedSourceIds is list && data.linkedSourceIds.size() <= 20))
+        && (!('linkedSourceTitles' in data) || (data.linkedSourceTitles is list && data.linkedSourceTitles.size() <= 20))
+        && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128
+        && (!('createdByName' in data) || (data.createdByName is string && data.createdByName.size() <= 150))
+        && (!('versionNumber' in data) || (data.versionNumber is number && data.versionNumber >= 1 && data.versionNumber <= 5000))
+        && (!('revisionHistory' in data) || (data.revisionHistory is list && data.revisionHistory.size() <= 15))
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidDiplomaTaskSubmission(data) {
+      return data.keys().hasAll(['uid', 'taskId', 'departmentId', 'displayName', 'status', 'submittedAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'uid', 'taskId', 'departmentId', 'displayName', 'status', 'note', 'link',
+          'score', 'maxScore', 'adminFeedback', 'revisionNotes',
+          'receivedByUid', 'receivedByName', 'receivedAt', 'reviewedByUid', 'reviewedByName', 'reviewedAt',
+          'resubmittedCount', 'attachmentDataUrl', 'attachmentFileName', 'submittedAt', 'updatedAt'
+        ])
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.taskId is string && data.taskId.size() >= 1 && data.taskId.size() <= 128
+        && data.departmentId is string && data.departmentId.size() >= 1 && data.departmentId.size() <= 128
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 150
+        && data.status in ['not_started', 'in_progress', 'submitted', 'received', 'needs_revision', 'approved_completed', 'late', 'reviewed']
+        && (!('note' in data) || (data.note is string && data.note.size() <= 2000))
+        && (!('link' in data) || (data.link is string && data.link.size() <= 1000))
+        && (!('score' in data) || (data.score is number && data.score >= 0 && data.score <= 1000))
+        && (!('maxScore' in data) || (data.maxScore is number && data.maxScore >= 1 && data.maxScore <= 1000))
+        && (!('adminFeedback' in data) || (data.adminFeedback is string && data.adminFeedback.size() <= 2000))
+        && (!('revisionNotes' in data) || (data.revisionNotes is string && data.revisionNotes.size() <= 2000))
+        && (!('attachmentDataUrl' in data) || (data.attachmentDataUrl is string && data.attachmentDataUrl.size() <= 650000))
+        && (!('attachmentFileName' in data) || (data.attachmentFileName is string && data.attachmentFileName.size() <= 220))
+        && data.submittedAt is string && data.submittedAt.size() <= 40
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidDiplomaNotice(data) {
+      return data.keys().hasAll(['id', 'departmentId', 'title', 'body', 'noticeType', 'pinned', 'createdByUid', 'createdByRole', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'departmentId', 'departmentName', 'courseName', 'title', 'body', 'noticeType',
+          'eventDate', 'eventTime', 'endTime', 'dayOfWeek', 'instructorName', 'location', 'pinned',
+          'createdByUid', 'createdByName', 'createdByRole', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.departmentId is string && data.departmentId.size() >= 1 && data.departmentId.size() <= 128
+        && (!('departmentName' in data) || (data.departmentName is string && data.departmentName.size() <= 140))
+        && (!('courseName' in data) || (data.courseName is string && data.courseName.size() <= 140))
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 220
+        && data.body is string && data.body.size() >= 1 && data.body.size() <= 4000
+        && data.noticeType in ['urgent_alert', 'exam_schedule', 'lecture', 'section', 'general']
+        && (!('eventDate' in data) || (data.eventDate is string && data.eventDate.size() <= 40))
+        && (!('eventTime' in data) || (data.eventTime is string && data.eventTime.size() <= 40))
+        && (!('endTime' in data) || (data.endTime is string && data.endTime.size() <= 40))
+        && (!('dayOfWeek' in data) || (data.dayOfWeek is string && data.dayOfWeek.size() <= 30))
+        && (!('instructorName' in data) || (data.instructorName is string && data.instructorName.size() <= 150))
+        && (!('location' in data) || (data.location is string && data.location.size() <= 200))
+        && data.pinned is bool
+        && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128
+        && (!('createdByName' in data) || (data.createdByName is string && data.createdByName.size() <= 150))
+        && data.createdByRole in ['owner', 'dept_admin', 'track_admin', 'course_admin']
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidDiplomaNoticeAck(data) {
+      return data.keys().hasAll(['uid', 'noticeId', 'departmentId', 'displayName', 'ackedAt'])
+        && data.keys().hasOnly(['uid', 'noticeId', 'departmentId', 'displayName', 'ackedAt'])
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.noticeId is string && data.noticeId.size() >= 1 && data.noticeId.size() <= 128
+        && data.departmentId is string && data.departmentId.size() >= 1 && data.departmentId.size() <= 128
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 150
+        && data.ackedAt is string && data.ackedAt.size() <= 40;
+    }
+
+    function isValidDiplomaStudyProgress(data) {
+      return data.keys().hasAll(['uid', 'completedSourceIds', 'needsReviewSourceIds', 'sourceBookmarks', 'updatedAt'])
+        && data.keys().hasOnly([
+          'uid', 'departmentId', 'completedSourceIds', 'needsReviewSourceIds', 'sourceBookmarks',
+          'examDateTarget', 'dailyMinutesTarget', 'studyPlanItems', 'updatedAt'
+        ])
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        && (!('departmentId' in data) || (data.departmentId is string && data.departmentId.size() <= 128))
+        && data.completedSourceIds is list && data.completedSourceIds.size() <= 500
+        && data.needsReviewSourceIds is list && data.needsReviewSourceIds.size() <= 500
+        && data.sourceBookmarks is map
+        && (!('examDateTarget' in data) || (data.examDateTarget is string && data.examDateTarget.size() <= 40))
+        && (!('dailyMinutesTarget' in data) || (data.dailyMinutesTarget is number && data.dailyMinutesTarget >= 10 && data.dailyMinutesTarget <= 720))
+        && (!('studyPlanItems' in data) || (data.studyPlanItems is list && data.studyPlanItems.size() <= 120))
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidDiplomaQnaQuestion(data) {
+      return data.keys().hasAll(['id', 'departmentId', 'courseName', 'title', 'body', 'authorUid', 'authorName', 'authorRole', 'status', 'repliesCount', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'departmentId', 'departmentName', 'courseName', 'title', 'body',
+          'authorUid', 'authorName', 'authorRole', 'status', 'bestReplyId', 'repliesCount',
+          'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.departmentId is string && data.departmentId.size() >= 1 && data.departmentId.size() <= 128
+        && (!('departmentName' in data) || (data.departmentName is string && data.departmentName.size() <= 140))
+        && data.courseName is string && data.courseName.size() >= 1 && data.courseName.size() <= 140
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 220
+        && data.body is string && data.body.size() >= 2 && data.body.size() <= 4000
+        && data.authorUid is string && data.authorUid.size() >= 1 && data.authorUid.size() <= 128
+        && data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 150
+        && data.authorRole in ['owner', 'dept_admin', 'track_admin', 'course_admin', 'member']
+        && data.status in ['open', 'answered']
+        && (!('bestReplyId' in data) || (data.bestReplyId is string && data.bestReplyId.size() <= 128))
+        && data.repliesCount is number && data.repliesCount >= 0 && data.repliesCount <= 5000
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidDiplomaQnaReply(data) {
+      return data.keys().hasAll(['id', 'questionId', 'departmentId', 'authorUid', 'authorName', 'authorRole', 'body', 'isBest', 'createdAt'])
+        && data.keys().hasOnly([
+          'id', 'questionId', 'departmentId', 'authorUid', 'authorName', 'authorRole', 'body', 'isBest', 'createdAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.questionId is string && data.questionId.size() >= 1 && data.questionId.size() <= 128
+        && data.departmentId is string && data.departmentId.size() >= 1 && data.departmentId.size() <= 128
+        && data.authorUid is string && data.authorUid.size() >= 1 && data.authorUid.size() <= 128
+        && data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 150
+        && data.authorRole in ['owner', 'dept_admin', 'track_admin', 'course_admin', 'member']
+        && data.body is string && data.body.size() >= 1 && data.body.size() <= 4000
+        && data.isBest is bool
+        && data.createdAt is string && data.createdAt.size() <= 40;
+    }
+
+    function isValidDiplomaLessonPlan(data) {
+      return data.keys().hasAll(['id', 'ownerUid', 'subject', 'gradeLevel', 'lessonTitle', 'durationMinutes', 'cognitiveObjectives', 'skillObjectives', 'affectiveObjectives', 'warmUp', 'teachingStrategies', 'teachingAids', 'mainContentSteps', 'evaluationQuestions', 'homework', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'ownerUid', 'ownerName', 'departmentId', 'departmentName', 'courseName',
+          'subject', 'gradeLevel', 'lessonTitle', 'durationMinutes',
+          'cognitiveObjectives', 'skillObjectives', 'affectiveObjectives',
+          'warmUp', 'teachingStrategies', 'teachingAids', 'mainContentSteps',
+          'evaluationQuestions', 'homework', 'sharedWithDept', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
+        && (!('ownerName' in data) || (data.ownerName is string && data.ownerName.size() <= 150))
+        && (!('departmentId' in data) || (data.departmentId is string && data.departmentId.size() <= 128))
+        && (!('departmentName' in data) || (data.departmentName is string && data.departmentName.size() <= 140))
+        && (!('courseName' in data) || (data.courseName is string && data.courseName.size() <= 140))
+        && data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 140
+        && data.gradeLevel is string && data.gradeLevel.size() >= 1 && data.gradeLevel.size() <= 140
+        && data.lessonTitle is string && data.lessonTitle.size() >= 1 && data.lessonTitle.size() <= 220
+        && data.durationMinutes is number && data.durationMinutes >= 5 && data.durationMinutes <= 300
+        && data.cognitiveObjectives is list && data.cognitiveObjectives.size() <= 30
+        && data.skillObjectives is list && data.skillObjectives.size() <= 30
+        && data.affectiveObjectives is list && data.affectiveObjectives.size() <= 30
+        && data.warmUp is string && data.warmUp.size() <= 2000
+        && data.teachingStrategies is list && data.teachingStrategies.size() <= 30
+        && data.teachingAids is list && data.teachingAids.size() <= 30
+        && data.mainContentSteps is string && data.mainContentSteps.size() <= 8000
+        && data.evaluationQuestions is string && data.evaluationQuestions.size() <= 4000
+        && data.homework is string && data.homework.size() <= 2000
+        && (!('sharedWithDept' in data) || data.sharedWithDept is bool)
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidDiplomaStudyGroup(data) {
+      return data.keys().hasAll(['id', 'name', 'creatorUid', 'creatorName', 'memberUids', 'memberNames', 'maxMembers', 'active', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'name', 'description', 'trackId', 'departmentId', 'courseId', 'courseName',
+          'creatorUid', 'creatorName', 'memberUids', 'memberNames', 'maxMembers', 'active', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 160
+        && data.creatorUid is string && data.creatorUid.size() >= 1 && data.creatorUid.size() <= 128
+        && data.memberUids is list && data.memberUids.size() <= 100
+        && data.memberNames is list && data.memberNames.size() <= 100
+        && data.maxMembers is number && data.maxMembers >= 2 && data.maxMembers <= 200
+        && data.active is bool
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidDiplomaContentReport(data) {
+      return data.keys().hasAll(['id', 'targetType', 'targetId', 'reason', 'reporterUid', 'reporterName', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'targetType', 'targetId', 'departmentId', 'courseId', 'reason', 'details',
+          'reporterUid', 'reporterName', 'status', 'resolutionNote', 'resolvedByUid', 'resolvedByName', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.targetType in ['chat', 'qna', 'reply', 'study_group', 'source']
+        && data.targetId is string && data.targetId.size() >= 1 && data.targetId.size() <= 128
+        && data.reason is string && data.reason.size() >= 2 && data.reason.size() <= 300
+        && data.reporterUid is string && data.reporterUid.size() >= 1 && data.reporterUid.size() <= 128
+        && data.status in ['open', 'resolved', 'dismissed']
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidDiplomaNotification(data) {
+      return data.keys().hasAll(['id', 'kind', 'title', 'body', 'readByUids', 'createdAt'])
+        && data.keys().hasOnly([
+          'id', 'recipientUid', 'departmentId', 'courseId', 'trackId',
+          'kind', 'title', 'body', 'readByUids', 'linkTab', 'linkEntityId', 'createdAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.kind in ['join_request', 'task_new', 'task_receipt', 'task_revision', 'task_approved', 'exam_published', 'notice_urgent', 'qna_reply', 'content_approval', 'competition_alert', 'points_awarded', 'general']
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 220
+        && data.body is string && data.body.size() >= 1 && data.body.size() <= 1000
+        && data.readByUids is list && data.readByUids.size() <= 1000
+        && data.createdAt is string && data.createdAt.size() <= 40;
+    }
+
+    function isValidDiplomaActivityLog(data) {
+      return data.keys().hasAll(['id', 'actorUid', 'actorName', 'actorRole', 'action', 'targetType', 'targetTitle', 'createdAt'])
+        && data.keys().hasOnly([
+          'id', 'departmentId', 'departmentName', 'actorUid', 'actorName', 'actorRole',
+          'action', 'targetType', 'targetId', 'targetTitle', 'beforeSummary', 'afterSummary', 'createdAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && (!('departmentId' in data) || (data.departmentId is string && data.departmentId.size() <= 128))
+        && (!('departmentName' in data) || (data.departmentName is string && data.departmentName.size() <= 140))
+        && data.actorUid is string && data.actorUid.size() >= 1 && data.actorUid.size() <= 128
+        && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 150
+        && data.actorRole in ['owner', 'dept_admin', 'track_admin', 'course_admin', 'member']
+        && data.action is string && data.action.size() >= 1 && data.action.size() <= 120
+        && data.targetType is string && data.targetType.size() >= 1 && data.targetType.size() <= 60
+        && (!('targetId' in data) || (data.targetId is string && data.targetId.size() <= 128))
+        && data.targetTitle is string && data.targetTitle.size() >= 1 && data.targetTitle.size() <= 240
+        && (!('beforeSummary' in data) || (data.beforeSummary is string && data.beforeSummary.size() <= 1000))
+        && (!('afterSummary' in data) || (data.afterSummary is string && data.afterSummary.size() <= 1000))
+        && data.createdAt is string && data.createdAt.size() <= 40;
+    }
+
+    function taskDeptId(taskId) {
+      return get(/databases/$(database)/documents/diplomaTasks/$(taskId)).data.departmentId;
+    }
+
+    function noticeDeptId(noticeId) {
+      return get(/databases/$(database)/documents/diplomaNotices/$(noticeId)).data.departmentId;
+    }
+
+    function isValidDiplomaCompetition(data) {
+      return data.keys().hasAll(['id', 'title', 'competitionType', 'courseName', 'challengerUid', 'challengerName', 'questions', 'durationSeconds', 'status', 'entries', 'rewardPoints', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'title', 'description', 'competitionType', 'trackId', 'departmentId', 'departmentName',
+          'courseId', 'courseName', 'sourceIds', 'challengerUid', 'challengerName',
+          'opponentUid', 'opponentName', 'questions', 'durationSeconds', 'startsAt', 'endsAt',
+          'status', 'entries', 'winnerUid', 'winnerName', 'rewardPoints', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 220
+        && data.competitionType in ['live_arena', 'duel_1v1', 'weekly_challenge']
+        && (!('description' in data) || (data.description is string && data.description.size() <= 1000))
+        && (!('departmentId' in data) || (data.departmentId is string && data.departmentId.size() <= 128))
+        && data.courseName is string && data.courseName.size() >= 1 && data.courseName.size() <= 140
+        && data.challengerUid is string && data.challengerUid.size() >= 1 && data.challengerUid.size() <= 128
+        && data.challengerName is string && data.challengerName.size() >= 1 && data.challengerName.size() <= 150
+        && data.questions is list && data.questions.size() >= 1 && data.questions.size() <= 60
+        && data.durationSeconds is number && data.durationSeconds >= 30 && data.durationSeconds <= 7200
+        && data.status in ['open', 'active', 'completed']
+        && data.entries is list && data.entries.size() <= 500
+        && data.rewardPoints is number && data.rewardPoints >= 0 && data.rewardPoints <= 5000
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidDiplomaPointLog(data) {
+      return data.keys().hasAll(['id', 'targetUid', 'targetName', 'deltaPoints', 'reason', 'sourceType', 'actorUid', 'actorName', 'createdAt'])
+        && data.keys().hasOnly([
+          'id', 'targetUid', 'targetName', 'departmentId', 'deltaPoints', 'reason',
+          'sourceType', 'actorUid', 'actorName', 'createdAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.targetUid is string && data.targetUid.size() >= 1 && data.targetUid.size() <= 128
+        && data.targetName is string && data.targetName.size() >= 1 && data.targetName.size() <= 150
+        && data.deltaPoints is number && data.deltaPoints >= -5000 && data.deltaPoints <= 5000
+        && data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 300
+        && data.sourceType in ['admin_manual', 'exam', 'competition', 'streak', 'reward_redeem', 'qna', 'task']
+        && data.actorUid is string && data.actorUid.size() >= 1 && data.actorUid.size() <= 128
+        && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 150
+        && data.createdAt is string && data.createdAt.size() <= 40;
+    }
+
+    function isValidDiplomaRewardItem(data) {
+      return data.keys().hasAll(['id', 'title', 'pointsCost', 'category', 'stock', 'active', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'title', 'description', 'pointsCost', 'departmentId', 'category', 'stock', 'active', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && (!('description' in data) || (data.description is string && data.description.size() <= 500))
+        && data.pointsCost is number && data.pointsCost >= 1 && data.pointsCost <= 50000
+        && data.category in ['certificate', 'booklet', 'privilege', 'gift']
+        && data.stock is number && data.stock >= 0 && data.stock <= 100000
+        && data.active is bool
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidDiplomaRewardRedemption(data) {
+      return data.keys().hasAll(['id', 'itemId', 'itemTitle', 'pointsCost', 'uid', 'displayName', 'status', 'createdAt'])
+        && data.keys().hasOnly([
+          'id', 'itemId', 'itemTitle', 'pointsCost', 'uid', 'displayName', 'departmentId',
+          'status', 'adminNote', 'createdAt', 'resolvedAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.itemId is string && data.itemId.size() >= 1 && data.itemId.size() <= 128
+        && data.itemTitle is string && data.itemTitle.size() >= 1 && data.itemTitle.size() <= 160
+        && data.pointsCost is number && data.pointsCost >= 1 && data.pointsCost <= 50000
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 150
+        && data.status in ['pending', 'delivered', 'rejected']
+        && data.createdAt is string && data.createdAt.size() <= 40;
+    }
+
+    function isValidDiplomaCustomBlock(data) {
+      return data.keys().hasAll(['id', 'title', 'body', 'blockType', 'scopeMode', 'active', 'createdByUid', 'createdByName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'title', 'body', 'blockType', 'scopeMode', 'trackId', 'departmentId',
+          'options', 'votes', 'ctaLabel', 'ctaTab', 'pinned', 'active',
+          'createdByUid', 'createdByName', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 220
+        && data.body is string && data.body.size() >= 1 && data.body.size() <= 2000
+        && data.blockType in ['announcement', 'poll', 'event', 'custom_card']
+        && data.scopeMode in ['all', 'track', 'department']
+        && (!('options' in data) || (data.options is list && data.options.size() <= 12))
+        && (!('votes' in data) || data.votes is map)
+        && data.active is bool
+        && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128
+        && data.createdByName is string && data.createdByName.size() >= 1 && data.createdByName.size() <= 150
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidDiplomaPointsConfig(data) {
+      return data.keys().hasAll(['id', 'officialExamPass', 'excellenceBonus90', 'selfExamDone', 'taskSubmitted', 'taskApproved', 'qnaQuestion', 'qnaReply', 'qnaBestReply', 'competitionWin', 'dailyStreakBonus', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'officialExamPass', 'excellenceBonus90', 'selfExamDone', 'taskSubmitted', 'taskApproved',
+          'qnaQuestion', 'qnaReply', 'qnaBestReply', 'competitionWin', 'dailyStreakBonus', 'updatedAt', 'updatedByUid'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.officialExamPass is number && data.officialExamPass >= 0 && data.officialExamPass <= 1000
+        && data.excellenceBonus90 is number && data.excellenceBonus90 >= 0 && data.excellenceBonus90 <= 1000
+        && data.selfExamDone is number && data.selfExamDone >= 0 && data.selfExamDone <= 1000
+        && data.taskSubmitted is number && data.taskSubmitted >= 0 && data.taskSubmitted <= 1000
+        && data.taskApproved is number && data.taskApproved >= 0 && data.taskApproved <= 1000
+        && data.qnaQuestion is number && data.qnaQuestion >= 0 && data.qnaQuestion <= 1000
+        && data.qnaReply is number && data.qnaReply >= 0 && data.qnaReply <= 1000
+        && data.qnaBestReply is number && data.qnaBestReply >= 0 && data.qnaBestReply <= 1000
+        && data.competitionWin is number && data.competitionWin >= 0 && data.competitionWin <= 1000
+        && data.dailyStreakBonus is number && data.dailyStreakBonus >= 0 && data.dailyStreakBonus <= 1000
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidVerifiedCertificate(data) {
+      return data.keys().hasAll(['certCode', 'studentName', 'category', 'title', 'departmentOrGrade', 'issuedDate', 'issuedBy', 'createdAt'])
+        && data.keys().hasOnly([
+          'certCode', 'studentName', 'category', 'title', 'departmentOrGrade',
+          'scoreSummary', 'issuedDate', 'issuedBy', 'createdAt'
+        ])
+        && data.certCode is string && data.certCode.size() >= 4 && data.certCode.size() <= 128
+        && data.studentName is string && data.studentName.size() >= 2 && data.studentName.size() <= 160
+        && data.category in ['center', 'diploma']
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 200
+        && data.departmentOrGrade is string && data.departmentOrGrade.size() >= 1 && data.departmentOrGrade.size() <= 180
+        && (!('scoreSummary' in data) || (data.scoreSummary is string && data.scoreSummary.size() <= 120))
+        && data.issuedDate is string && data.issuedDate.size() >= 4 && data.issuedDate.size() <= 40
+        && data.issuedBy is string && data.issuedBy.size() >= 1 && data.issuedBy.size() <= 150
+        && data.createdAt is string && data.createdAt.size() <= 40;
+    }
+
+    function isValidVideoLesson(data) {
+      return data.keys().hasAll(['id', 'title', 'videoUrl', 'provider', 'stage', 'grade', 'system', 'subject', 'watermarkEnabled', 'minWatchPercentToComplete', 'published', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'title', 'description', 'videoUrl', 'provider', 'durationMinutes',
+          'stage', 'grade', 'system', 'subject', 'unit', 'lesson',
+          'departmentId', 'courseId', 'groupIds', 'whiteboardId', 'attachmentLibraryIds',
+          'audioNoteUrl', 'unlockRule', 'requirePaidSubscription', 'watermarkEnabled',
+          'minWatchPercentToComplete', 'allowRewatch', 'maxRewatches', 'published', 'viewCount', 'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 220
+        && data.videoUrl is string && data.videoUrl.size() >= 5 && data.videoUrl.size() <= 1000
+        && data.provider in ['youtube', 'drive', 'vimeo', 'mp4']
+        && data.stage is string && data.grade is string && data.system is string && data.subject is string
+        && (!('groupIds' in data) || (data.groupIds is list && data.groupIds.size() <= 30))
+        && (!('attachmentLibraryIds' in data) || (data.attachmentLibraryIds is list && data.attachmentLibraryIds.size() <= 30))
+        && data.watermarkEnabled is bool
+        && data.minWatchPercentToComplete is number && data.minWatchPercentToComplete >= 0 && data.minWatchPercentToComplete <= 100
+        && (!('allowRewatch' in data) || data.allowRewatch is bool)
+        && (!('maxRewatches' in data) || (data.maxRewatches is number && data.maxRewatches >= 0 && data.maxRewatches <= 1000))
+        && data.published is bool
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidVideoProgress(data) {
+      return data.keys().hasAll(['id', 'videoId', 'studentId', 'watchedSeconds', 'durationSeconds', 'percentWatched', 'completed', 'lastWatchedAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'videoId', 'studentId', 'uid', 'viewerName',
+          'watchedSeconds', 'lastPositionSec', 'watchCount', 'durationSeconds', 'percentWatched', 'completed', 'lastWatchedAt', 'updatedAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 160
+        && data.videoId is string && data.studentId is string
+        && data.watchedSeconds is number && data.watchedSeconds >= 0 && data.watchedSeconds <= 86400
+        && (!('lastPositionSec' in data) || (data.lastPositionSec is number && data.lastPositionSec >= 0 && data.lastPositionSec <= 86400))
+        && (!('watchCount' in data) || (data.watchCount is number && data.watchCount >= 0 && data.watchCount <= 10000))
+        && data.durationSeconds is number && data.durationSeconds >= 0 && data.durationSeconds <= 86400
+        && data.percentWatched is number && data.percentWatched >= 0 && data.percentWatched <= 100
+        && data.completed is bool
+        && data.lastWatchedAt is string && data.updatedAt is string;
+    }
+
+    function isValidSmartWhiteboard(data) {
+      return data.keys().hasAll(['id', 'title', 'subject', 'boardTheme', 'pages', 'currentPageIndex', 'isLive', 'sharedWithStudents', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'title', 'description', 'subject', 'stage', 'grade', 'system',
+          'departmentId', 'courseId', 'boardTheme', 'pages', 'currentPageIndex',
+          'isLive', 'laserPoint', 'sharedWithStudents', 'groupIds', 'groupId', 'lectureSessionLabel', 'archived',
+          'createdByUid', 'createdByName', 'publishedAt', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 220
+        && data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 80
+        && data.boardTheme in ['white', 'navy_chalk', 'green_chalk', 'grid', 'lined']
+        && data.pages is list && data.pages.size() >= 1 && data.pages.size() <= 30
+        && data.currentPageIndex is number && data.currentPageIndex >= 0 && data.currentPageIndex <= 30
+        && data.isLive is bool
+        && data.sharedWithStudents is bool
+        && (!('groupIds' in data) || (data.groupIds is list && data.groupIds.size() <= 30))
+        && (!('archived' in data) || data.archived is bool)
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidWhatsappDispatchLog(data) {
+      return data.keys().hasAll(['id', 'recipientPhone', 'deliveryMode', 'status', 'messagePreview', 'sentByUid', 'createdAt'])
+        && data.keys().hasOnly([
+          'id', 'recipientPhone', 'recipientName', 'relatedRequestId',
+          'deliveryMode', 'status', 'messagePreview', 'providerMessageId', 'errorMessage',
+          'sentByUid', 'sentByName', 'createdAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.recipientPhone is string && data.recipientPhone.size() >= 5 && data.recipientPhone.size() <= 30
+        && data.deliveryMode in ['cloud_api', 'wa_me_fallback']
+        && data.status in ['sent', 'opened_link', 'failed']
+        && data.messagePreview is string && data.messagePreview.size() >= 1 && data.messagePreview.size() <= 500
+        && data.sentByUid is string && data.sentByUid.size() >= 1 && data.sentByUid.size() <= 128
+        && data.createdAt is string && data.createdAt.size() <= 40;
+    }
+
+    function isValidPaymentTransferRequest(data) {
+      return data.keys().hasAll(['id', 'studentId', 'studentName', 'studentUid', 'monthKey', 'amount', 'method', 'receiptCode', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'studentId', 'studentName', 'studentUid', 'parentPhone', 'grade',
+          'monthKey', 'amount', 'method', 'senderPhoneLast4', 'transactionRef',
+          'targetWalletPhone', 'receiptImageDataUrl', 'receiptCode', 'notes',
+          'status', 'rejectionReason', 'reviewedByUid', 'reviewedByName', 'createdPaymentId',
+          'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.studentId is string && data.studentName is string && data.studentUid is string
+        && data.monthKey is string && data.monthKey.size() >= 4 && data.monthKey.size() <= 20
+        && data.amount is number && data.amount > 0 && data.amount <= 50000
+        && data.method in ['vodafone_cash', 'instapay', 'fawry', 'bank']
+        && (!('receiptImageDataUrl' in data) || (data.receiptImageDataUrl is string && data.receiptImageDataUrl.size() <= 480000))
+        && data.receiptCode is string && data.receiptCode.size() >= 4 && data.receiptCode.size() <= 64
+        && data.status in ['pending', 'approved', 'rejected']
+        && data.createdAt is string && data.updatedAt is string;
+    }
+
+    function qnaDeptId(questionId) {
+      return get(/databases/$(database)/documents/diplomaQna/$(questionId)).data.departmentId;
+    }
+
+    function isChatEnabledForDept(deptId) {
+      return !(deptId in get(/databases/$(database)/documents/settings/platform).data.get('disabledChatDepartmentIds', []));
+    }
+
+    function isValidDeletedRecord(data) {
+      return data.keys().hasAll(['id', 'entityType', 'entityId', 'title', 'deletedByUid', 'deletedByName', 'deletedAt', 'payload'])
+        && data.keys().hasOnly([
+          'id', 'entityType', 'entityId', 'title', 'deletedByUid', 'deletedByName', 'deletedAt', 'restoredAt', 'payload'
+        ])
+        && data.id is string && data.id.size() <= 128
+        && data.entityType in ['student', 'group', 'exam', 'libraryItem', 'diplomaMember', 'diplomaSource', 'diplomaTask']
+        && data.entityId is string && data.entityId.size() <= 128
+        && data.title is string && data.title.size() <= 240
+        && data.deletedByUid is string && data.deletedByName is string
+        && data.deletedAt is string && data.payload is map;
+    }
+
+    function isValidUserSession(data) {
+      return data.keys().hasAll(['sessionId', 'uid', 'displayName', 'roleLabel', 'deviceLabel', 'browser', 'platform', 'createdAt', 'lastSeenAt'])
+        && data.keys().hasOnly([
+          'sessionId', 'uid', 'displayName', 'email', 'roleLabel', 'deviceLabel', 'browser', 'platform',
+          'createdAt', 'lastSeenAt', 'revokedAt', 'revokedByUid'
+        ])
+        && data.sessionId is string && data.sessionId.size() <= 128
+        && data.uid is string && data.uid.size() <= 128
+        && data.displayName is string && data.displayName.size() <= 150
+        && data.roleLabel is string && data.deviceLabel is string
+        && data.createdAt is string && data.lastSeenAt is string;
+    }
+
+    function isValidSecurityAlert(data) {
+      return data.keys().hasAll(['id', 'severity', 'category', 'title', 'detail', 'actorUid', 'actorName', 'acknowledged', 'createdAt'])
+        && data.keys().hasOnly([
+          'id', 'severity', 'category', 'title', 'detail', 'actorUid', 'actorName', 'targetId', 'acknowledged', 'createdAt'
+        ])
+        && data.id is string && data.id.size() <= 128
+        && data.severity in ['high', 'medium', 'info']
+        && data.category in ['permissions', 'deletion', 'auth', 'backup', 'session']
+        && data.title is string && data.title.size() <= 200
+        && data.detail is string && data.detail.size() <= 1000
+        && data.actorUid is string && data.actorName is string
+        && data.acknowledged is bool && data.createdAt is string;
+    }
+
+    function isValidBackupSnapshot(data) {
+      return data.keys().hasAll(['id', 'scope', 'recordCount', 'integrityOk', 'checksum', 'createdByUid', 'source', 'createdAt'])
+        && data.keys().hasOnly([
+          'id', 'scope', 'recordCount', 'integrityOk', 'checksum', 'createdByUid', 'source', 'createdAt', 'warnings'
+        ])
+        && data.id is string && data.id.size() <= 128
+        && data.recordCount is number && data.recordCount >= 0
+        && data.integrityOk is bool
+        && data.source in ['manual', 'auto']
+        && data.createdAt is string;
+    }
+
+    // Collections
+    match /teachers/{teacherId} {
+      allow get: if isTeacher() || (isSignedIn() && request.auth.uid == teacherId);
+      allow list: if isTeacher();
+      allow create, update, delete: if isOwnerEmail() && isValidId(teacherId) && (request.method == 'delete' || isValidTeacher(incoming()));
+    }
+
+    match /portalInvites/{inviteHash} {
+      allow get: if isSignedIn() && isValidId(inviteHash);
+      allow list: if hasTeacherPermission('students');
+      allow create, update: if isValidId(inviteHash) && isValidPortalInvite(incoming()) && (
+        hasTeacherPermission('students')
+        || (
+          request.method == 'update'
+          && isSignedIn()
+          && existing().used == false
+          && incoming().used == true
+          && incoming().claimedByUid == request.auth.uid
+          && incoming().diff(existing()).affectedKeys().hasOnly(['used', 'claimedByUid'])
+        )
+      );
+      allow delete: if hasTeacherPermission('students') && isValidId(inviteHash);
+    }
+
+    match /userLinks/{uid} {
+      allow get: if hasTeacherPermission('students') || (isSignedIn() && request.auth.uid == uid);
+      allow list: if hasTeacherPermission('students');
+      allow create, update: if isValidId(uid) && (
+        (request.method == 'create' && isValidUserLink(incoming()) && (
+          hasTeacherPermission('students') || (
+            isSignedIn()
+            && request.auth.uid == uid
+            && exists(/databases/$(database)/documents/portalInvites/$(incoming().inviteHash))
+            && getAfter(/databases/$(database)/documents/portalInvites/$(incoming().inviteHash)).data.claimedByUid == request.auth.uid
+            && incoming().role == get(/databases/$(database)/documents/portalInvites/$(incoming().inviteHash)).data.role
+            && incoming().studentId == get(/databases/$(database)/documents/portalInvites/$(incoming().inviteHash)).data.studentId
+          )
+        ))
+        || (request.method == 'update' && (
+          hasTeacherPermission('students') || (
+            isSignedIn()
+            && request.auth.uid == uid
+            && incoming().uid == existing().uid
+            && incoming().role == existing().role
+            && incoming().studentId == existing().studentId
+            && incoming().diff(existing()).affectedKeys().hasOnly(['studentIds', 'inviteHash'])
+          )
+        ))
+      );
+      allow delete: if hasTeacherPermission('students') && isValidId(uid);
+    }
+
+    match /settings/{settingId} {
+      allow get: if settingId == 'platform' || isSignedIn();
+      allow list: if isSignedIn();
+      allow create, delete: if isOwnerEmail() && isValidId(settingId);
+      allow update: if isValidId(settingId) && (
+        isOwnerEmail()
+        || (
+          settingId == 'platform'
+          && isDiplomaMaster()
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'diplomaUniversities',
+            'diplomaEligibilityConfig',
+            'whatsappTemplates',
+            'disabledChatDepartmentIds',
+            'archivedNoticeIds',
+            'updatedAt'
+          ])
+        )
+      );
+    }
+
+    match /groups/{groupId} {
+      allow get, list: if isSignedIn();
+      allow create, update: if hasAnyTeacherPerm(['students', 'attendance']) && isValidId(groupId) && isValidGroup(incoming());
+      allow delete: if hasTeacherPermission('students') && isValidId(groupId);
+    }
+
+    match /students/{studentId} {
+      allow get: if isValidId(studentId) && (
+        hasAnyTeacherPerm(['students', 'attendance', 'payments', 'exams', 'announcements'])
+        || isLinkedStudent(studentId)
+        || isLinkedParentOf(studentId)
+      );
+      allow list: if hasAnyTeacherPerm(['students', 'attendance', 'payments', 'exams', 'announcements']);
+      allow create, update: if isValidId(studentId) && isValidStudent(incoming()) && (
+        isOwnerEmail()
+        || (request.method == 'create' && hasTeacherPermission('students'))
+        || (request.method == 'update' && (
+          (hasTeacherPermission('students') && incoming().stage == existing().stage && incoming().system == existing().system)
+          || (isSignedIn() && isLinkedStudent(studentId) && isValidStudentSelfEnrollUpdate(incoming()))
+        ))
+      );
+      allow delete: if isOwnerEmail() && isValidId(studentId);
+
+      match /privateNotes/{noteId} {
+        allow get, list: if hasTeacherPermission('students');
+        allow create, update, delete: if hasTeacherPermission('students') && isValidId(noteId);
+      }
+    }
+
+    match /studentPortals/{studentId} {
+      allow get: if isValidId(studentId) && (
+        hasAnyTeacherPerm(['students', 'attendance', 'payments', 'exams'])
+        || isLinkedStudent(studentId)
+        || isLinkedParentOf(studentId)
+      );
+      allow list: if hasAnyTeacherPerm(['students', 'attendance', 'payments', 'exams']);
+      allow create: if hasTeacherPermission('students') && isValidId(studentId);
+      allow delete: if isOwnerEmail() && isValidId(studentId);
+      allow update: if isValidId(studentId) && (
+        hasAnyTeacherPerm(['students', 'attendance', 'payments', 'exams'])
+        || (
+          isSignedIn()
+          && isLinkedStudent(studentId)
+          && isValidStudentPortalSelfEnrollUpdate(incoming(), studentId)
+        )
+      );
+    }
+
+    match /scheduleSlots/{slotId} {
+      allow get, list: if isSignedIn();
+      allow create, update, delete: if hasTeacherPermission('attendance') && isValidId(slotId);
+    }
+
+    match /attendanceRecords/{recordId} {
+      allow get, list, create, update, delete: if hasTeacherPermission('attendance');
+    }
+
+    match /evaluations/{evalId} {
+      allow get, list, create, update, delete: if hasTeacherPermission('attendance');
+    }
+
+    match /payments/{paymentId} {
+      allow get, list, create, update, delete: if hasTeacherPermission('payments');
+    }
+
+    match /libraryItems/{itemId} {
+      allow get, list: if hasTeacherPermission('library') || hasTeacherPermission('exams') || (isSignedIn() && resource.data.sharedWithStudents == true);
+      allow create, update, delete: if hasTeacherPermission('library') && isValidId(itemId);
+    }
+
+    match /questionBank/{questionId} {
+      allow get, list: if hasTeacherPermission('exams');
+      allow create, update, delete: if hasTeacherPermission('exams') && isValidId(questionId);
+    }
+
+    match /exams/{examId} {
+      allow get, list: if hasTeacherPermission('exams') || (isSignedIn() && resource.data.published == true);
+      allow create, update: if hasTeacherPermission('exams') && isValidId(examId) && isValidExam(incoming());
+      allow delete: if hasTeacherPermission('exams') && isValidId(examId);
+    }
+
+    match /examTemplates/{templateId} {
+      allow get, list, create, update, delete: if hasTeacherPermission('exams');
+    }
+
+    match /examAnswerKeys/{examId} {
+      allow get, list, create, update, delete: if hasTeacherPermission('exams');
+    }
+
+    match /examAttempts/{attemptId} {
+      allow get: if hasTeacherPermission('exams') || (
+        isSignedIn() && (
+          existing().studentUid == request.auth.uid
+          || isLinkedParentOf(existing().studentId)
+        )
+      );
+      allow list: if hasTeacherPermission('exams') || (isSignedIn() && resource.data.studentUid == request.auth.uid);
+      allow create: if isValidId(attemptId) && (
+        hasTeacherPermission('exams') || (
+          isSignedIn()
+          && isValidAttemptCreate(incoming())
+          && isLinkedStudent(incoming().studentId)
+        )
+      );
+      allow update: if isValidId(attemptId) && (
+        hasTeacherPermission('exams') || (
+          isSignedIn()
+          && existing().studentUid == request.auth.uid
+          && isValidAttemptStudentUpdate(incoming())
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'answers', 'status', 'submittedAt', 'objectiveScore', 'totalScore', 'gradingReceipt', 'questionBreakdown', 'tabSwitchCount'
+          ])
+        )
+      );
+      allow delete: if hasTeacherPermission('exams') && isValidId(attemptId);
+    }
+
+    match /remedialAssignments/{assignmentId} {
+      allow get, list: if hasTeacherPermission('exams') || (
+        isSignedIn() && (isLinkedStudent(resource.data.studentId) || isLinkedParentOf(resource.data.studentId))
+      );
+      allow create, delete: if hasTeacherPermission('exams') && isValidId(assignmentId);
+      allow update: if isValidId(assignmentId) && (
+        hasTeacherPermission('exams') || (
+          isSignedIn()
+          && isLinkedStudent(existing().studentId)
+          && incoming().studentId == existing().studentId
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'postScorePct', 'studentAnswers', 'completedAt'])
+          && incoming().status in ['assigned', 'completed']
+        )
+      );
+    }
+
+    match /practiceSessions/{sessionId} {
+      allow get, list: if hasTeacherPermission('exams') || (
+        isSignedIn() && (resource.data.studentUid == request.auth.uid || isLinkedParentOf(resource.data.studentId))
+      );
+      allow create: if isValidId(sessionId) && (
+        hasTeacherPermission('exams') || (isSignedIn() && isValidPracticeSessionCreate(incoming()))
+      );
+      allow update, delete: if hasTeacherPermission('exams') && isValidId(sessionId);
+    }
+
+    match /studentAchievements/{studentId} {
+      allow get: if isValidId(studentId) && (hasTeacherPermission('students') || isLinkedStudent(studentId) || isLinkedParentOf(studentId));
+      allow list: if hasTeacherPermission('students');
+      allow create, update: if isValidId(studentId) && isValidAchievementWrite(incoming(), studentId) && (
+        hasTeacherPermission('students') || isLinkedStudent(studentId)
+      );
+      allow delete: if isOwnerEmail() && isValidId(studentId);
+    }
+
+    match /pointRewards/{rewardId} {
+      allow get, list: if hasTeacherPermission('students');
+      allow create, update: if hasTeacherPermission('students') && isValidId(rewardId) && isValidPointReward(incoming());
+      allow delete: if hasTeacherPermission('students') && isValidId(rewardId);
+    }
+
+    match /groupLeaderboard/{groupId} {
+      allow get, list: if isSignedIn();
+      allow create, update: if (hasTeacherPermission('students') || hasTeacherPermission('attendance') || hasTeacherPermission('exams')) && isValidId(groupId) && isValidGroupLeaderboard(incoming());
+      allow delete: if hasTeacherPermission('students') && isValidId(groupId);
+    }
+
+    match /interactiveActivities/{activityId} {
+      allow get, list: if hasTeacherPermission('library') || hasTeacherPermission('exams') || (isSignedIn() && resource.data.published == true);
+      allow create, update, delete: if hasTeacherPermission('library') && isValidId(activityId);
+    }
+
+    match /rewardStoreItems/{itemId} {
+      allow get, list: if isSignedIn();
+      allow create, update: if isValidId(itemId) && (
+        (hasTeacherPermission('students') && isValidRewardStoreItem(incoming()))
+        || (
+          request.method == 'update'
+          && isSignedIn()
+          && incoming().diff(existing()).affectedKeys().hasOnly(['stock'])
+          && incoming().stock is number
+          && existing().stock >= 1
+          && incoming().stock == existing().stock - 1
+        )
+      );
+      allow delete: if hasTeacherPermission('students') && isValidId(itemId);
+    }
+
+    match /rewardRedemptions/{redemptionId} {
+      allow get, list: if hasTeacherPermission('students') || (
+        isSignedIn() && (resource.data.studentUid == request.auth.uid || isLinkedParentOf(resource.data.studentId))
+      );
+      allow create: if isValidId(redemptionId) && (
+        hasTeacherPermission('students') || (isSignedIn() && isValidRewardRedemptionCreate(incoming()))
+      );
+      allow update, delete: if hasTeacherPermission('students') && isValidId(redemptionId);
+    }
+
+    match /makeupRequests/{requestId} {
+      allow get, list: if hasTeacherPermission('attendance') || (
+        isSignedIn() && (resource.data.studentUid == request.auth.uid || isLinkedParentOf(resource.data.studentId))
+      );
+      allow create: if isValidId(requestId) && (
+        hasTeacherPermission('attendance') || (isSignedIn() && isValidMakeupRequestCreate(incoming()))
+      );
+      allow update, delete: if hasTeacherPermission('attendance') && isValidId(requestId);
+    }
+
+    match /booklets/{bookletId} {
+      allow get, list: if hasTeacherPermission('payments');
+      allow create, update, delete: if hasTeacherPermission('payments') && isValidId(bookletId);
+    }
+
+    match /bookletDistributions/{distId} {
+      allow get, list: if hasTeacherPermission('payments');
+      allow create, update, delete: if hasTeacherPermission('payments') && isValidId(distId);
+    }
+
+    match /studentQuestions/{questionId} {
+      allow get, list: if hasTeacherPermission('exams') || (
+        isSignedIn() && (resource.data.studentUid == request.auth.uid || isLinkedParentOf(resource.data.studentId))
+      );
+      allow create: if isValidId(questionId) && (
+        hasTeacherPermission('exams') || (isSignedIn() && isValidStudentQuestionCreate(incoming()))
+      );
+      allow update, delete: if hasTeacherPermission('exams') && isValidId(questionId);
+    }
+
+    match /liveQuizSessions/{sessionId} {
+      allow get, list: if isSignedIn();
+      allow create, update, delete: if hasTeacherPermission('exams') && isValidId(sessionId);
+    }
+
+    match /expenses/{expenseId} {
+      allow get, list: if hasTeacherPermission('payments');
+      allow create, update: if hasTeacherPermission('payments') && isValidId(expenseId) && isValidExpense(incoming());
+      allow delete: if hasTeacherPermission('payments') && isValidId(expenseId);
+    }
+
+    match /homeworkSubmissions/{submissionId} {
+      allow get, list: if hasTeacherPermission('exams') || (
+        isSignedIn() && (resource.data.studentUid == request.auth.uid || isLinkedParentOf(resource.data.studentId))
+      );
+      allow create: if isValidId(submissionId) && (
+        hasTeacherPermission('exams') || (isSignedIn() && isValidHomeworkCreate(incoming()))
+      );
+      allow update, delete: if hasTeacherPermission('exams') && isValidId(submissionId);
+    }
+
+    match /joinRequests/{requestId} {
+      allow get, list: if hasTeacherPermission('students') || (isSignedIn() && resource.data.uid == request.auth.uid);
+      allow create: if isSignedIn() && isValidId(requestId) && isValidJoinRequestCreate(incoming());
+      allow update: if hasTeacherPermission('students') && isValidId(requestId);
+      allow delete: if hasTeacherPermission('students') && isValidId(requestId);
+    }
+
+    match /announcements/{announcementId} {
+      allow get, list: if isSignedIn();
+      allow create, update, delete: if hasTeacherPermission('announcements') && isValidId(announcementId);
+    }
+
+    match /auditLogs/{logId} {
+      allow get, list: if hasTeacherPermission('settings');
+      allow create: if isTeacher() && isValidId(logId);
+      allow update, delete: if false;
+    }
+
+    match /previewInvites/{token} {
+      allow get: if isValidId(token) && (isTeacher() || (resource != null && resource.data.active == true));
+      allow list: if isOwnerEmail();
+      allow create, update: if isOwnerEmail() && isValidId(token) && isValidPreviewInvite(incoming()) && incoming().token == token;
+      allow delete: if isOwnerEmail() && isValidId(token);
+    }
+
+    match /platformInvites/{inviteId} {
+      allow get: if isValidId(inviteId) && inviteId.size() >= 16;
+      allow list: if isOwnerEmail();
+      allow create, update: if isValidId(inviteId) && isValidPlatformInvite(incoming()) && incoming().inviteId == inviteId && (
+        isOwnerEmail()
+        || (
+          request.method == 'update'
+          && existing().active == true
+          && (existing().maxUses == 0 || existing().usedCount < existing().maxUses)
+          && incoming().inviteType == existing().inviteType
+          && incoming().active == existing().active
+          && incoming().maxUses == existing().maxUses
+          && incoming().createdAt == existing().createdAt
+          && incoming().teacherName == existing().teacherName
+          && incoming().usedCount == existing().usedCount + 1
+          && incoming().lastOpenedAt is string
+          && incoming().lastOpenedAt.size() >= 10
+          && incoming().diff(existing()).affectedKeys().hasOnly(['usedCount', 'lastOpenedAt', 'usageLogs'])
+        )
+      );
+      allow delete: if isOwnerEmail() && isValidId(inviteId);
+    }
+
+    match /diplomaTracks/{trackId} {
+      allow get, list: if isSignedIn();
+      allow create, update: if (isDiplomaMaster() || hasGlobalDiplomaPerm('curriculum_manage')) && isValidId(trackId) && isValidDiplomaTrack(incoming()) && incoming().id == trackId && (request.method == 'create' || incoming().createdAt == existing().createdAt);
+      allow delete: if (isDiplomaMaster() || hasGlobalDiplomaPerm('curriculum_manage')) && isValidId(trackId);
+    }
+
+    match /diplomaCohorts/{cohortId} {
+      allow get, list: if isSignedIn();
+      allow create, update: if (isDiplomaMaster() || hasGlobalDiplomaPerm('curriculum_manage')) && isValidId(cohortId) && isValidDiplomaCohort(incoming()) && incoming().id == cohortId && (request.method == 'create' || incoming().createdAt == existing().createdAt);
+      allow delete: if (isDiplomaMaster() || hasGlobalDiplomaPerm('curriculum_manage')) && isValidId(cohortId);
+    }
+
+    match /diplomaCourses/{courseId} {
+      allow get, list: if isSignedIn();
+      allow create, update: if isValidId(courseId) && isValidDiplomaCourse(incoming()) && incoming().id == courseId && (
+        isDiplomaMaster()
+        || hasGlobalDiplomaPerm('curriculum_manage')
+        || (hasGlobalDiplomaPerm('sources') && (request.method == 'create' || incoming().createdAt == existing().createdAt))
+        || (request.method == 'create' && isDiplomaDeptAdmin())
+        || (request.method == 'update' && incoming().createdAt == existing().createdAt && hasDiplomaCourseAdminAnyPerm(courseId, ['sources', 'content_approval', 'curriculum_manage']))
+      );
+      allow delete: if (isDiplomaMaster() || hasGlobalDiplomaPerm('curriculum_manage')) && isValidId(courseId);
+    }
+
+    match /diplomaUnits/{unitId} {
+      allow get, list: if isDiplomaMember();
+      allow create, update: if isValidId(unitId) && isValidDiplomaUnit(incoming()) && incoming().id == unitId && (
+        (request.method == 'create' && hasDiplomaCourseAdminPerm(incoming().courseId, 'sources'))
+        || (request.method == 'update' && incoming().createdAt == existing().createdAt && hasDiplomaCourseAdminAnyPerm(existing().courseId, ['sources', 'content_approval']))
+      );
+      allow delete: if isValidId(unitId) && hasDiplomaCourseAdminPerm(existing().courseId, 'sources');
+    }
+
+    match /diplomaLessons/{lessonId} {
+      allow get, list: if isDiplomaMember();
+      allow create, update: if isValidId(lessonId) && isValidDiplomaLesson(incoming()) && incoming().id == lessonId && (
+        (request.method == 'create' && hasDiplomaCourseAdminPerm(incoming().courseId, 'sources'))
+        || (request.method == 'update' && incoming().createdAt == existing().createdAt && hasDiplomaCourseAdminAnyPerm(existing().courseId, ['sources', 'content_approval']))
+      );
+      allow delete: if isValidId(lessonId) && hasDiplomaCourseAdminPerm(existing().courseId, 'sources');
+    }
+
+    match /diplomaQuestionBank/{questionId} {
+      allow get, list: if isDiplomaMember();
+      allow create, update: if isValidId(questionId) && isValidDiplomaBankQuestion(incoming()) && incoming().id == questionId && (
+        (request.method == 'create' && hasDiplomaAdminPerm(incoming().departmentId, 'exams'))
+        || (request.method == 'update' && incoming().createdAt == existing().createdAt && hasDiplomaAdminPerm(existing().departmentId, 'exams'))
+      );
+      allow delete: if isValidId(questionId) && hasDiplomaAdminPerm(existing().departmentId, 'exams');
+    }
+
+    match /diplomaInvites/{inviteId} {
+      allow get: if isSignedIn() && isValidId(inviteId);
+      allow list: if isDiplomaMaster() || (isDiplomaAnyAdmin() && (!('adminPermissions' in diplomaMemberData()) || 'students_manage' in diplomaMemberData().adminPermissions || 'admins_manage' in diplomaMemberData().adminPermissions));
+      allow create, update: if isValidId(inviteId) && isValidDiplomaInvite(incoming()) && incoming().inviteId == inviteId && (
+        isDiplomaMaster()
+        || (request.method == 'create' && (
+          (isDiplomaAnyAdmin() && hasDiplomaAdminPerm(incoming().departmentId, 'students_manage') && (!('memberRole' in incoming()) || incoming().memberRole == 'member') && (!('adminAccessMode' in incoming()) || incoming().adminAccessMode == 'scoped'))
+          || (hasGlobalDiplomaPerm('admins_manage') && (!('adminAccessMode' in incoming()) || incoming().adminAccessMode == 'scoped'))
+        ))
+        || (request.method == 'update' && (
+          (
+            (
+              (isDiplomaAnyAdmin() && (!('departmentId' in existing()) || hasDiplomaAdminPerm(existing().departmentId, 'students_manage')))
+              || (hasGlobalDiplomaPerm('admins_manage') && (!('adminAccessMode' in existing()) || existing().adminAccessMode == 'scoped'))
+            )
+            && incoming().diff(existing()).affectedKeys().hasOnly(['active', 'revokedAt', 'revokedByUid'])
+          ) || (
+            isSignedIn()
+            && request.auth.token.email_verified == true
+            && existing().active == true
+            && (
+              (
+                (!('inviteMode' in existing()) || existing().inviteMode == 'single')
+                && existing().used == false
+                && incoming().used == true
+                && incoming().claimedByUid == request.auth.uid
+                && incoming().diff(existing()).affectedKeys().hasOnly(['used', 'usedCount', 'claimedByUid', 'claimedByName'])
+              ) || (
+                ('inviteMode' in existing())
+                && existing().inviteMode == 'multi'
+                && (!('maxUses' in existing()) || existing().maxUses == 0 || !('usedCount' in existing()) || existing().usedCount < existing().maxUses)
+                && incoming().usedCount == (('usedCount' in existing() ? existing().usedCount : 0) + 1)
+                && incoming().claimedByUid == request.auth.uid
+                && incoming().diff(existing()).affectedKeys().hasOnly(['usedCount', 'used', 'claimedByUid', 'claimedByName'])
+              )
+            )
+          )
+        ))
+      );
+      allow delete: if isValidId(inviteId) && (
+        isDiplomaMaster()
+        || (isDiplomaAnyAdmin() && (!('departmentId' in existing()) || hasDiplomaAdminPerm(existing().departmentId, 'students_manage')))
+        || (hasGlobalDiplomaPerm('admins_manage') && (!('adminAccessMode' in existing()) || existing().adminAccessMode == 'scoped'))
+      );
+    }
+
+    match /diplomaMembers/{memberId} {
+      allow get, list: if isDiplomaMaster()
+        || (isSignedIn() && (memberId == request.auth.uid || resource.data.uid == request.auth.uid))
+        || (isDiplomaMember() && (memberHasUnscopedDept() || resource.data.departmentId == diplomaMemberData().departmentId));
+      allow create, update: if isValidId(memberId) && isValidDiplomaMember(incoming()) && incoming().uid == memberId && (
+        isOwnerEmail()
+        || (isDiplomaMaster() && (
+          request.method == 'create'
+          || !('email' in existing())
+          || !(existing().email is string)
+          || existing().email.lower() != 'am0502881@gmail.com'
+        ))
+        || (request.method == 'create' && (
+          isSignedIn()
+          && request.auth.token.email_verified == true
+          && request.auth.uid == memberId
+          && incoming().active == true
+          && exists(/databases/$(database)/documents/diplomaInvites/$(incoming().inviteId))
+          && canRedeemDiplomaInvite(get(/databases/$(database)/documents/diplomaInvites/$(incoming().inviteId)).data)
+          && getAfter(/databases/$(database)/documents/diplomaInvites/$(incoming().inviteId)).data.claimedByUid == request.auth.uid
+          && diplomaInviteMatchesMember(incoming(), get(/databases/$(database)/documents/diplomaInvites/$(incoming().inviteId)).data)
+        ))
+        || (request.method == 'create' && hasDiplomaAdminPerm(incoming().departmentId, 'students_manage') && incoming().role == 'member' && (!('adminAccessMode' in incoming()) || incoming().adminAccessMode == 'scoped'))
+        || (request.method == 'create' && hasGlobalDiplomaPerm('admins_manage') && (!('adminAccessMode' in incoming()) || incoming().adminAccessMode == 'scoped') && (!('email' in incoming()) || !(incoming().email is string) || incoming().email.lower() != 'am0502881@gmail.com'))
+        || (request.method == 'update' && (
+          (
+            hasGlobalDiplomaPerm('admins_manage')
+            && (!('email' in existing()) || !(existing().email is string) || existing().email.lower() != 'am0502881@gmail.com')
+            && (!('adminAccessMode' in existing()) || existing().adminAccessMode != 'full_diploma_director')
+            && (!('adminAccessMode' in incoming()) || incoming().adminAccessMode == 'scoped')
+            && incoming().createdAt == existing().createdAt
+            && incoming().uid == existing().uid
+          ) || (
+            isDiplomaAnyAdmin()
+            && incoming().role == existing().role
+            && incoming().inviteId == existing().inviteId
+            && incoming().diff(existing()).affectedKeys().hasOnly(['points', 'earnedBadges', 'updatedAt'])
+          ) || (
+            isSignedIn()
+            && request.auth.uid == memberId
+            && incoming().role == existing().role
+            && incoming().active == existing().active
+            && incoming().inviteId == existing().inviteId
+            && incoming().diff(existing()).affectedKeys().hasOnly(['points', 'studyStreakDays', 'lastStreakDate', 'earnedBadges', 'lastActiveAt', 'updatedAt'])
+          )
+        ))
+      );
+      allow delete: if isValidId(memberId) && (
+        isOwnerEmail()
+        || (isDiplomaMaster() && (!('email' in existing()) || !(existing().email is string) || existing().email.lower() != 'am0502881@gmail.com'))
+      );
+    }
+
+    match /diplomaJoinRequests/{requestId} {
+      allow get: if isValidId(requestId) && (
+        isDiplomaMaster()
+        || (isSignedIn() && existing().uid == request.auth.uid)
+        || hasDiplomaAdminPerm(existing().departmentId, 'students_manage')
+      );
+      allow list: if isDiplomaMaster()
+        || (isSignedIn() && resource.data.uid == request.auth.uid)
+        || (isDiplomaAnyAdmin() && (!('adminPermissions' in diplomaMemberData()) || 'students_manage' in diplomaMemberData().adminPermissions));
+      allow create, update: if isValidId(requestId) && isValidDiplomaJoinRequest(incoming()) && incoming().id == requestId && (
+        (
+          request.method == 'create'
+          && incoming().status == 'new'
+          && (!('uid' in incoming()) || (isSignedIn() && incoming().uid == request.auth.uid))
+          && !('reviewedByUid' in incoming())
+          && !('reviewedByName' in incoming())
+          && !('issuedInviteCode' in incoming())
+          && !('adminNotes' in incoming())
+          && !('revokedAt' in incoming())
+          && !('activatedAt' in incoming())
+        )
+        || (request.method == 'update' && incoming().createdAt == existing().createdAt && (
+          isDiplomaMaster()
+          || (hasDiplomaAdminPerm(existing().departmentId, 'students_manage') && (!('applicantType' in existing()) || existing().applicantType != 'faculty_admin'))
+          || (
+            isSignedIn()
+            && existing().uid == request.auth.uid
+            && existing().status == 'needs_info'
+            && incoming().status == 'under_review'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'phone', 'whatsappPhone', 'email', 'trackId', 'trackName', 'departmentId', 'departmentName', 'cohortId', 'cohortName', 'universityCategory', 'universityName', 'facultyName', 'diplomaGrantingCollege', 'academicDepartment', 'unknownDepartmentFlag', 'academicQualification', 'academicTitle', 'requestedRole', 'specialtyBio', 'selectedTeachingSubjects', 'requestedCourseIds', 'notes', 'status', 'statusHistory', 'updatedAt'])
+          )
+          || (
+            isSignedIn()
+            && ('issuedInviteCode' in existing())
+            && existing().issuedInviteCode is string
+            && existing().issuedInviteCode.size() >= 4
+            && incoming().status == 'activated'
+            && incoming().uid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['uid', 'status', 'activatedAt', 'statusHistory', 'updatedAt'])
+          )
+        ))
+      );
+      allow delete: if isDiplomaMaster() && isValidId(requestId);
+    }
+
+    match /diplomaPersonalLibrary/{itemId} {
+      allow get: if isValidId(itemId) && isSignedIn() && existing().ownerUid == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerUid == request.auth.uid;
+      allow create, update: if isDiplomaMember()
+        && isValidId(itemId)
+        && isValidDiplomaPersonalLibraryItem(incoming())
+        && incoming().id == itemId
+        && incoming().ownerUid == request.auth.uid
+        && (request.method == 'create' || (existing().ownerUid == request.auth.uid && incoming().createdAt == existing().createdAt));
+      allow delete: if isSignedIn() && isValidId(itemId) && existing().ownerUid == request.auth.uid;
+    }
+
+    match /diplomaDepartments/{deptId} {
+      allow get, list: if isSignedIn();
+      allow create, update: if (isDiplomaMaster() || hasGlobalDiplomaPerm('curriculum_manage'))
+        && isValidId(deptId)
+        && isValidDiplomaDepartment(incoming())
+        && incoming().id == deptId
+        && (request.method == 'create' || incoming().createdAt == existing().createdAt);
+      allow delete: if (isDiplomaMaster() || hasGlobalDiplomaPerm('curriculum_manage')) && isValidId(deptId);
+    }
+
+    match /diplomaSources/{sourceId} {
+      allow get: if isValidId(sourceId) && canGetDiplomaDeptDoc();
+      allow list: if canListDiplomaDeptDoc();
+      allow create, update: if isDiplomaMember()
+        && isValidId(sourceId)
+        && isValidDiplomaSource(incoming())
+        && incoming().id == sourceId
+        && (
+          (request.method == 'create' && (isDiplomaMaster() || (
+            incoming().createdByUid == request.auth.uid
+            && (!('departmentId' in incoming()) || canAccessDiplomaDept(incoming().departmentId))
+            && (
+              (isDiplomaAnyAdmin() && (!('departmentId' in incoming()) || hasDiplomaAdminAnyPerm(incoming().departmentId, ['sources', 'content_approval'])))
+              || (
+                incoming().approvalStatus == 'pending_review'
+                && (!('approvedForExams' in incoming()) || incoming().approvedForExams == false)
+              )
+            )
+          )))
+          || (request.method == 'update' && incoming().createdAt == existing().createdAt
+            && (!('createdByUid' in existing()) || incoming().createdByUid == existing().createdByUid)
+            && (isDiplomaMaster() || (
+              (!('departmentId' in existing()) ? hasGlobalDiplomaPerm('sources') : hasDiplomaAdminAnyPerm(existing().departmentId, ['sources', 'content_approval']))
+              && (!('departmentId' in incoming()) || canAccessDiplomaDept(incoming().departmentId))
+            ) || (
+              existing().createdByUid == request.auth.uid
+              && canAccessDiplomaDept(existing().departmentId)
+              && (
+                incoming().approvalStatus == existing().approvalStatus
+                || (existing().approvalStatus in ['needs_revision', 'rejected'] && incoming().approvalStatus == 'pending_review')
+              )
+              && (!('approvedForExams' in incoming()) || incoming().approvedForExams == false || (incoming().approvalStatus == existing().approvalStatus && ('approvedForExams' in existing()) && existing().approvedForExams == true))
+            )))
+        );
+      allow delete: if isValidId(sourceId) && (
+        isDiplomaMaster()
+        || hasDiplomaAdminPerm(existing().departmentId, 'sources')
+        || (isDiplomaMember() && existing().createdByUid == request.auth.uid)
+      );
+    }
+
+    match /diplomaExams/{examId} {
+      allow get: if isValidId(examId) && (
+        isDiplomaMaster() || (
+          isDiplomaMember()
+          && (
+            (existing().isPrivate == true && existing().createdByUid == request.auth.uid)
+            || ((!('isPrivate' in existing()) || existing().isPrivate == false) && canAccessDiplomaDept(existing().departmentId))
+          )
+        )
+      );
+      allow list: if isDiplomaMaster() || (
+        isDiplomaMember() && (
+          resource.data.createdByUid == request.auth.uid
+          || (
+            (!('isPrivate' in resource.data) || resource.data.isPrivate == false)
+            && (memberHasUnscopedDept() || resource.data.departmentId == 'dept_general' || resource.data.departmentId == diplomaMemberData().departmentId)
+          )
+        )
+      );
+      allow create, update: if isDiplomaMember()
+        && isValidId(examId)
+        && isValidDiplomaExam(incoming())
+        && incoming().id == examId
+        && (
+          (request.method == 'create' && (isDiplomaMaster() || (
+            incoming().createdByUid == request.auth.uid
+            && (
+              (incoming().examOrigin == 'student_self' && incoming().isPrivate == true && (!('publishedToDept' in incoming()) || incoming().publishedToDept == false))
+              || (
+                canAccessDiplomaDept(incoming().departmentId)
+                && (!('publishedToDept' in incoming()) || incoming().publishedToDept == false || hasDiplomaAdminPerm(incoming().departmentId, 'exams'))
+              )
+            )
+          )))
+          || (request.method == 'update' && incoming().createdAt == existing().createdAt
+            && (!('createdByUid' in existing()) || incoming().createdByUid == existing().createdByUid)
+            && (isDiplomaMaster() || (
+              hasDiplomaAdminPerm(existing().departmentId, 'exams') && incoming().departmentId == existing().departmentId
+            ) || (
+              existing().createdByUid == request.auth.uid && (!('publishedToDept' in incoming()) || incoming().publishedToDept == false)
+            )))
+        );
+      allow delete: if isValidId(examId) && (
+        isDiplomaMaster()
+        || hasDiplomaAdminPerm(existing().departmentId, 'exams')
+        || (isDiplomaMember() && existing().createdByUid == request.auth.uid)
+      );
+    }
+
+    match /diplomaAttempts/{attemptId} {
+      allow get: if isValidId(attemptId) && (
+        isDiplomaMaster()
+        || (isDiplomaMember() && existing().ownerUid == request.auth.uid)
+        || (isDiplomaAnyAdmin() && (!('examOrigin' in existing()) || existing().examOrigin != 'student_self') && canAccessDiplomaDept(existing().departmentId))
+      );
+      allow list: if isDiplomaMaster()
+        || (isDiplomaMember() && resource.data.ownerUid == request.auth.uid)
+        || (isDiplomaAnyAdmin() && (memberHasUnscopedDept() || resource.data.departmentId == diplomaMemberData().departmentId));
+      allow create, update: if isValidId(attemptId)
+        && isValidDiplomaAttempt(incoming())
+        && incoming().id == attemptId
+        && (
+          (request.method == 'create' && isDiplomaMember() && (isDiplomaMaster() || incoming().ownerUid == request.auth.uid))
+          || (request.method == 'update' && (isDiplomaMaster()
+            || (isDiplomaAnyAdmin() && hasDiplomaAdminPerm(existing().departmentId, 'exams') && incoming().ownerUid == existing().ownerUid)
+            || (isDiplomaMember() && existing().ownerUid == request.auth.uid && incoming().ownerUid == request.auth.uid)))
+        );
+      allow delete: if isValidId(attemptId) && (
+        isDiplomaMaster() || (isDiplomaMember() && existing().ownerUid == request.auth.uid)
+      );
+    }
+
+    match /diplomaMistakes/{mistakeId} {
+      allow get: if isValidId(mistakeId) && (
+        isDiplomaMaster() || (isDiplomaMember() && existing().ownerUid == request.auth.uid)
+      );
+      allow list: if isDiplomaMaster() || (isDiplomaMember() && resource.data.ownerUid == request.auth.uid);
+      allow create, update: if isValidId(mistakeId)
+        && isValidDiplomaMistake(incoming())
+        && incoming().id == mistakeId
+        && (
+          (request.method == 'create' && isDiplomaMember() && (isDiplomaMaster() || incoming().ownerUid == request.auth.uid))
+          || (request.method == 'update' && (isDiplomaMaster() || (isDiplomaMember() && existing().ownerUid == request.auth.uid && incoming().ownerUid == request.auth.uid)))
+        );
+      allow delete: if isValidId(mistakeId) && (
+        isDiplomaMaster() || (isDiplomaMember() && existing().ownerUid == request.auth.uid)
+      );
+    }
+
+    match /diplomaChats/{messageId} {
+      allow get: if isValidId(messageId) && canGetDiplomaDeptDoc();
+      allow list: if canListDiplomaDeptDoc();
+      allow create: if isDiplomaMember()
+        && isValidId(messageId)
+        && isValidDiplomaChat(incoming())
+        && incoming().id == messageId
+        && (
+          isDiplomaMaster()
+          || (
+            (incoming().senderRole == diplomaMemberData().role)
+            && canAccessDiplomaDept(incoming().departmentId)
+            && isChatEnabledForDept(incoming().departmentId)
+          )
+        );
+      allow update: if false;
+      allow delete: if isValidId(messageId) && (
+        isDiplomaMaster()
+        || (isDiplomaAnyAdmin() && canAccessDiplomaDept(existing().departmentId))
+        || (isDiplomaMember() && existing().senderUid == request.auth.uid)
+      );
+    }
+
+    match /diplomaTasks/{taskId} {
+      allow get: if isValidId(taskId) && (
+        isDiplomaMaster() || (isDiplomaMember() && (canAccessDiplomaDept(existing().departmentId) || existing().scopeMode == 'shared'))
+      );
+      allow list: if isDiplomaMaster() || (
+        isDiplomaMember() && (memberHasUnscopedDept() || resource.data.scopeMode == 'shared' || resource.data.departmentId == 'dept_general' || resource.data.departmentId == diplomaMemberData().departmentId || (('targetDepartmentIds' in resource.data) && diplomaMemberData().departmentId in resource.data.targetDepartmentIds))
+      );
+      allow create, update: if isValidId(taskId)
+        && isValidDiplomaTask(incoming())
+        && incoming().id == taskId
+        && (
+          (request.method == 'create' && hasDiplomaAdminPerm(incoming().departmentId, 'tasks') && (isDiplomaMaster() || incoming().createdByUid == request.auth.uid))
+          || (request.method == 'update' && incoming().createdAt == existing().createdAt && hasDiplomaAdminPerm(existing().departmentId, 'tasks') && incoming().departmentId == existing().departmentId)
+        );
+      allow delete: if isValidId(taskId) && hasDiplomaAdminPerm(existing().departmentId, 'tasks');
+
+      match /submissions/{subUid} {
+        allow get: if isValidId(subUid) && (
+          isDiplomaMaster()
+          || isDiplomaDeptAdminOf(taskDeptId(taskId))
+          || (isDiplomaMember() && request.auth.uid == subUid && canAccessDiplomaDept(taskDeptId(taskId)))
+        );
+        allow list: if isDiplomaMaster()
+          || isDiplomaDeptAdminOf(taskDeptId(taskId))
+          || (isDiplomaMember() && resource.data.uid == request.auth.uid);
+        allow create, update: if isValidId(subUid)
+          && isValidDiplomaTaskSubmission(incoming())
+          && incoming().taskId == taskId
+          && incoming().uid == subUid
+          && (
+            isDiplomaMaster()
+            || hasDiplomaAdminPerm(taskDeptId(taskId), 'tasks')
+            || (
+              isDiplomaMember()
+              && request.auth.uid == subUid
+              && incoming().status in ['not_started', 'in_progress', 'submitted', 'late']
+              && !('receivedByUid' in incoming())
+              && !('receivedAt' in incoming())
+              && !('reviewedByUid' in incoming())
+              && !('reviewedAt' in incoming())
+              && !('score' in incoming())
+              && !('adminFeedback' in incoming())
+              && canAccessDiplomaDept(incoming().departmentId)
+            )
+          );
+        allow delete: if isValidId(subUid) && (
+          isDiplomaMaster()
+          || hasDiplomaAdminPerm(taskDeptId(taskId), 'tasks')
+          || (isDiplomaMember() && request.auth.uid == subUid)
+        );
+      }
+    }
+
+    match /diplomaNotices/{noticeId} {
+      allow get: if isValidId(noticeId) && canGetDiplomaDeptDoc();
+      allow list: if canListDiplomaDeptDoc();
+      allow create, update: if isValidId(noticeId)
+        && isValidDiplomaNotice(incoming())
+        && incoming().id == noticeId
+        && (
+          (request.method == 'create' && hasDiplomaAdminPerm(incoming().departmentId, 'notices') && (isDiplomaMaster() || (incoming().createdByUid == request.auth.uid && incoming().createdByRole in ['dept_admin', 'track_admin', 'course_admin'])))
+          || (request.method == 'update' && incoming().createdAt == existing().createdAt && hasDiplomaAdminPerm(existing().departmentId, 'notices') && incoming().departmentId == existing().departmentId)
+        );
+      allow delete: if isValidId(noticeId) && hasDiplomaAdminPerm(existing().departmentId, 'notices');
+
+      match /acks/{ackUid} {
+        allow get: if isValidId(ackUid) && (
+          isDiplomaMaster()
+          || isDiplomaDeptAdminOf(noticeDeptId(noticeId))
+          || (isDiplomaMember() && request.auth.uid == ackUid)
+        );
+        allow list: if isDiplomaMaster()
+          || isDiplomaDeptAdminOf(noticeDeptId(noticeId))
+          || (isDiplomaMember() && resource.data.uid == request.auth.uid);
+        allow create, update: if isValidId(ackUid)
+          && isValidDiplomaNoticeAck(incoming())
+          && incoming().noticeId == noticeId
+          && incoming().uid == ackUid
+          && (isDiplomaMaster() || (
+            isDiplomaMember()
+            && request.auth.uid == ackUid
+            && incoming().departmentId == noticeDeptId(noticeId)
+            && canAccessDiplomaDept(incoming().departmentId)
+          ));
+        allow delete: if isDiplomaMaster() && isValidId(ackUid);
+      }
+    }
+
+    match /diplomaStudyProgress/{uid} {
+      allow get: if isValidId(uid) && (
+        isDiplomaMaster() || (isDiplomaMember() && request.auth.uid == uid)
+      );
+      allow list: if isDiplomaMaster();
+      allow create, update: if isValidId(uid)
+        && isValidDiplomaStudyProgress(incoming())
+        && incoming().uid == uid
+        && (isDiplomaMaster() || (isDiplomaMember() && request.auth.uid == uid));
+      allow delete: if isDiplomaMaster() && isValidId(uid);
+    }
+
+    match /diplomaQna/{questionId} {
+      allow get: if isValidId(questionId) && canGetDiplomaDeptDoc();
+      allow list: if canListDiplomaDeptDoc();
+      allow create, update: if isDiplomaMember()
+        && isValidId(questionId)
+        && isValidDiplomaQnaQuestion(incoming())
+        && incoming().id == questionId
+        && (
+          (request.method == 'create' && canAccessDiplomaDept(incoming().departmentId) && (isDiplomaMaster() || incoming().authorUid == request.auth.uid))
+          || (request.method == 'update' && incoming().createdAt == existing().createdAt && incoming().departmentId == existing().departmentId && (
+            isDiplomaMaster()
+            || hasDiplomaAdminPerm(existing().departmentId, 'qna')
+            || (canAccessDiplomaDept(existing().departmentId) && incoming().diff(existing()).affectedKeys().hasOnly(['repliesCount', 'updatedAt']))
+            || (existing().authorUid == request.auth.uid && incoming().authorUid == existing().authorUid)
+          ))
+        );
+      allow delete: if isValidId(questionId) && (
+        isDiplomaMaster()
+        || hasDiplomaAdminPerm(existing().departmentId, 'qna')
+        || (isDiplomaMember() && existing().authorUid == request.auth.uid)
+      );
+
+      match /replies/{replyId} {
+        allow get, list: if isDiplomaMaster() || (isDiplomaMember() && canAccessDiplomaDept(qnaDeptId(questionId)));
+        allow create, update: if isValidId(replyId)
+          && isValidDiplomaQnaReply(incoming())
+          && incoming().id == replyId
+          && incoming().questionId == questionId
+          && (
+            (request.method == 'create' && isDiplomaMember() && incoming().departmentId == qnaDeptId(questionId) && canAccessDiplomaDept(incoming().departmentId) && (isDiplomaMaster() || incoming().authorUid == request.auth.uid))
+            || (request.method == 'update' && (isDiplomaMaster() || hasDiplomaAdminPerm(qnaDeptId(questionId), 'qna')))
+          );
+        allow delete: if isValidId(replyId) && (
+          isDiplomaMaster()
+          || hasDiplomaAdminPerm(qnaDeptId(questionId), 'qna')
+          || (isDiplomaMember() && existing().authorUid == request.auth.uid)
+        );
+      }
+    }
+
+    match /diplomaLessonPlans/{planId} {
+      allow get: if isValidId(planId) && (
+        isDiplomaMaster()
+        || (isDiplomaMember() && (
+          existing().ownerUid == request.auth.uid
+          || (existing().sharedWithDept == true && canAccessDiplomaDept(existing().departmentId))
+        ))
+      );
+      allow list: if isDiplomaMaster() || (
+        isDiplomaMember() && (
+          resource.data.ownerUid == request.auth.uid
+          || (resource.data.sharedWithDept == true && (memberHasUnscopedDept() || resource.data.departmentId == 'dept_general' || resource.data.departmentId == diplomaMemberData().departmentId))
+        )
+      );
+      allow create, update: if isDiplomaMember()
+        && isValidId(planId)
+        && isValidDiplomaLessonPlan(incoming())
+        && incoming().id == planId
+        && (
+          (request.method == 'create' && (isDiplomaMaster() || incoming().ownerUid == request.auth.uid))
+          || (request.method == 'update' && incoming().createdAt == existing().createdAt && (isDiplomaMaster() || (existing().ownerUid == request.auth.uid && incoming().ownerUid == existing().ownerUid)))
+        );
+      allow delete: if isValidId(planId) && (
+        isDiplomaMaster() || (isDiplomaMember() && existing().ownerUid == request.auth.uid)
+      );
+    }
+
+    match /diplomaStudyGroups/{groupId} {
+      allow get, list: if isDiplomaMaster() || (isDiplomaMember() && (memberHasUnscopedDept() || !('departmentId' in resource.data) || resource.data.departmentId == 'dept_general' || resource.data.departmentId == diplomaMemberData().departmentId));
+      allow create, update: if isDiplomaMember() && isValidId(groupId) && isValidDiplomaStudyGroup(incoming()) && incoming().id == groupId && (
+        (request.method == 'create' && (isDiplomaMaster() || incoming().creatorUid == request.auth.uid))
+        || (request.method == 'update' && incoming().createdAt == existing().createdAt && (
+          isDiplomaMaster()
+          || isDiplomaAnyAdmin()
+          || existing().creatorUid == request.auth.uid
+          || incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'memberNames', 'updatedAt'])
+        ))
+      );
+      allow delete: if isValidId(groupId) && (isDiplomaMaster() || isDiplomaAnyAdmin() || (isDiplomaMember() && existing().creatorUid == request.auth.uid));
+    }
+
+    match /diplomaContentReports/{reportId} {
+      allow get, list: if isDiplomaMaster() || isDiplomaAnyAdmin() || (isDiplomaMember() && resource.data.reporterUid == request.auth.uid);
+      allow create, update: if isValidId(reportId) && isValidDiplomaContentReport(incoming()) && incoming().id == reportId && (
+        (request.method == 'create' && isDiplomaMember() && incoming().reporterUid == request.auth.uid && incoming().status == 'open')
+        || (request.method == 'update' && incoming().createdAt == existing().createdAt && (isDiplomaMaster() || isDiplomaAnyAdmin()))
+      );
+      allow delete: if isDiplomaMaster() && isValidId(reportId);
+    }
+
+    match /diplomaNotifications/{notificationId} {
+      allow get, list: if isDiplomaMaster() || isDiplomaMember();
+      allow create, update: if isDiplomaMember() && isValidId(notificationId) && isValidDiplomaNotification(incoming()) && incoming().id == notificationId && (
+        request.method == 'create'
+        || isDiplomaMaster()
+        || incoming().diff(existing()).affectedKeys().hasOnly(['readByUids'])
+      );
+      allow delete: if isDiplomaMaster() && isValidId(notificationId);
+    }
+
+    match /diplomaActivityLogs/{logId} {
+      allow get, list: if isDiplomaMaster() || (
+        isDiplomaAnyAdmin() && (memberHasUnscopedDept() || resource.data.departmentId == diplomaMemberData().departmentId)
+      );
+      allow create: if isDiplomaMember()
+        && isValidId(logId)
+        && isValidDiplomaActivityLog(incoming())
+        && incoming().id == logId
+        && (isDiplomaMaster() || incoming().actorUid == request.auth.uid);
+      allow update, delete: if isDiplomaMaster() && isValidId(logId);
+    }
+
+    match /diplomaCompetitions/{competitionId} {
+      allow get, list: if isDiplomaMaster() || (
+        isDiplomaMember() && (memberHasUnscopedDept() || !('departmentId' in resource.data) || resource.data.departmentId == '' || resource.data.departmentId == 'dept_general' || resource.data.departmentId == diplomaMemberData().departmentId)
+      );
+      allow create, update: if isDiplomaMember() && isValidId(competitionId) && isValidDiplomaCompetition(incoming()) && incoming().id == competitionId && (
+        (request.method == 'create' && (isDiplomaMaster() || incoming().challengerUid == request.auth.uid))
+        || (request.method == 'update' && incoming().createdAt == existing().createdAt && (
+          isDiplomaMaster()
+          || hasDiplomaAdminAnyPerm(existing().departmentId, ['exams', 'competitions_manage'])
+          || hasGlobalDiplomaPerm('competitions_manage')
+          || incoming().diff(existing()).affectedKeys().hasOnly(['entries', 'status', 'winnerUid', 'winnerName', 'opponentUid', 'opponentName', 'updatedAt'])
+        ))
+      );
+      allow delete: if isValidId(competitionId) && (
+        isDiplomaMaster()
+        || hasDiplomaAdminAnyPerm(existing().departmentId, ['exams', 'competitions_manage'])
+        || hasGlobalDiplomaPerm('competitions_manage')
+        || (isDiplomaMember() && existing().challengerUid == request.auth.uid)
+      );
+    }
+
+    match /diplomaPointLogs/{logId} {
+      allow get, list: if isDiplomaMaster() || (
+        isDiplomaMember() && (
+          resource.data.targetUid == request.auth.uid
+          || isDiplomaAnyAdmin()
+        )
+      );
+      allow create: if isDiplomaMember()
+        && isValidId(logId)
+        && isValidDiplomaPointLog(incoming())
+        && incoming().id == logId
+        && (isDiplomaMaster() || incoming().actorUid == request.auth.uid);
+      allow update, delete: if isDiplomaMaster() && isValidId(logId);
+    }
+
+    match /diplomaRewardItems/{itemId} {
+      allow get, list: if isDiplomaMember();
+      allow create, update: if isValidId(itemId) && isValidDiplomaRewardItem(incoming()) && incoming().id == itemId && (
+        isDiplomaMaster()
+        || isDiplomaAnyAdmin()
+        || (request.method == 'update' && isDiplomaMember() && incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'updatedAt']) && existing().stock >= 1 && incoming().stock == existing().stock - 1)
+      );
+      allow delete: if isValidId(itemId) && (isDiplomaMaster() || isDiplomaAnyAdmin());
+    }
+
+    match /diplomaRewardRedemptions/{redemptionId} {
+      allow get, list: if isDiplomaMaster() || isDiplomaAnyAdmin() || (isDiplomaMember() && resource.data.uid == request.auth.uid);
+      allow create: if isDiplomaMember()
+        && isValidId(redemptionId)
+        && isValidDiplomaRewardRedemption(incoming())
+        && incoming().id == redemptionId
+        && (isDiplomaMaster() || (incoming().uid == request.auth.uid && incoming().status == 'pending'));
+      allow update, delete: if isValidId(redemptionId) && (isDiplomaMaster() || isDiplomaAnyAdmin());
+    }
+
+    match /diplomaCustomBlocks/{blockId} {
+      allow get, list: if isDiplomaMember();
+      allow create, update: if isValidId(blockId) && isValidDiplomaCustomBlock(incoming()) && incoming().id == blockId && (
+        isDiplomaMaster()
+        || isDiplomaAnyAdmin()
+        || (request.method == 'update' && isDiplomaMember() && incoming().diff(existing()).affectedKeys().hasOnly(['votes', 'updatedAt']))
+      );
+      allow delete: if isValidId(blockId) && (isDiplomaMaster() || isDiplomaAnyAdmin());
+    }
+
+    match /diplomaConfig/{configId} {
+      allow get, list: if isDiplomaMember();
+      allow create, update: if isValidId(configId) && isDiplomaMaster() && isValidDiplomaPointsConfig(incoming()) && incoming().id == configId;
+      allow delete: if isValidId(configId) && isDiplomaMaster();
+    }
+
+    match /verifiedCertificates/{certCode} {
+      allow get: if isValidId(certCode);
+      allow list: if isTeacher() || isDiplomaAnyAdmin();
+      allow create, update: if isValidId(certCode)
+        && (isTeacher() || isDiplomaAnyAdmin())
+        && isValidVerifiedCertificate(incoming())
+        && incoming().certCode == certCode;
+      allow delete: if isValidId(certCode) && isOwnerEmail();
+    }
+
+    match /videoLessons/{lessonId} {
+      allow get, list: if isTeacher() || isDiplomaMember() || (isSignedIn() && resource.data.published == true);
+      allow create, update: if isValidId(lessonId)
+        && isValidVideoLesson(incoming())
+        && incoming().id == lessonId
+        && (hasAnyTeacherPerm(['library', 'exams']) || isDiplomaAnyAdmin());
+      allow delete: if isValidId(lessonId)
+        && (hasAnyTeacherPerm(['library', 'exams']) || isDiplomaAnyAdmin());
+    }
+
+    match /videoProgress/{progressId} {
+      allow get, list: if hasAnyTeacherPerm(['exams', 'students'])
+        || (isSignedIn() && (
+          resource.data.uid == request.auth.uid
+          || isLinkedStudent(resource.data.studentId)
+          || isLinkedParentOf(resource.data.studentId)
+        ));
+      allow create, update: if isValidId(progressId)
+        && isValidVideoProgress(incoming())
+        && incoming().id == progressId
+        && (
+          hasTeacherPermission('exams')
+          || (
+            isSignedIn()
+            && incoming().uid == request.auth.uid
+            && (isLinkedStudent(incoming().studentId) || isDiplomaMember())
+          )
+        );
+      allow delete: if isValidId(progressId) && isOwnerEmail();
+    }
+
+    match /smartWhiteboards/{boardId} {
+      allow get, list: if isTeacher() || isDiplomaMember() || (isSignedIn() && resource.data.sharedWithStudents == true);
+      allow create, update: if isValidId(boardId)
+        && isValidSmartWhiteboard(incoming())
+        && incoming().id == boardId
+        && (hasAnyTeacherPerm(['library', 'exams']) || isDiplomaAnyAdmin());
+      allow delete: if isValidId(boardId)
+        && (hasAnyTeacherPerm(['library', 'exams']) || isDiplomaAnyAdmin());
+    }
+
+    match /paymentTransferRequests/{requestId} {
+      allow get, list: if hasTeacherPermission('payments')
+        || isOwnerEmail()
+        || (isSignedIn() && (
+          resource.data.studentUid == request.auth.uid
+          || isLinkedStudent(resource.data.studentId)
+          || isLinkedParentOf(resource.data.studentId)
+        ));
+      allow create, update: if isValidId(requestId)
+        && isValidPaymentTransferRequest(incoming())
+        && incoming().id == requestId
+        && (
+          hasTeacherPermission('payments')
+          || isOwnerEmail()
+          || (
+            request.method == 'create'
+            && isSignedIn()
+            && incoming().studentUid == request.auth.uid
+            && incoming().status == 'pending'
+            && (isLinkedStudent(incoming().studentId) || isLinkedParentOf(incoming().studentId))
+          )
+        )
+        && (request.method == 'create' || incoming().createdAt == existing().createdAt);
+      allow delete: if isValidId(requestId) && (hasTeacherPermission('payments') || isOwnerEmail());
+    }
+
+    match /deletedRecords/{recordId} {
+      allow get, list: if isOwnerEmail();
+      allow create: if isValidId(recordId)
+        && isValidDeletedRecord(incoming())
+        && incoming().id == recordId
+        && (isOwnerEmail() || isTeacher() || isDiplomaAnyAdmin())
+        && incoming().deletedByUid == request.auth.uid;
+      allow update, delete: if isValidId(recordId) && isOwnerEmail();
+    }
+
+    match /userSessions/{sessionId} {
+      allow get, list: if isOwnerEmail() || (isSignedIn() && resource.data.uid == request.auth.uid);
+      allow create, update: if isValidId(sessionId) && isValidUserSession(incoming()) && incoming().sessionId == sessionId && (
+        (request.method == 'create' && isSignedIn() && incoming().uid == request.auth.uid && !('revokedAt' in incoming()))
+        || (request.method == 'update' && (
+          isOwnerEmail()
+          || (isSignedIn() && existing().uid == request.auth.uid && incoming().uid == existing().uid && !('revokedAt' in incoming()) && !('revokedByUid' in incoming()))
+        ))
+      );
+      allow delete: if isValidId(sessionId) && (
+        isOwnerEmail() || (isSignedIn() && existing().uid == request.auth.uid)
+      );
+    }
+
+    match /securityAlerts/{alertId} {
+      allow get, list, update, delete: if isOwnerEmail();
+      allow create: if isSignedIn()
+        && isValidId(alertId)
+        && isValidSecurityAlert(incoming())
+        && incoming().id == alertId
+        && incoming().actorUid == request.auth.uid
+        && (isOwnerEmail() || isTeacher() || isDiplomaAnyAdmin());
+    }
+
+    match /backupSnapshots/{snapshotId} {
+      allow get, list: if isOwnerEmail();
+      allow create: if isOwnerEmail()
+        && isValidId(snapshotId)
+        && isValidBackupSnapshot(incoming())
+        && incoming().id == snapshotId;
+      allow update: if false;
+      allow delete: if isValidId(snapshotId) && isOwnerEmail();
+    }
+
+    match /whatsappDispatchLogs/{logId} {
+      allow get, list: if isOwnerEmail() || isTeacher() || isDiplomaAnyAdmin();
+      allow create: if isValidId(logId)
+        && isSignedIn()
+        && isValidWhatsappDispatchLog(incoming())
+        && incoming().id == logId
+        && (isOwnerEmail() || ((isTeacher() || isDiplomaAnyAdmin()) && incoming().sentByUid == request.auth.uid));
+      allow update, delete: if false;
+    }
+  }
+}
