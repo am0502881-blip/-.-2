@@ -138,11 +138,11 @@ service cloud.firestore {
     }
 
     function canListDiplomaDeptDoc() {
-      return isDiplomaMaster() || (isDiplomaMember() && (memberHasUnscopedDept() || resource.data.departmentId == 'dept_general' || resource.data.departmentId == diplomaMemberData().departmentId));
+      return isDiplomaMaster() || (isDiplomaMember() && (memberHasUnscopedDept() || !('departmentId' in resource.data) || resource.data.departmentId == '' || resource.data.departmentId == 'dept_general' || resource.data.departmentId == diplomaMemberData().departmentId));
     }
 
     function canGetDiplomaDeptDoc() {
-      return isDiplomaMaster() || (isDiplomaMember() && canAccessDiplomaDept(existing().departmentId));
+      return isDiplomaMaster() || (isDiplomaMember() && (!('departmentId' in existing()) || existing().departmentId == '' || canAccessDiplomaDept(existing().departmentId)));
     }
 
     function hasDiplomaCourseAdminAnyPerm(courseId, perms) {
@@ -1979,10 +1979,10 @@ service cloud.firestore {
     match /diplomaQuestionBank/{questionId} {
       allow get, list: if isDiplomaMember();
       allow create, update: if isValidId(questionId) && isValidDiplomaBankQuestion(incoming()) && incoming().id == questionId && (
-        (request.method == 'create' && hasDiplomaAdminPerm(incoming().departmentId, 'exams'))
-        || (request.method == 'update' && incoming().createdAt == existing().createdAt && hasDiplomaAdminPerm(existing().departmentId, 'exams'))
+        (request.method == 'create' && (!('departmentId' in incoming()) || incoming().departmentId == '' ? hasGlobalDiplomaPerm('exams') : hasDiplomaAdminPerm(incoming().departmentId, 'exams')))
+        || (request.method == 'update' && incoming().createdAt == existing().createdAt && (!('departmentId' in existing()) || existing().departmentId == '' ? hasGlobalDiplomaPerm('exams') : hasDiplomaAdminPerm(existing().departmentId, 'exams')))
       );
-      allow delete: if isValidId(questionId) && hasDiplomaAdminPerm(existing().departmentId, 'exams');
+      allow delete: if isValidId(questionId) && (!('departmentId' in existing()) || existing().departmentId == '' ? hasGlobalDiplomaPerm('exams') : hasDiplomaAdminPerm(existing().departmentId, 'exams'));
     }
 
     match /diplomaInvites/{inviteId} {
@@ -2177,7 +2177,7 @@ service cloud.firestore {
               && (!('departmentId' in incoming()) || canAccessDiplomaDept(incoming().departmentId))
             ) || (
               existing().createdByUid == request.auth.uid
-              && canAccessDiplomaDept(existing().departmentId)
+              && (!('departmentId' in existing()) || existing().departmentId == '' || canAccessDiplomaDept(existing().departmentId))
               && (
                 incoming().approvalStatus == existing().approvalStatus
                 || (existing().approvalStatus in ['needs_revision', 'rejected'] && incoming().approvalStatus == 'pending_review')
@@ -2187,7 +2187,7 @@ service cloud.firestore {
         );
       allow delete: if isValidId(sourceId) && (
         isDiplomaMaster()
-        || hasDiplomaAdminPerm(existing().departmentId, 'sources')
+        || (!('departmentId' in existing()) || existing().departmentId == '' ? hasGlobalDiplomaPerm('sources') : hasDiplomaAdminPerm(existing().departmentId, 'sources'))
         || (isDiplomaMember() && existing().createdByUid == request.auth.uid)
       );
     }
@@ -2198,7 +2198,7 @@ service cloud.firestore {
           isDiplomaMember()
           && (
             (existing().isPrivate == true && existing().createdByUid == request.auth.uid)
-            || ((!('isPrivate' in existing()) || existing().isPrivate == false) && canAccessDiplomaDept(existing().departmentId))
+            || ((!('isPrivate' in existing()) || existing().isPrivate == false) && (!('departmentId' in existing()) || existing().departmentId == '' || canAccessDiplomaDept(existing().departmentId)))
           )
         )
       );
@@ -2207,7 +2207,7 @@ service cloud.firestore {
           resource.data.createdByUid == request.auth.uid
           || (
             (!('isPrivate' in resource.data) || resource.data.isPrivate == false)
-            && (memberHasUnscopedDept() || resource.data.departmentId == 'dept_general' || resource.data.departmentId == diplomaMemberData().departmentId)
+            && (memberHasUnscopedDept() || !('departmentId' in resource.data) || resource.data.departmentId == '' || resource.data.departmentId == 'dept_general' || resource.data.departmentId == diplomaMemberData().departmentId)
           )
         )
       );
@@ -2221,22 +2221,23 @@ service cloud.firestore {
             && (
               (incoming().examOrigin == 'student_self' && incoming().isPrivate == true && (!('publishedToDept' in incoming()) || incoming().publishedToDept == false))
               || (
-                canAccessDiplomaDept(incoming().departmentId)
-                && (!('publishedToDept' in incoming()) || incoming().publishedToDept == false || hasDiplomaAdminPerm(incoming().departmentId, 'exams'))
+                (!('departmentId' in incoming()) || incoming().departmentId == '' || canAccessDiplomaDept(incoming().departmentId))
+                && (!('publishedToDept' in incoming()) || incoming().publishedToDept == false || (!('departmentId' in incoming()) || incoming().departmentId == '' ? hasGlobalDiplomaPerm('exams') : hasDiplomaAdminPerm(incoming().departmentId, 'exams')))
               )
             )
           )))
           || (request.method == 'update' && incoming().createdAt == existing().createdAt
             && (!('createdByUid' in existing()) || incoming().createdByUid == existing().createdByUid)
             && (isDiplomaMaster() || (
-              hasDiplomaAdminPerm(existing().departmentId, 'exams') && incoming().departmentId == existing().departmentId
+              (!('departmentId' in existing()) || existing().departmentId == '' ? hasGlobalDiplomaPerm('exams') : hasDiplomaAdminPerm(existing().departmentId, 'exams'))
+              && (('departmentId' in incoming()) == ('departmentId' in existing()) && (!('departmentId' in incoming()) || incoming().departmentId == existing().departmentId))
             ) || (
               existing().createdByUid == request.auth.uid && (!('publishedToDept' in incoming()) || incoming().publishedToDept == false)
             )))
         );
       allow delete: if isValidId(examId) && (
         isDiplomaMaster()
-        || hasDiplomaAdminPerm(existing().departmentId, 'exams')
+        || (!('departmentId' in existing()) || existing().departmentId == '' ? hasGlobalDiplomaPerm('exams') : hasDiplomaAdminPerm(existing().departmentId, 'exams'))
         || (isDiplomaMember() && existing().createdByUid == request.auth.uid)
       );
     }

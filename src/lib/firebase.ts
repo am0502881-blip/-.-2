@@ -11,6 +11,7 @@ import {
   updateProfile,
 } from 'firebase/auth';
 import {
+  getFirestore,
   initializeFirestore,
   memoryLocalCache,
   persistentLocalCache,
@@ -24,8 +25,17 @@ import firebaseConfig from '../../firebase-applet-config.json';
 export const OWNER_EMAIL = 'am0502881@gmail.com';
 
 const app = initializeApp(firebaseConfig);
+const firestoreDatabaseId =
+  (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId ||
+  (firebaseConfig.projectId === 'tough-indexer-97cdj'
+    ? 'ai-studio-remixremix-3d1e7412-0923-4c55-b734-1c671eb2983a'
+    : '(default)');
 
 function createFirestoreClient(): Firestore {
+  const transportSettings =
+    typeof window !== 'undefined'
+      ? { experimentalForceLongPolling: true }
+      : {};
   try {
     return initializeFirestore(
       app,
@@ -33,19 +43,23 @@ function createFirestoreClient(): Firestore {
         localCache: persistentLocalCache({
           tabManager: persistentMultipleTabManager(),
         }),
-        experimentalAutoDetectLongPolling: true,
+        ...transportSettings,
       },
-      firebaseConfig.firestoreDatabaseId
+      firestoreDatabaseId
     );
   } catch {
-    return initializeFirestore(
-      app,
-      {
-        localCache: memoryLocalCache(),
-        experimentalAutoDetectLongPolling: true,
-      },
-      firebaseConfig.firestoreDatabaseId
-    );
+    try {
+      return initializeFirestore(
+        app,
+        {
+          localCache: memoryLocalCache(),
+          ...transportSettings,
+        },
+        firestoreDatabaseId
+      );
+    } catch {
+      return getFirestore(app, firestoreDatabaseId);
+    }
   }
 }
 

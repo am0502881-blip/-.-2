@@ -8,6 +8,7 @@ import {
   GraduationCap,
   LayoutDashboard,
   LogOut,
+  MapPin,
   Moon,
   Search,
   ShieldAlert,
@@ -216,6 +217,9 @@ const PlatformUserGuideView = lazy(() =>
 const OwnerCommandCenterView = lazy(() =>
   import('./components/OwnerCommandCenterView').then((m) => ({ default: m.OwnerCommandCenterView }))
 );
+const GoogleCampusMapModal = lazy(() =>
+  import('./components/GoogleCampusMapModal').then((m) => ({ default: m.GoogleCampusMapModal }))
+);
 
 const VALID_SECTIONS: NavSection[] = [
   'dashboard',
@@ -322,6 +326,14 @@ export default function App() {
     return saved === null ? null : saved === 'true';
   });
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState(false);
+  const [campusMapOpen, setCampusMapOpen] = useState(false);
+
+  useEffect(() => {
+    const handleQuotaExceeded = () => setGmpQuotaExceeded(true);
+    window.addEventListener('gmp-quota-exceeded', handleQuotaExceeded);
+    return () => window.removeEventListener('gmp-quota-exceeded', handleQuotaExceeded);
+  }, []);
 
   // Teacher Platform State
   const [loadingData, setLoadingData] = useState(false);
@@ -2713,12 +2725,45 @@ export default function App() {
     );
   }
 
+  const gmpQuotaBanner = gmpQuotaExceeded ? (
+    <div
+      dir="ltr"
+      className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm no-print"
+    >
+      <span>
+        Google Maps Platform quota reached. If you are the app owner, visit{' '}
+        <a
+          href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
+          target="_blank"
+          rel="noopener noreferrer"
+          className="underline font-semibold text-amber-950 hover:text-amber-800"
+        >
+          maps developer site
+        </a>{' '}
+        for instructions to update your account.
+      </span>
+    </div>
+  ) : null;
+
+  const globalWorkspaceModals = (
+    <Suspense fallback={null}>
+      {campusMapOpen && (
+        <GoogleCampusMapModal
+          open={campusMapOpen}
+          onClose={() => setCampusMapOpen(false)}
+          notify={notify}
+        />
+      )}
+    </Suspense>
+  );
+
   if (
     previewLoginInviteScreen ||
     (!isShowcaseMode && (!firebaseUser || role === 'unlinked'))
   ) {
     return (
       <>
+        {gmpQuotaBanner}
         {previewLoginInviteScreen && firebaseUser && (
           <div className="sticky top-0 z-50 bg-[#0A192F] text-white border-b border-[#C89B3C] px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="font-bold text-[#D4AF37]">
@@ -2782,8 +2827,10 @@ export default function App() {
           stages={settings.stages}
           subjects={settings.subjects}
           verifiedInvite={verifiedInviteNotice}
+          onOpenMap={() => setCampusMapOpen(true)}
           notify={notify}
         />
+        {globalWorkspaceModals}
         <ToastContainer
           toasts={toasts}
           onDismiss={(id) => setToasts((p) => p.filter((t) => t.id !== id))}
@@ -2796,6 +2843,7 @@ export default function App() {
   if (!isShowcaseMode && firebaseUser && (role === 'student' || role === 'parent') && userLink) {
     return (
       <div className="min-h-screen w-full max-w-full overflow-x-clip flex flex-col bg-slate-50 dark:bg-[#071120] text-slate-900 dark:text-slate-100">
+        {gmpQuotaBanner}
         <header className="sticky top-0 z-30 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-[#0A192F]/95 backdrop-blur-md no-print">
           <div className="max-w-7xl w-full mx-auto px-3 sm:px-6 h-14 flex items-center justify-between gap-2 sm:gap-4">
             <div className="flex items-center gap-3 min-w-0">
@@ -2805,6 +2853,15 @@ export default function App() {
               </span>
             </div>
             <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setCampusMapOpen(true)}
+                className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 text-[#0A192F] dark:text-[#D4AF37] hover:border-[#C89B3C]"
+                aria-label="خريطة الكليات"
+                title="خريطة الكليات والفروع (Google Maps)"
+              >
+                <MapPin className="w-4 h-4" />
+              </button>
               <PWAInstallButton compact />
               <button
                 type="button"
@@ -2843,6 +2900,7 @@ export default function App() {
           </Suspense>
         </main>
 
+        {globalWorkspaceModals}
         <ToastContainer
           toasts={toasts}
           onDismiss={(id) => setToasts((p) => p.filter((t) => t.id !== id))}
@@ -2870,6 +2928,7 @@ export default function App() {
     const assignedDeptLabel = isFullDirectorShell ? '' : diplomaMemberProfile?.departmentName || '';
     return (
       <div className="min-h-screen w-full max-w-full overflow-x-clip flex flex-col bg-slate-50 dark:bg-[#071120] text-slate-900 dark:text-slate-100">
+        {gmpQuotaBanner}
         <header className="sticky top-0 z-30 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-[#0A192F]/95 backdrop-blur-md no-print">
           <div className="max-w-7xl w-full mx-auto px-3 sm:px-6 h-14 flex items-center justify-between gap-2 sm:gap-4">
             <div className="flex items-center gap-3 min-w-0">
@@ -2892,6 +2951,15 @@ export default function App() {
               </div>
             </div>
             <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setCampusMapOpen(true)}
+                className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 text-[#0A192F] dark:text-[#D4AF37] hover:border-[#C89B3C]"
+                aria-label="خريطة الكليات"
+                title="خريطة الكليات والفروع (Google Maps)"
+              >
+                <MapPin className="w-4 h-4" />
+              </button>
               <PWAInstallButton compact />
               <button
                 type="button"
@@ -2982,6 +3050,7 @@ export default function App() {
           )}
         </main>
 
+        {globalWorkspaceModals}
         <ToastContainer
           toasts={toasts}
           onDismiss={(id) => setToasts((p) => p.filter((t) => t.id !== id))}
@@ -3112,6 +3181,7 @@ export default function App() {
           sidebarPrefs.collapsed ? 'lg:pr-[76px]' : 'lg:pr-72'
         }`}
       >
+        {gmpQuotaBanner}
         {/* 01 - Unified Top Bar */}
         <TopBarHeader
           activeSectionLabel={activeSectionLabel}
@@ -3159,6 +3229,7 @@ export default function App() {
           securityAlerts={isActualOwner ? ownerSecurityAlerts : []}
           onSelectLibraryItem={(item) => setPreselectedLibraryItem(item)}
           onOpenSmartAssistant={() => handleOpenSmartAssistant()}
+          onOpenMap={() => setCampusMapOpen(true)}
         />
 
         <main ref={mainRef} className="flex-1 max-w-7xl w-full min-w-0 mx-auto px-3 sm:px-8 py-4 sm:py-6 overflow-x-clip space-y-4">
@@ -3998,6 +4069,7 @@ export default function App() {
         />
       </Suspense>
 
+      {globalWorkspaceModals}
       <ToastContainer
         toasts={toasts}
         onDismiss={(id) => setToasts((p) => p.filter((t) => t.id !== id))}

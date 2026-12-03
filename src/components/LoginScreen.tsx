@@ -12,6 +12,7 @@ import {
   KeyRound,
   LogIn,
   LogOut,
+  MapPin,
   MessageCircle,
   Moon,
   Phone,
@@ -118,6 +119,7 @@ interface LoginScreenProps {
   subjects?: string[];
   stages?: string[];
   verifiedInvite?: PlatformInvite | null;
+  onOpenMap?: () => void;
   notify: (type: 'success' | 'error' | 'info', text: string) => void;
 }
 
@@ -170,6 +172,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   subjects,
   stages,
   verifiedInvite,
+  onOpenMap,
   notify,
 }) => {
   const [liveSettings, setLiveSettings] = useState<PlatformSettings>(
@@ -2742,6 +2745,17 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
             </span>
           </div>
           <div className="flex items-center gap-2 shrink-0">
+            {onOpenMap && (
+              <button
+                type="button"
+                onClick={onOpenMap}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-2 text-xs font-semibold text-[#0A192F] dark:text-[#D4AF37] hover:border-[#C89B3C] hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                title="خريطة الكليات والجامعات (Google Maps)"
+              >
+                <MapPin className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">خريطة الكليات</span>
+              </button>
+            )}
             <PWAInstallButton compact />
             <button
               type="button"

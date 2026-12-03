@@ -8,34 +8,29 @@ import http from 'node:http';
 import path from 'node:path';
 import { GoogleGenAI, Type, ThinkingLevel, type FunctionDeclaration } from '@google/genai';
 import { WebSocketServer, type WebSocket } from 'ws';
-import { initializeApp as initializeAdminApp, getApps as getAdminApps } from 'firebase-admin/app';
-import { getAuth as getAdminAuth } from 'firebase-admin/auth';
 import JSZip from 'jszip';
+import firebaseConfig from './firebase-applet-config.json' with { type: 'json' };
+import { adminAuth } from './src/lib/firebase-admin.ts';
+import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
+import {
+  createSqlRecordForUser,
+  getOrCreateUser,
+  getSqlRecordsForUser,
+} from './src/db/users.ts';
 
 const PORT = 3000;
 const OWNER_EMAIL = 'am0502881@gmail.com';
-
-interface FirebaseConfigFile {
-  projectId: string;
-  apiKey: string;
-  firestoreDatabaseId: string;
-}
-
-const firebaseConfig: FirebaseConfigFile = JSON.parse(
-  fs.readFileSync(path.resolve(process.cwd(), 'firebase-applet-config.json'), 'utf8')
-);
-
-const adminApp =
-  getAdminApps().length > 0
-    ? getAdminApps()[0]
-    : initializeAdminApp({ projectId: firebaseConfig.projectId });
-const adminAuth = getAdminAuth(adminApp);
+const FIRESTORE_DATABASE_ID =
+  (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId ||
+  (firebaseConfig.projectId === 'tough-indexer-97cdj'
+    ? 'ai-studio-remixremix-3d1e7412-0923-4c55-b734-1c671eb2983a'
+    : '(default)');
 
 const SEAL_KEY = crypto
   .createHash('sha256')
   .update(
     process.env.EXAM_SEAL_SECRET ||
-      `${firebaseConfig.projectId}:${firebaseConfig.firestoreDatabaseId}:mr-ahmed-aboo-seal-2026`
+      `${firebaseConfig.projectId}:${FIRESTORE_DATABASE_ID}:mr-ahmed-aboo-seal-2026`
   )
   .digest();
 
@@ -97,7 +92,7 @@ async function verifyTeacherViaFirestore(
   if (user.isOwner) return true;
   if (!user.emailVerified) return false;
   try {
-    const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents/teachers/${encodeURIComponent(user.uid)}`;
+    const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${FIRESTORE_DATABASE_ID}/documents/teachers/${encodeURIComponent(user.uid)}`;
     const resp = await fetch(url, {
       headers: { Authorization: `Bearer ${token}` },
     });
@@ -176,7 +171,7 @@ async function getDiplomaMemberContextViaFirestore(
     };
   }
   try {
-    const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents/diplomaMembers/${encodeURIComponent(user.uid)}`;
+    const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${FIRESTORE_DATABASE_ID}/documents/diplomaMembers/${encodeURIComponent(user.uid)}`;
     const resp = await fetch(url, {
       headers: { Authorization: `Bearer ${token}` },
     });
@@ -281,14 +276,53 @@ function verifyReceiptSignature(receiptB64: string): { valid: boolean; payload?:
   }
 }
 
-const ALLOWED_EXTENSIONS = new Set(['.pdf', '.docx', '.txt', '.md', '.png', '.jpg', '.jpeg', '.webp']);
+const ALLOWED_EXTENSIONS = new Set([
+  '.pdf',
+  '.docx',
+  '.pptx',
+  '.txt',
+  '.md',
+  '.csv',
+  '.json',
+  '.rtf',
+  '.html',
+  '.htm',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+]);
+const ALLOWED_MIME_PREFIXES = ['image/', 'text/', 'application/pdf'];
+const ALLOWED_EXACT_MIMES = new Set([
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  'application/rtf',
+  'application/json',
+]);
+
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 15 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
-    const ext = path.extname(file.originalname).toLowerCase();
-    if (!ALLOWED_EXTENSIONS.has(ext)) {
-      cb(new Error('نوع الملف غير مدعوم أو غير مسموح به أمنياً. الأنواع المسموحة: PDF, DOCX, TXT, PNG, JPG, WEBP.'));
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    const mime = (file.mimetype || '').toLowerCase();
+    const mimeOk =
+      ALLOWED_EXACT_MIMES.has(mime) ||
+      ALLOWED_MIME_PREFIXES.some((prefix) => mime.startsWith(prefix));
+    if (ext && !ALLOWED_EXTENSIONS.has(ext) && !mimeOk) {
+      cb(
+        new Error(
+          'نوع الملف غير مدعوم. الأنواع المسموحة: PDF, DOCX, PPTX, TXT, MD, CSV, RTF, PNG, JPG, WEBP.'
+        )
+      );
+      return;
+    }
+    if (!ext && !mimeOk) {
+      cb(
+        new Error(
+          'نوع الملف غير مدعوم. الأنواع المسموحة: PDF, DOCX, PPTX, TXT, MD, CSV, RTF, PNG, JPG, WEBP.'
+        )
+      );
       return;
     }
     cb(null, true);
@@ -312,6 +346,362 @@ function normalizeArabicText(value: string): string {
     .replace(/ى/g, 'ي')
     .replace(/\s+/g, ' ')
     .toLowerCase();
+}
+
+function normalizeArabicDigits(value: string): string {
+  const arabicDigits = '٠١٢٣٤٥٦٧٨٩';
+  return String(value || '').replace(/[٠-٩]/g, (d) => String(arabicDigits.indexOf(d)));
+}
+
+function decodeTextBuffer(buf: Buffer): string {
+  if (!buf || buf.length === 0) return '';
+  // UTF-8 BOM
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    return buf.subarray(3).toString('utf8').trim();
+  }
+  // UTF-16 LE BOM
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+    return new TextDecoder('utf-16le').decode(buf.subarray(2)).trim();
+  }
+  // UTF-16 BE BOM
+  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+    const swapped = Buffer.alloc(buf.length - 2);
+    for (let i = 2; i + 1 < buf.length; i += 2) {
+      swapped[i - 2] = buf[i + 1];
+      swapped[i - 1] = buf[i];
+    }
+    return new TextDecoder('utf-16le').decode(swapped).trim();
+  }
+  // Strict UTF-8 check before Windows-1256 fallback
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(buf).trim();
+  } catch {
+    try {
+      return new TextDecoder('windows-1256').decode(buf).trim();
+    } catch {
+      return buf.toString('utf8').trim();
+    }
+  }
+}
+
+function stripPdfPageMarkers(raw: string): string {
+  return String(raw || '')
+    .replace(/^\s*--\s*\d+\s+of\s+\d+\s*--\s*$/gim, '')
+    .replace(/--\s*\d+\s+of\s+\d+\s*--/gi, '')
+    .trim();
+}
+
+function hasMeaningfulDocumentText(raw: string): boolean {
+  const cleaned = stripPdfPageMarkers(raw);
+  if (!cleaned) return false;
+  const replacementCount = (cleaned.match(/\uFFFD/g) || []).length;
+  if (cleaned.length > 0 && replacementCount / cleaned.length > 0.15) return false;
+  const meaningfulLetters = cleaned.match(/[\u0600-\u06FFa-zA-Z]/g) || [];
+  return meaningfulLetters.length >= 25;
+}
+
+function decodeXmlEntities(text: string): string {
+  return text
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_m, dec) => String.fromCharCode(Number(dec)))
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex) => String.fromCharCode(parseInt(hex, 16)));
+}
+
+async function extractPptxText(buf: Buffer): Promise<string> {
+  const zip = await JSZip.loadAsync(buf);
+  const slideFiles = Object.keys(zip.files)
+    .filter((name) => /^ppt\/slides\/slide\d+\.xml$/i.test(name))
+    .sort((a, b) => {
+      const na = parseInt(a.match(/slide(\d+)\.xml/i)?.[1] || '0', 10);
+      const nb = parseInt(b.match(/slide(\d+)\.xml/i)?.[1] || '0', 10);
+      return na - nb;
+    });
+  const chunks: string[] = [];
+  for (const slideName of slideFiles) {
+    const xml = await zip.files[slideName].async('string');
+    const matches = Array.from(xml.matchAll(/<a:t[^>]*>([\s\S]*?)<\/a:t>/gi))
+      .map((m) => decodeXmlEntities(m[1]).trim())
+      .filter(Boolean);
+    if (matches.length > 0) {
+      chunks.push(matches.join(' '));
+    }
+  }
+  return chunks.join('\n\n').trim();
+}
+
+function extractRtfOrHtmlText(raw: string, ext: string): string {
+  if (ext === '.html' || ext === '.htm') {
+    return decodeXmlEntities(
+      raw
+        .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+        .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+        .replace(/<\/(p|div|li|tr|h[1-6]|br)>/gi, '\n')
+        .replace(/<[^>]+>/g, ' ')
+    )
+      .replace(/[ \t]+/g, ' ')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+  // RTF basic plain text extraction + unicode escapes \uN?
+  return raw
+    .replace(/\\u(-?\d+)\??/g, (_m, codeStr) => {
+      const code = Number(codeStr);
+      const normalized = code < 0 ? code + 65536 : code;
+      return String.fromCharCode(normalized);
+    })
+    .replace(/\\par\b/g, '\n')
+    .replace(/\\line\b/g, '\n')
+    .replace(/\\tab\b/g, ' ')
+    .replace(/\\[a-zA-Z]+-?\d*\s?/g, '')
+    .replace(/[{}]/g, '')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function safeParseAiJson<T>(rawText: string | undefined, fallback: T): T {
+  const raw = String(rawText || '').trim();
+  if (!raw) return fallback;
+  const cleaned = raw
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  try {
+    return JSON.parse(cleaned) as T;
+  } catch {
+    // Try extracting bounded JSON structure
+    const isArrayFallback = Array.isArray(fallback);
+    const startChar = isArrayFallback ? '[' : '{';
+    const endChar = isArrayFallback ? ']' : '}';
+    const startIdx = cleaned.indexOf(startChar);
+    if (startIdx < 0) return fallback;
+    const endIdx = cleaned.lastIndexOf(endChar);
+    if (endIdx > startIdx) {
+      try {
+        return JSON.parse(cleaned.slice(startIdx, endIdx + 1)) as T;
+      } catch {
+        // continue to object recovery for truncated arrays
+      }
+    }
+    if (isArrayFallback) {
+      const recovered: unknown[] = [];
+      let depth = 0;
+      let inStr = false;
+      let escaped = false;
+      let objStart = -1;
+      for (let i = startIdx; i < cleaned.length; i++) {
+        const ch = cleaned[i];
+        if (inStr) {
+          if (escaped) escaped = false;
+          else if (ch === '\\') escaped = true;
+          else if (ch === '"') inStr = false;
+          continue;
+        }
+        if (ch === '"') {
+          inStr = true;
+          continue;
+        }
+        if (ch === '{') {
+          if (depth === 0) objStart = i;
+          depth++;
+        } else if (ch === '}') {
+          depth--;
+          if (depth === 0 && objStart >= 0) {
+            try {
+              recovered.push(JSON.parse(cleaned.slice(objStart, i + 1)));
+            } catch {
+              // ignore malformed object
+            }
+            objStart = -1;
+          }
+        }
+      }
+      if (recovered.length > 0) {
+        return recovered as unknown as T;
+      }
+    }
+    return fallback;
+  }
+}
+
+interface ParsedStructuredDiplomaQuestion {
+  id: string;
+  prompt: string;
+  options: string[];
+  correctIndex: number;
+  correctAnswer: string;
+  explanation: string;
+  focusTip: string;
+  courseName: string;
+  hasExplicitAnswer: boolean;
+}
+
+function mapLetterToOptionIndex(letterRaw: string): number {
+  const ch = normalizeArabicText(letterRaw).replace(/[^ا-يa-z]/g, '');
+  if (!ch) return -1;
+  const first = ch[0];
+  if (first === 'ا' || first === 'a') return 0;
+  if (first === 'ب' || first === 'b') return 1;
+  if (first === 'ج' || first === 'c') return 2;
+  if (first === 'د' || first === 'd') return 3;
+  return -1;
+}
+
+function extractAnswerKeyMap(text: string): Map<number, number> {
+  const map = new Map<number, number>();
+  const normalized = normalizeArabicDigits(text);
+  const keyHeaderMatch = normalized.search(
+    /(?:مفتاح\s+الإجابات|مفتاح\s+الاجابات|الإجابات\s+الصحيحة|الاجابات\s+الصحيحة|نموذج\s+الإجابة|نموذج\s+الاجابة)/i
+  );
+  if (keyHeaderMatch < 0) return map;
+  const keySection = normalized.slice(keyHeaderMatch);
+  const pairRegex =
+    /(?:^|[\s،,;|\n])\(?\s*(\d{1,3})\s*\)?\s*(?:[.\-:\)]|\s)\s*\(?\s*([أإآاابجدهـa-dA-D])\s*\)?(?=$|[\s،,;|\n\-\.\):])/gm;
+  let m: RegExpExecArray | null;
+  while ((m = pairRegex.exec(keySection)) !== null) {
+    const qNum = parseInt(m[1], 10);
+    const optIdx = mapLetterToOptionIndex(m[2]);
+    if (Number.isFinite(qNum) && qNum > 0 && optIdx >= 0) {
+      map.set(qNum, optIdx);
+    }
+  }
+  return map;
+}
+
+function parseStructuredArabicQuestions(
+  rawText: string,
+  courseName: string
+): {
+  questions: ParsedStructuredDiplomaQuestion[];
+  hasMissingAnswers: boolean;
+} {
+  const text = normalizeArabicDigits(stripPdfPageMarkers(rawText)).replace(/\r\n/g, '\n');
+  const answerKeyMap = extractAnswerKeyMap(text);
+
+  // Exclude trailing answer key section when scanning question blocks
+  const keyHeaderIdx = text.search(
+    /(?:^|\n)[^\n]{0,20}(?:مفتاح\s+الإجابات|مفتاح\s+الاجابات|الإجابات\s+الصحيحة|الاجابات\s+الصحيحة|نموذج\s+الإجابة|نموذج\s+الاجابة)/i
+  );
+  const body = keyHeaderIdx > 100 ? text.slice(0, keyHeaderIdx) : text;
+
+  const lines = body.split('\n');
+  interface DraftBlock {
+    qNum: number | null;
+    lines: string[];
+  }
+  const blocks: DraftBlock[] = [];
+  let current: DraftBlock | null = null;
+  const qStartRegex = /^\s*(?:س\s*)?(\d{1,3})\s*[\.\-\):]\s+(.+)$/;
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const match = line.match(qStartRegex);
+    // Avoid mistaking numbered summary bullet for option if it starts with option marker
+    if (match && !/^\s*[أابجد]\s*[\)\.\-:]/.test(line)) {
+      if (current) blocks.push(current);
+      current = { qNum: parseInt(match[1], 10), lines: [match[2].trim()] };
+    } else if (current) {
+      current.lines.push(line);
+    }
+  }
+  if (current) blocks.push(current);
+
+  const parsed: ParsedStructuredDiplomaQuestion[] = [];
+  let missingCount = 0;
+
+  for (let idx = 0; idx < blocks.length; idx++) {
+    const blk = blocks[idx];
+    const joined = blk.lines.join('\n');
+
+    // Check inline answer hint if present
+    let inlineAnsIdx = -1;
+    const inlineAnsMatch = joined.match(
+      /(?:الإجابة(?:\s+الصحيحة)?|الاجابة(?:\s+الصحيحة)?|الحل)\s*[:\-]?\s*\(?\s*([أإآابجدa-dA-D]|صح|خطأ)\s*\)?/i
+    );
+    const cleanedBlockText = joined
+      .replace(
+        /(?:^|\n)\s*(?:الإجابة(?:\s+الصحيحة)?|الاجابة(?:\s+الصحيحة)?|الحل)\s*[:\-]?.*/gi,
+        ''
+      )
+      .trim();
+
+    if (inlineAnsMatch) {
+      const token = inlineAnsMatch[1];
+      if (token === 'صح') inlineAnsIdx = 0;
+      else if (token === 'خطأ') inlineAnsIdx = 1;
+      else inlineAnsIdx = mapLetterToOptionIndex(token);
+    }
+
+    // Extract options: أ) / ب) / ج) / د) (supports newline or inline)
+    const optionMarkerRegex =
+      /(?:^|\s|\n)(?:\(?([أابجد])\s*[\)\.\-:]|\(([a-dA-D])\)|([a-dA-D])[\)\.])\s+/gm;
+    const markerHits: Array<{ letter: string; start: number; contentStart: number }> = [];
+    let om: RegExpExecArray | null;
+    while ((om = optionMarkerRegex.exec(cleanedBlockText)) !== null) {
+      const letter = om[1] || om[2] || om[3] || '';
+      const markerStart = om.index + (om[0].startsWith('\n') || om[0].startsWith(' ') ? 1 : 0);
+      markerHits.push({
+        letter,
+        start: markerStart,
+        contentStart: om.index + om[0].length,
+      });
+    }
+
+    let promptText = '';
+    let options: string[] = [];
+
+    if (markerHits.length >= 2) {
+      promptText = cleanedBlockText.slice(0, markerHits[0].start).trim();
+      const orderedOpts: Array<{ idx: number; text: string }> = [];
+      for (let k = 0; k < markerHits.length; k++) {
+        const cur = markerHits[k];
+        const nextStart = k + 1 < markerHits.length ? markerHits[k + 1].start : cleanedBlockText.length;
+        const optText = cleanedBlockText.slice(cur.contentStart, nextStart).replace(/\s+/g, ' ').trim();
+        const optSlot = mapLetterToOptionIndex(cur.letter);
+        if (optText && optSlot >= 0) {
+          orderedOpts.push({ idx: optSlot, text: optText });
+        }
+      }
+      if (orderedOpts.length >= 2) {
+        options = orderedOpts.slice(0, 4).map((o) => o.text);
+      }
+    } else if (/(?:\(\s*صح\s*(?:أم|أو|\/)\s*خطأ\s*\)|صح\s*\/\s*خطأ|صواب\s*\/\s*خطأ)/i.test(cleanedBlockText)) {
+      promptText = cleanedBlockText
+        .replace(/(?:\(\s*صح\s*(?:أم|أو|\/)\s*خطأ\s*\)|صح\s*\/\s*خطأ|صواب\s*\/\s*خطأ)/gi, '')
+        .trim();
+      options = ['صح', 'خطأ'];
+    }
+
+    if (!promptText || options.length < 2) continue;
+
+    const mappedKeyIdx = blk.qNum !== null && answerKeyMap.has(blk.qNum) ? answerKeyMap.get(blk.qNum)! : -1;
+    const resolvedIdx = inlineAnsIdx >= 0 ? inlineAnsIdx : mappedKeyIdx;
+    const hasExplicitAnswer = resolvedIdx >= 0 && resolvedIdx < options.length;
+    if (!hasExplicitAnswer) missingCount++;
+    const safeIdx = hasExplicitAnswer ? resolvedIdx : 0;
+
+    parsed.push({
+      id: `dqp_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 5)}`,
+      prompt: promptText.replace(/\s+/g, ' ').trim(),
+      options,
+      correctIndex: safeIdx,
+      correctAnswer: options[safeIdx],
+      explanation: hasExplicitAnswer ? `الإجابة المعتمدة وفق مفتاح الأسئلة: ${options[safeIdx]}` : '',
+      focusTip: hasExplicitAnswer ? `تذكّر: ${options[safeIdx]}` : '',
+      courseName,
+      hasExplicitAnswer,
+    });
+  }
+
+  return {
+    questions: parsed,
+    hasMissingAnswers: missingCount > 0,
+  };
 }
 
 interface GeneratedQuestionItem {
@@ -467,17 +857,19 @@ ${trimmedContext || `منهج ${params.subject} - ${params.grade} ${params.unit 
     });
 
     totalTokensUsed += response.usageMetadata?.totalTokenCount || 0;
-    const parsed = JSON.parse((response.text || '[]').trim()) as Array<{
-      type: string;
-      prompt: string;
-      options: string[];
-      correctAnswer: string;
-      explanation: string;
-      difficulty: string;
-      skill?: string;
-      lesson?: string;
-      unit?: string;
-    }>;
+    const parsed = safeParseAiJson<
+      Array<{
+        type: string;
+        prompt: string;
+        options: string[];
+        correctAnswer: string;
+        explanation: string;
+        difficulty: string;
+        skill?: string;
+        lesson?: string;
+        unit?: string;
+      }>
+    >(response.text, []);
 
     for (const item of parsed) {
       const norm = normalizeArabicText(item.prompt);
@@ -530,6 +922,69 @@ async function startServer() {
     });
   });
 
+  app.get('/api/sql/me', requireAuth, async (req: AuthRequest, res: Response) => {
+    try {
+      const uid = req.user?.uid;
+      const email = req.user?.email || '';
+      if (!uid) {
+        res.status(401).json({ error: 'Unauthorized' });
+        return;
+      }
+      const user = await getOrCreateUser(uid, email, req.user?.name || null);
+      res.json({ user });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Failed to sync SQL user';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.get('/api/sql/records', requireAuth, async (req: AuthRequest, res: Response) => {
+    try {
+      const uid = req.user?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Unauthorized' });
+        return;
+      }
+      const records = await getSqlRecordsForUser(uid);
+      res.json({ records });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Failed to fetch SQL records';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/sql/records', requireAuth, async (req: AuthRequest, res: Response) => {
+    try {
+      const uid = req.user?.uid;
+      const email = req.user?.email || '';
+      if (!uid) {
+        res.status(401).json({ error: 'Unauthorized' });
+        return;
+      }
+      const { category, title, details } = req.body as {
+        category?: string;
+        title?: string;
+        details?: string;
+      };
+      if (!category || !category.trim() || !title || !title.trim()) {
+        res.status(400).json({ error: 'Category and title are required' });
+        return;
+      }
+      const record = await createSqlRecordForUser({
+        uid,
+        email,
+        displayName: req.user?.name || null,
+        category,
+        title,
+        details: details || null,
+      });
+      res.status(201).json({ record });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Failed to create SQL record';
+      res.status(500).json({ error: msg });
+    }
+  });
+
   // Extract text (and OCR fallback via Gemini if scanned/image) from uploaded PDF/DOCX/Image
   app.post(
     '/api/library/extract',
@@ -559,26 +1014,53 @@ async function startServer() {
           return;
         }
 
-        const ext = path.extname(file.originalname).toLowerCase();
+        const rawExt = path.extname(file.originalname || '').toLowerCase();
+        const mime = (file.mimetype || '').toLowerCase();
+        const ext =
+          rawExt ||
+          (mime.includes('pdf')
+            ? '.pdf'
+            : mime.includes('wordprocessingml')
+            ? '.docx'
+            : mime.includes('presentationml')
+            ? '.pptx'
+            : mime.startsWith('image/png')
+            ? '.png'
+            : mime.startsWith('image/webp')
+            ? '.webp'
+            : mime.startsWith('image/')
+            ? '.jpg'
+            : '.txt');
+
         let extractedText = '';
         let extractionMethod = 'direct';
 
-        if (ext === '.txt' || ext === '.md') {
-          extractedText = file.buffer.toString('utf8').trim();
+        if (ext === '.txt' || ext === '.md' || ext === '.csv' || ext === '.json') {
+          extractedText = decodeTextBuffer(file.buffer);
+        } else if (ext === '.rtf' || ext === '.html' || ext === '.htm') {
+          extractedText = extractRtfOrHtmlText(decodeTextBuffer(file.buffer), ext);
+        } else if (ext === '.pptx') {
+          extractedText = await extractPptxText(file.buffer);
         } else if (ext === '.docx') {
           const mammoth = (await import('mammoth')).default;
           const result = await mammoth.extractRawText({ buffer: file.buffer });
           extractedText = (result.value || '').trim();
         } else if (ext === '.pdf') {
-          const { PDFParse } = await import('pdf-parse');
-          const parser = new PDFParse({ data: file.buffer });
           try {
-            const pdfData = await parser.getText();
-            extractedText = (pdfData.text || '').trim();
-          } finally {
-            await parser.destroy();
+            const { PDFParse } = await import('pdf-parse');
+            const parser = new PDFParse({ data: file.buffer });
+            try {
+              const pdfData = await parser.getText();
+              extractedText = stripPdfPageMarkers(pdfData.text || '');
+            } finally {
+              await parser.destroy();
+            }
+          } catch (pdfParseErr) {
+            console.warn('pdf-parse direct extraction failed, trying OCR:', pdfParseErr);
+            extractedText = '';
           }
-          if (extractedText.replace(/\s+/g, '').length < 30) {
+
+          if (!hasMeaningfulDocumentText(extractedText)) {
             try {
               const ai = getGeminiClient();
               const ocrResp = await ai.models.generateContent({
@@ -592,11 +1074,14 @@ async function startServer() {
                       },
                     },
                     {
-                      text: 'استخرج النص العربي الموجود في هذا المستند بدقة تامة دون تلخيص أو إضافة، وحافظ على العناوين والفقرات والأسئلة.',
+                      text: 'استخرج النص العربي والإنجليزي الموجود في هذا المستند بدقة تامة دون تلخيص أو إضافة، وحافظ على العناوين والفقرات والأسئلة ومفاتيح الإجابات.',
                     },
                   ],
                 },
-                config: { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } },
+                config: {
+                  thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+                  maxOutputTokens: 8192,
+                },
               });
               const ocrText = (ocrResp.text || '').trim();
               if (ocrText.length > 0) {
@@ -606,10 +1091,10 @@ async function startServer() {
             } catch (ocrErr) {
               console.warn('PDF OCR fallback failed:', ocrErr);
               res.json({
-                extractedText: '',
+                extractedText: hasMeaningfulDocumentText(extractedText) ? extractedText : '',
                 extractionMethod: 'failed',
                 warning:
-                  'الملف يبدو ممسوحاً ضوئياً (صور) وتعذر استخراج النص تلقائياً. يرجى التأكد من تفعيل مفتاح الذكاء الاصطناعي أو لصق النص يدوياً.',
+                  'الملف يبدو ممسوحاً ضوئياً (صور) أو بخط غير مقروء آلياً وتعذر استخراج النص عبر OCR. يمكنك لصق النص يدوياً أو التأكد من إعداد مفتاح الذكاء الاصطناعي.',
                 fileName: file.originalname,
                 fileMime: file.mimetype,
               });
@@ -634,7 +1119,10 @@ async function startServer() {
                   },
                 ],
               },
-              config: { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } },
+              config: {
+                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+                maxOutputTokens: 8192,
+              },
             });
             extractedText = (ocrResp.text || '').trim();
             extractionMethod = 'ocr';
@@ -3502,12 +3990,12 @@ ${groundedNotes ? `\nمعلومات مرجعية تربوية إضافية:\n"""
         },
       });
 
-      const parsed = JSON.parse((structuredResp.text || '{}').trim()) as {
+      const parsed = safeParseAiJson<{
         summary?: string;
         focusPoints?: Array<{ title: string; detail: string; examTrap?: string; importance?: string }>;
         preDiplomaEssentials?: string[];
         comparisons?: Array<{ conceptA: string; conceptB: string; difference: string }>;
-      };
+      }>(structuredResp.text, {});
 
       const focusPoints = (parsed.focusPoints || []).map((fp, idx) => ({
         id: `fp_${Date.now()}_${idx}`,
@@ -3583,7 +4071,7 @@ ${groundedNotes ? `\nمعلومات مرجعية تربوية إضافية:\n"""
         }>;
       };
 
-      const targetCount = Math.min(50, Math.max(3, Number(questionCount) || 15));
+      const targetCount = Math.min(60, Math.max(1, Number(questionCount) || 15));
       const cleanMistakes = Array.isArray(dueMistakes)
         ? dueMistakes.filter((m) => m.prompt && Array.isArray(m.options) && m.options.length >= 2)
         : [];
@@ -3622,8 +4110,10 @@ ${groundedNotes ? `\nمعلومات مرجعية تربوية إضافية:\n"""
       }> = [];
 
       if (freshNeeded > 0) {
+        const trimmedSource = String(sourceText || '').trim().slice(0, 65000);
+        const structuredFallback = parseStructuredArabicQuestions(trimmedSource, courseName);
+
         const ai = getGeminiClient();
-        const trimmedSource = String(sourceText || '').trim().slice(0, 60000);
         const mistakePromptsHint =
           selectedMistakeQuestions.length > 0
             ? `\nتجنب تكرار هذه الأسئلة الموجودة بالفعل:\n${selectedMistakeQuestions.map((q) => `- ${q.prompt}`).join('\n')}`
@@ -3640,7 +4130,7 @@ ${groundedNotes ? `\nمعلومات مرجعية تربوية إضافية:\n"""
 2. ضع رقم الإجابة الصحيحة (0 أو 1 أو 2 أو 3) في correctIndex، والنص الدقيق لها في correctAnswer.`;
 
         const prompt = `أنت واضع امتحانات "بابل شيت" محترف لطلاب الدبلومة العامة في التربية بالجامعات المصرية.
-أنشئ ${freshNeeded} سؤالاً للأستاذ 𝓜𝓡. 𝒜𝒽𝓂𝑒𝒹 𝒜𝒷𝑜𝑜.
+أنشئ ${freshNeeded} سؤالاً.
 
 البيانات:
 - عنوان الامتحان: ${title}
@@ -3663,41 +4153,70 @@ ${trimmedSource || `مقرر الدبلومة العامة في التربية: 
 
 قواعد إلزامية:
 ${styleRule}
-3. ركز على الفهم والتمييز بين النظريات والعلماء والمصطلحات والتطبيقات التربوية (مستوى امتحانات البابل شيت الفعلية).
-4. اكتب explanation واضحاً، وfocusTip من سطر واحد ("قاعدة ذهبية للتثبيت") ليبقى أمام عين المعلم إذا أخطأ.`;
+3. التزم بالمحتوى المرجعي بدقة عالية؛ وإذا كان المحتوى يحتوي على أسئلة جاهزة مع مفتاح إجابات فاعتمد حقائقه ومعلوماته الدقيقة.
+4. ركز على الفهم والتمييز بين النظريات والعلماء والمصطلحات والتطبيقات التربوية (مستوى امتحانات البابل شيت الفعلية).
+5. اكتب explanation واضحاً، وfocusTip من سطر واحد ("قاعدة ذهبية للتثبيت").`;
 
-        const resp = await ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: prompt,
-          config: {
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  prompt: { type: Type.STRING },
-                  options: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  correctIndex: { type: Type.INTEGER },
-                  correctAnswer: { type: Type.STRING },
-                  explanation: { type: Type.STRING },
-                  focusTip: { type: Type.STRING },
-                },
-                required: ['prompt', 'options', 'correctIndex', 'correctAnswer', 'explanation', 'focusTip'],
-              },
-            },
-          },
-        });
-
-        const parsed = JSON.parse((resp.text || '[]').trim()) as Array<{
+        let parsed: Array<{
           prompt: string;
           options: string[];
           correctIndex: number;
           correctAnswer: string;
           explanation: string;
           focusTip: string;
-        }>;
+        }> = [];
+
+        try {
+          const resp = await ai.models.generateContent({
+            model: 'gemini-4-hydrogen',
+            contents: prompt,
+            config: {
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              maxOutputTokens: 8192,
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    prompt: { type: Type.STRING },
+                    options: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    correctIndex: { type: Type.INTEGER },
+                    correctAnswer: { type: Type.STRING },
+                    explanation: { type: Type.STRING },
+                    focusTip: { type: Type.STRING },
+                  },
+                  required: ['prompt', 'options', 'correctIndex', 'correctAnswer', 'explanation', 'focusTip'],
+                },
+              },
+            },
+          });
+          parsed = safeParseAiJson(resp.text, []);
+        } catch (aiErr) {
+          if (structuredFallback.questions.length >= 2 && !structuredFallback.hasMissingAnswers) {
+            parsed = structuredFallback.questions.map((sq) => ({
+              prompt: sq.prompt,
+              options: sq.options,
+              correctIndex: sq.correctIndex,
+              correctAnswer: sq.correctAnswer,
+              explanation: sq.explanation,
+              focusTip: sq.focusTip,
+            }));
+          } else {
+            throw aiErr;
+          }
+        }
+
+        if (parsed.length === 0 && structuredFallback.questions.length >= 2 && !structuredFallback.hasMissingAnswers) {
+          parsed = structuredFallback.questions.map((sq) => ({
+            prompt: sq.prompt,
+            options: sq.options,
+            correctIndex: sq.correctIndex,
+            correctAnswer: sq.correctAnswer,
+            explanation: sq.explanation,
+            focusTip: sq.focusTip,
+          }));
+        }
 
         for (let i = 0; i < parsed.length; i++) {
           const item = parsed[i];
@@ -3728,6 +4247,12 @@ ${styleRule}
       }
 
       const combined = [...selectedMistakeQuestions, ...freshQuestions];
+      if (combined.length === 0) {
+        res.status(422).json({
+          error: 'تعذر توليد أسئلة صالحة من المحتوى المرفق. تأكد من وضوح النص أو حاول تقليل عدد الأسئلة المطلوبة.',
+        });
+        return;
+      }
       res.json({
         questions: combined,
         includesMistakesCount: selectedMistakeQuestions.length,
@@ -4100,9 +4625,28 @@ ${styleRule}
         departmentName?: string;
       };
 
-      const cleaned = String(rawText || '').trim().slice(0, 60000);
+      const cleaned = String(rawText || '').trim().slice(0, 80000);
       if (cleaned.length < 20) {
         res.status(400).json({ error: 'يرجى لصق نص الأسئلة أو الامتحان المراد تحويله أولاً.' });
+        return;
+      }
+
+      // First try exact deterministic parser for structured Arabic MCQ / True-False banks + answer keys
+      const structured = parseStructuredArabicQuestions(cleaned, courseName);
+      if (structured.questions.length >= 2 && !structured.hasMissingAnswers) {
+        res.json({
+          questions: structured.questions.slice(0, 80).map((sq) => ({
+            id: sq.id,
+            prompt: sq.prompt,
+            options: sq.options,
+            correctIndex: sq.correctIndex,
+            correctAnswer: sq.correctAnswer,
+            explanation: sq.explanation,
+            focusTip: sq.focusTip,
+            courseName: sq.courseName,
+          })),
+          parserMethod: 'structured',
+        });
         return;
       }
 
@@ -4113,14 +4657,14 @@ ${departmentName ? `- الشعبة التربوية: ${departmentName}\n` : ''}-
 
 النص الخام:
 """
-${cleaned}
+${cleaned.slice(0, 60000)}
 """
 
 القواعد الإلزامية:
-1. استخرج كل سؤال واضح في النص (حد أقصى 50 سؤالاً).
+1. استخرج كل سؤال واضح في النص (حد أقصى 60 سؤالاً).
 2. إذا كان السؤال اختيار من متعدد، اجعل options تحتوي على 4 اختيارات نظيفة بدون ترقيم أ/ب/ج/د داخل النص.
 3. إذا كان السؤال صح/خطأ، اجعل options تحتوي على ["صح", "خطأ"].
-4. إذا كانت الإجابة الصحيحة مذكورة في النص اعتمدها، وإن لم تكن مذكورة فاستنتجها بدقة تربوية واكتب explanation وfocusTip من سطر واحد.
+4. إذا كانت الإجابة الصحيحة مذكورة في النص أو في مفتاح الإجابات بنهايته فاعتمدها بدقة تامة، وإن لم تكن مذكورة فاستنتجها بدقة تربوية واكتب explanation وfocusTip من سطر واحد.
 5. لا تخترع أسئلة غير مرتبطة بالنص.`;
 
       const resp = await ai.models.generateContent({
@@ -4128,6 +4672,7 @@ ${cleaned}
         contents: prompt,
         config: {
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          maxOutputTokens: 8192,
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.ARRAY,
@@ -4147,16 +4692,18 @@ ${cleaned}
         },
       });
 
-      const parsed = JSON.parse((resp.text || '[]').trim()) as Array<{
-        prompt: string;
-        options: string[];
-        correctIndex: number;
-        correctAnswer: string;
-        explanation: string;
-        focusTip: string;
-      }>;
+      const parsed = safeParseAiJson<
+        Array<{
+          prompt: string;
+          options: string[];
+          correctIndex: number;
+          correctAnswer: string;
+          explanation: string;
+          focusTip: string;
+        }>
+      >(resp.text, []);
 
-      const questions = parsed
+      let questions = parsed
         .map((item, idx) => {
           const opts = Array.isArray(item.options) ? item.options.map((o) => String(o).trim()).filter(Boolean) : [];
           if (!item.prompt || opts.length < 2) return null;
@@ -4180,6 +4727,26 @@ ${cleaned}
           };
         })
         .filter((x): x is NonNullable<typeof x> => Boolean(x));
+
+      if (questions.length < structured.questions.length && structured.questions.length >= 2) {
+        questions = structured.questions.map((sq) => ({
+          id: sq.id,
+          prompt: sq.prompt,
+          options: sq.options,
+          correctIndex: sq.correctIndex,
+          correctAnswer: sq.correctAnswer,
+          explanation: sq.explanation,
+          focusTip: sq.focusTip,
+          courseName: sq.courseName,
+        }));
+      }
+
+      if (questions.length === 0) {
+        res.status(422).json({
+          error: 'لم يتم العثور على أسئلة واضحة قابلة للاستخراج داخل النص المرفق.',
+        });
+        return;
+      }
 
       res.json({ questions });
     } catch (err) {
@@ -4273,7 +4840,7 @@ ${departmentName ? `- الشعبة التربوية: ${departmentName}\n` : ''}-
         },
       });
 
-      const parsed = JSON.parse((resp.text || '{}').trim());
+      const parsed = safeParseAiJson<Record<string, unknown>>(resp.text, {});
       res.json(parsed);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -4348,7 +4915,7 @@ ${departmentName ? `الشعبة: ${departmentName}\n` : ''}استفسار ال�
         },
       });
 
-      const parsed = JSON.parse((resp.text || '{}').trim());
+      const parsed = safeParseAiJson<Record<string, unknown>>(resp.text, {});
       res.json(parsed);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -4430,9 +4997,9 @@ ${departmentName ? `الشعبة: ${departmentName}\n` : ''}استفسار ال�
         },
       });
 
-      const parsed = JSON.parse((resp.text || '{}').trim()) as {
+      const parsed = safeParseAiJson<{
         studyPlanItems?: Array<{ dayLabel: string; courseName: string; topic: string; minutes: number }>;
-      };
+      }>(resp.text, {});
       const items = (parsed.studyPlanItems || []).slice(0, 30).map((it, idx) => ({
         id: `sp_${Date.now()}_${idx}`,
         dayLabel: String(it.dayLabel || `اليوم ${idx + 1}`).trim(),
@@ -4495,7 +5062,7 @@ ${departmentName ? `الشعبة: ${departmentName}\n` : ''}استفسار ال�
         }
       }
 
-      const safeCount = Math.min(25, Math.max(3, Number(questionCount) || 10));
+      const safeCount = Math.min(50, Math.max(1, Number(questionCount) || 10));
       const allowedTypes = new Set([
         'mcq',
         'true_false',
@@ -4509,10 +5076,68 @@ ${departmentName ? `الشعبة: ${departmentName}\n` : ''}استفسار ال�
         .map((t) => String(t).trim())
         .filter((t) => allowedTypes.has(t));
       const finalTypes = requestedTypes.length > 0 ? requestedTypes : ['mcq', 'true_false'];
-      const cleanedMaterials = String(approvedMaterialsText || '').trim().slice(0, 50000);
+      const cleanedMaterials = String(approvedMaterialsText || '').trim().slice(0, 65000);
+      const preferExistingQuestions = Boolean((req.body as { preferExistingQuestions?: boolean }).preferExistingQuestions);
 
       if (cleanedMaterials.length < 30 && !courseName.trim()) {
         res.status(400).json({ error: 'يرجى تحديد المقرر أو اختيار مصادر/دروس معتمدة لتوليد التدريب منها.' });
+        return;
+      }
+
+      const structuredDirect = parseStructuredArabicQuestions(cleanedMaterials, courseName);
+      const now = new Date().toISOString();
+
+      if (
+        preferExistingQuestions &&
+        structuredDirect.questions.length >= 2 &&
+        !structuredDirect.hasMissingAnswers
+      ) {
+        const directRich = structuredDirect.questions.slice(0, safeCount).map((sq, idx) => {
+          const isTf =
+            sq.options.length === 2 && sq.options[0] === 'صح' && sq.options[1] === 'خطأ';
+          const id = `selfq_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 5)}`;
+          return {
+            id,
+            courseId: courseId || undefined,
+            courseName,
+            departmentId: departmentId || undefined,
+            questionType: isTf ? 'true_false' : 'mcq',
+            prompt: sq.prompt,
+            options: sq.options,
+            correctIndex: sq.correctIndex,
+            correctAnswer: sq.correctAnswer,
+            acceptedAnswers: undefined,
+            matchingPairs: undefined,
+            orderingItems: undefined,
+            rubric: undefined,
+            explanation: sq.explanation,
+            focusTip: sq.focusTip,
+            difficulty: 'medium',
+            marks: 1,
+            approvalStatus: 'approved',
+            createdByUid: req.authUser!.uid,
+            createdAt: now,
+            updatedAt: now,
+          };
+        });
+        const legacyDirect = directRich.map((rq) => ({
+          id: rq.id,
+          prompt: rq.prompt,
+          options: rq.options,
+          correctIndex: rq.correctIndex,
+          correctAnswer: rq.correctAnswer,
+          explanation: rq.explanation,
+          focusTip: rq.focusTip,
+          courseName,
+          questionType: rq.questionType,
+          marks: rq.marks,
+        }));
+        res.json({
+          questions: legacyDirect,
+          richQuestions: directRich,
+          examOrigin: 'student_self',
+          isPrivate: true,
+        });
         return;
       }
 
@@ -4541,48 +5166,7 @@ ${cleanedMaterials || `موضوعات المقرر الأكاديمية المع
    - ordering: ضع في orderingItems 3 إلى 5 خطوات مرتبة ترتيباً صحيحاً.
 4. أرفق explanation (تعليل علمي مختصر) وfocusTip (تنبيه امتحاني سريع) لكل سؤال.`;
 
-      const resp = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: prompt,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                questionType: { type: Type.STRING },
-                prompt: { type: Type.STRING },
-                options: { type: Type.ARRAY, items: { type: Type.STRING } },
-                correctIndex: { type: Type.INTEGER },
-                correctAnswer: { type: Type.STRING },
-                acceptedAnswers: { type: Type.ARRAY, items: { type: Type.STRING } },
-                matchingPairs: {
-                  type: Type.ARRAY,
-                  items: {
-                    type: Type.OBJECT,
-                    properties: {
-                      left: { type: Type.STRING },
-                      right: { type: Type.STRING },
-                    },
-                    required: ['left', 'right'],
-                  },
-                },
-                orderingItems: { type: Type.ARRAY, items: { type: Type.STRING } },
-                rubric: { type: Type.STRING },
-                explanation: { type: Type.STRING },
-                focusTip: { type: Type.STRING },
-                difficulty: { type: Type.STRING },
-                marks: { type: Type.INTEGER },
-              },
-              required: ['questionType', 'prompt', 'correctAnswer', 'explanation', 'focusTip'],
-            },
-          },
-        },
-      });
-
-      const raw = JSON.parse((resp.text || '[]').trim()) as Array<{
+      let raw: Array<{
         questionType?: string;
         prompt?: string;
         options?: string[];
@@ -4596,52 +5180,145 @@ ${cleanedMaterials || `موضوعات المقرر الأكاديمية المع
         focusTip?: string;
         difficulty?: string;
         marks?: number;
-      }>;
+      }> = [];
 
-      const now = new Date().toISOString();
-      const richQuestions = raw.slice(0, safeCount).map((q, idx) => {
-        const qType = allowedTypes.has(String(q.questionType || '')) ? String(q.questionType) : 'mcq';
-        const opts =
-          qType === 'true_false'
-            ? ['صح', 'خطأ']
-            : qType === 'mcq'
-              ? (Array.isArray(q.options) ? q.options.slice(0, 4) : []).map((o) => String(o).trim()).filter(Boolean)
-              : [];
-        const safeOpts = qType === 'mcq' && opts.length < 2 ? ['الخيار الأول', 'الخيار الثاني', 'الخيار الثالث', 'الخيار الرابع'] : opts;
-        const cIdx =
-          safeOpts.length > 0
-            ? Math.min(safeOpts.length - 1, Math.max(0, Number(q.correctIndex) || 0))
-            : 0;
-        const id = `selfq_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 5)}`;
-        return {
-          id,
-          courseId: courseId || undefined,
-          courseName,
-          departmentId: departmentId || undefined,
-          questionType: qType,
-          prompt: String(q.prompt || '').trim(),
-          options: safeOpts.length > 0 ? safeOpts : undefined,
-          correctIndex: safeOpts.length > 0 ? cIdx : undefined,
-          correctAnswer:
-            safeOpts.length > 0
-              ? safeOpts[cIdx]
-              : String(q.correctAnswer || '').trim(),
-          acceptedAnswers: Array.isArray(q.acceptedAnswers)
-            ? q.acceptedAnswers.map((a) => String(a).trim()).filter(Boolean)
-            : undefined,
-          matchingPairs: Array.isArray(q.matchingPairs) ? q.matchingPairs.slice(0, 6) : undefined,
-          orderingItems: Array.isArray(q.orderingItems) ? q.orderingItems.slice(0, 8) : undefined,
-          rubric: q.rubric ? String(q.rubric).trim() : undefined,
-          explanation: String(q.explanation || '').trim(),
-          focusTip: String(q.focusTip || '').trim(),
-          difficulty: q.difficulty === 'easy' || q.difficulty === 'hard' ? q.difficulty : 'medium',
-          marks: Math.max(1, Number(q.marks) || 1),
-          approvalStatus: 'approved',
-          createdByUid: req.authUser!.uid,
-          createdAt: now,
-          updatedAt: now,
-        };
-      });
+      try {
+        const resp = await ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: prompt,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            maxOutputTokens: 8192,
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  questionType: { type: Type.STRING },
+                  prompt: { type: Type.STRING },
+                  options: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  correctIndex: { type: Type.INTEGER },
+                  correctAnswer: { type: Type.STRING },
+                  acceptedAnswers: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  matchingPairs: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        left: { type: Type.STRING },
+                        right: { type: Type.STRING },
+                      },
+                      required: ['left', 'right'],
+                    },
+                  },
+                  orderingItems: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  rubric: { type: Type.STRING },
+                  explanation: { type: Type.STRING },
+                  focusTip: { type: Type.STRING },
+                  difficulty: { type: Type.STRING },
+                  marks: { type: Type.INTEGER },
+                },
+                required: ['questionType', 'prompt', 'correctAnswer', 'explanation', 'focusTip'],
+              },
+            },
+          },
+        });
+        raw = safeParseAiJson(resp.text, []);
+      } catch (aiErr) {
+        if (structuredDirect.questions.length >= 2 && !structuredDirect.hasMissingAnswers) {
+          raw = structuredDirect.questions.map((sq) => ({
+            questionType:
+              sq.options.length === 2 && sq.options[0] === 'صح' && sq.options[1] === 'خطأ'
+                ? 'true_false'
+                : 'mcq',
+            prompt: sq.prompt,
+            options: sq.options,
+            correctIndex: sq.correctIndex,
+            correctAnswer: sq.correctAnswer,
+            explanation: sq.explanation,
+            focusTip: sq.focusTip,
+            difficulty: 'medium',
+            marks: 1,
+          }));
+        } else {
+          throw aiErr;
+        }
+      }
+
+      if (raw.length === 0 && structuredDirect.questions.length >= 2 && !structuredDirect.hasMissingAnswers) {
+        raw = structuredDirect.questions.map((sq) => ({
+          questionType:
+            sq.options.length === 2 && sq.options[0] === 'صح' && sq.options[1] === 'خطأ'
+              ? 'true_false'
+              : 'mcq',
+          prompt: sq.prompt,
+          options: sq.options,
+          correctIndex: sq.correctIndex,
+          correctAnswer: sq.correctAnswer,
+          explanation: sq.explanation,
+          focusTip: sq.focusTip,
+          difficulty: 'medium',
+          marks: 1,
+        }));
+      }
+
+      const richQuestions = raw
+        .filter((q) => q.prompt && String(q.prompt).trim().length >= 3)
+        .slice(0, safeCount)
+        .map((q, idx) => {
+          const qType = allowedTypes.has(String(q.questionType || '')) ? String(q.questionType) : 'mcq';
+          const opts =
+            qType === 'true_false'
+              ? ['صح', 'خطأ']
+              : qType === 'mcq'
+                ? (Array.isArray(q.options) ? q.options.slice(0, 4) : []).map((o) => String(o).trim()).filter(Boolean)
+                : [];
+          const safeOpts = qType === 'mcq' && opts.length < 2 ? ['الخيار الأول', 'الخيار الثاني', 'الخيار الثالث', 'الخيار الرابع'] : opts;
+          let cIdx = Number(q.correctIndex);
+          if (safeOpts.length > 0 && (!Number.isInteger(cIdx) || cIdx < 0 || cIdx >= safeOpts.length)) {
+            const matchedOpt = safeOpts.findIndex(
+              (o) => normalizeArabicText(o) === normalizeArabicText(String(q.correctAnswer || ''))
+            );
+            cIdx = matchedOpt >= 0 ? matchedOpt : 0;
+          }
+          const id = `selfq_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 5)}`;
+          return {
+            id,
+            courseId: courseId || undefined,
+            courseName,
+            departmentId: departmentId || undefined,
+            questionType: qType,
+            prompt: String(q.prompt || '').trim(),
+            options: safeOpts.length > 0 ? safeOpts : undefined,
+            correctIndex: safeOpts.length > 0 ? cIdx : undefined,
+            correctAnswer:
+              safeOpts.length > 0
+                ? safeOpts[cIdx]
+                : String(q.correctAnswer || '').trim(),
+            acceptedAnswers: Array.isArray(q.acceptedAnswers)
+              ? q.acceptedAnswers.map((a) => String(a).trim()).filter(Boolean)
+              : undefined,
+            matchingPairs: Array.isArray(q.matchingPairs) ? q.matchingPairs.slice(0, 6) : undefined,
+            orderingItems: Array.isArray(q.orderingItems) ? q.orderingItems.slice(0, 8) : undefined,
+            rubric: q.rubric ? String(q.rubric).trim() : undefined,
+            explanation: String(q.explanation || '').trim(),
+            focusTip: String(q.focusTip || '').trim(),
+            difficulty: q.difficulty === 'easy' || q.difficulty === 'hard' ? q.difficulty : 'medium',
+            marks: Math.max(1, Number(q.marks) || 1),
+            approvalStatus: 'approved',
+            createdByUid: req.authUser!.uid,
+            createdAt: now,
+            updatedAt: now,
+          };
+        });
+
+      if (richQuestions.length === 0) {
+        res.status(422).json({
+          error: 'تعذر توليد أسئلة صالحة للامتحان الذاتي من المحتوى المرفق. يرجى مراجعة النص أو إضافة تفاصيل أكثر.',
+        });
+        return;
+      }
 
       const legacyMcqQuestions = richQuestions.map((rq) => ({
         id: rq.id,

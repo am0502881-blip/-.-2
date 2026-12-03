@@ -55,6 +55,7 @@ import {
   APPROVAL_STATUS_LABELS,
   canAccessCourse,
   canAccessDepartment,
+  doesDiplomaSourceMatchCourse,
   hasDiplomaPerm,
   isSourceExamEligible,
   type DiplomaSharedContext,
@@ -320,7 +321,9 @@ export const DiplomaLibrariesView: React.FC<DiplomaLibrariesViewProps> = ({ ctx 
     for (const s of visibleSources) {
       let targetKey =
         (s.courseId && map.has(s.courseId) ? s.courseId : undefined) ||
-        Array.from(map.values()).find((e) => e.courseName === s.courseName)?.key;
+        Array.from(map.values()).find((e) =>
+          doesDiplomaSourceMatchCourse(s, e.course || { id: e.courseId, name: e.courseName })
+        )?.key;
 
       if (!targetKey) {
         const fallbackName = (s.courseName || 'مادة عامة').trim();
@@ -770,7 +773,9 @@ export const DiplomaLibrariesView: React.FC<DiplomaLibrariesViewProps> = ({ ctx 
       let nextSources = ctx.sources;
       if (oldName !== trimmed) {
         const affected = ctx.sources.filter(
-          (s) => s.courseId === updatedCourse.id || s.courseName === oldName
+          (s) =>
+            doesDiplomaSourceMatchCourse(s, { id: updatedCourse.id, name: oldName }) ||
+            doesDiplomaSourceMatchCourse(s, updatedCourse)
         );
         const savedMap = new Map<string, DiplomaSource>();
         for (const s of affected) {
@@ -982,7 +987,7 @@ export const DiplomaLibrariesView: React.FC<DiplomaLibrariesViewProps> = ({ ctx 
     setEditSrcTitle(s.title);
     const matchedCourse =
       accessibleCourses.find((c) => c.id === s.courseId) ||
-      accessibleCourses.find((c) => c.name === s.courseName);
+      accessibleCourses.find((c) => doesDiplomaSourceMatchCourse(s, c));
     setEditSrcCourseId(matchedCourse?.id || '');
     setEditSrcDeptId(s.departmentId || '');
     setEditSrcFolderSection(s.folderSection || '');
@@ -1003,7 +1008,7 @@ export const DiplomaLibrariesView: React.FC<DiplomaLibrariesViewProps> = ({ ctx 
     try {
       const course = accessibleCourses.find((c) => c.id === editSrcCourseId);
       const dept = ctx.departments.find((d) => d.id === editSrcDeptId);
-      const isReviewer = canApproveContent || ctx.isOwner;
+      const isReviewer = canApproveContent || canManageSources || ctx.isOwner;
       const nextStatus: DiplomaContentApprovalStatus = isReviewer
         ? editSrcApproval
         : editSourceTarget.approvalStatus || 'pending_review';
@@ -1062,14 +1067,14 @@ export const DiplomaLibrariesView: React.FC<DiplomaLibrariesViewProps> = ({ ctx 
       const course = accessibleCourses.find((c) => c.id === srcCourseId);
       const dept = ctx.departments.find((d) => d.id === srcDeptId);
       const now = new Date().toISOString();
-      const isReviewer = canApproveContent || ctx.isOwner;
+      const isReviewer = canApproveContent || canManageSources || ctx.isOwner;
       const resolvedStatus: DiplomaContentApprovalStatus = isReviewer ? srcApproval : 'pending_review';
       const resolvedExamOk = isReviewer ? resolvedStatus === 'approved' && srcApprovedForExams : false;
       const newSource: DiplomaSource = {
         id: makeId('dsrc'),
         title: srcTitle.trim(),
         courseId: course?.id,
-        courseName: course?.name || 'أصول التربية',
+        courseName: course?.name || activeSubject?.courseName || 'عام',
         departmentId: dept?.id || ctx.memberProfile?.departmentId,
         departmentName: dept?.name || ctx.memberProfile?.departmentName,
         trackId: course?.trackIds?.[0] || dept?.trackId,
@@ -1351,11 +1356,11 @@ export const DiplomaLibrariesView: React.FC<DiplomaLibrariesViewProps> = ({ ctx 
               type="button"
               onClick={() => {
                 setSrcDeptId(ctx.memberProfile?.departmentId || '');
-                if (activeSubject?.courseId) setSrcCourseId(activeSubject.courseId);
-                if (activeSubject && selectedSectionName !== 'all') {
-                  setSrcFolderSection(selectedSectionName);
-                }
-                setSrcApprovedForExams(canApproveContent || ctx.isOwner);
+                setSrcCourseId(activeSubject?.courseId || '');
+                setSrcFolderSection(
+                  activeSubject && selectedSectionName !== 'all' ? selectedSectionName : ''
+                );
+                setSrcApprovedForExams(canApproveContent || canManageSources || ctx.isOwner);
                 setAddSourceOpen(true);
               }}
               className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-bold whitespace-nowrap shrink-0 ${
@@ -1734,7 +1739,11 @@ export const DiplomaLibrariesView: React.FC<DiplomaLibrariesViewProps> = ({ ctx 
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                {activeSubject.items.filter(isSourceExamEligible).length > 0 && (
+                {activeSubject.items.some(
+                  (x) =>
+                    isSourceExamEligible(x) ||
+                    (x.createdByUid === ctx.currentUserUid && (x.approvalStatus || 'approved') !== 'rejected')
+                ) && (
                   <>
                     <button
                       type="button"
@@ -1744,13 +1753,18 @@ export const DiplomaLibrariesView: React.FC<DiplomaLibrariesViewProps> = ({ ctx 
                           courseName: activeSubject.courseName,
                           folderSection: selectedSectionName !== 'all' ? selectedSectionName : undefined,
                           sourceIds: activeSubject.items
-                            .filter((x) =>
-                              selectedSectionName === 'all'
-                                ? isSourceExamEligible(x)
-                                : isSourceExamEligible(x) &&
-                                  (x.folderSection?.trim() || DOC_CATEGORY_LABELS[x.docCategory || 'pdf_memo']) ===
-                                    selectedSectionName
-                            )
+                            .filter((x) => {
+                              const usable =
+                                isSourceExamEligible(x) ||
+                                (x.createdByUid === ctx.currentUserUid &&
+                                  (x.approvalStatus || 'approved') !== 'rejected');
+                              return selectedSectionName === 'all'
+                                ? usable
+                                : usable &&
+                                    (x.folderSection?.trim() ||
+                                      DOC_CATEGORY_LABELS[x.docCategory || 'pdf_memo']) ===
+                                      selectedSectionName;
+                            })
                             .map((x) => x.id),
                           openSelfExam: true,
                         })
@@ -2048,7 +2062,7 @@ export const DiplomaLibrariesView: React.FC<DiplomaLibrariesViewProps> = ({ ctx 
                                 </div>
 
                                 <div className="flex items-center gap-1 shrink-0">
-                                  {examEligible ? (
+                                  {(examEligible || (s.createdByUid === ctx.currentUserUid && status !== 'rejected')) ? (
                                     <button
                                       type="button"
                                       onClick={() =>
@@ -2160,7 +2174,9 @@ export const DiplomaLibrariesView: React.FC<DiplomaLibrariesViewProps> = ({ ctx 
                                     <span>تعديل / نقل</span>
                                   </button>
                                 )}
-                                {s.fileDataUrl && !s.extractedText?.trim() && canManageSources && (
+                                {s.fileDataUrl &&
+                                  (!s.extractedText?.trim() || /^--\s*\d+\s+of\s+\d+\s*--/m.test(s.extractedText)) &&
+                                  (canManageSources || canApproveContent || ctx.isOwner || s.createdByUid === ctx.currentUserUid) && (
                                   <button
                                     type="button"
                                     disabled={extractingTextId === s.id}
@@ -2478,7 +2494,7 @@ export const DiplomaLibrariesView: React.FC<DiplomaLibrariesViewProps> = ({ ctx 
             <h3 className="text-base font-bold text-slate-900 dark:text-white">
               {canManageSources ? 'إضافة ملف / مصدر للمكتبة التعليمية' : 'رفع ملف أو ملخص لمراجعة الأدمن'}
             </h3>
-            {!(canApproveContent || ctx.isOwner) && (
+            {!(canApproveContent || canManageSources || ctx.isOwner) && (
               <div className="rounded-xl border border-[#C89B3C]/60 bg-amber-50/70 dark:bg-amber-950/25 p-3 text-[11px] text-amber-900 dark:text-amber-200 leading-relaxed">
                 <strong>آلية المراجعة والاعتماد:</strong> أي ملف ترفعه يدخل أولاً إلى «طابور مراجعة الأدمن». يراجعه الأدمن أولاً ثم إما يعتمده للقراءة داخل مسارك فقط أو يؤكد صلاحيته لدخول الامتحانات وبنك الأسئلة.
               </div>
@@ -2533,7 +2549,7 @@ export const DiplomaLibrariesView: React.FC<DiplomaLibrariesViewProps> = ({ ctx 
                     ))}
                 </select>
               </div>
-              {ctx.isOwner || canApproveContent ? (
+              {ctx.isOwner || canApproveContent || canManageSources ? (
                 <div>
                   <label className="block text-xs font-semibold mb-1">حالة الاعتماد</label>
                   <select
@@ -2556,7 +2572,7 @@ export const DiplomaLibrariesView: React.FC<DiplomaLibrariesViewProps> = ({ ctx 
               )}
             </div>
 
-            {(ctx.isOwner || canApproveContent) && srcApproval === 'approved' && (
+            {(ctx.isOwner || canApproveContent || canManageSources) && srcApproval === 'approved' && (
               <label className="flex items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/50 p-3 text-xs font-semibold cursor-pointer">
                 <input
                   type="checkbox"
@@ -2611,7 +2627,7 @@ export const DiplomaLibrariesView: React.FC<DiplomaLibrariesViewProps> = ({ ctx 
                 </span>
                 <input
                   type="file"
-                  accept=".pdf,.docx,.txt,.md,image/*"
+                  accept=".pdf,.docx,.pptx,.txt,.md,.csv,.rtf,.json,.html,.htm,image/*"
                   onChange={handleFileUpload}
                   className="hidden"
                 />
@@ -2640,11 +2656,21 @@ export const DiplomaLibrariesView: React.FC<DiplomaLibrariesViewProps> = ({ ctx 
             </div>
 
             <div>
-              <label className="block text-xs font-semibold mb-1">نص المذكرة / الملخص (لاستخراج النقاط والبحث)</label>
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <label className="block text-xs font-semibold">نص المذكرة / الملخص (لاستخراج الأسئلة والبحث)</label>
+                <span className={`text-[10px] font-bold ${srcText.trim().length > 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'}`}>
+                  {extractingFile
+                    ? 'جاري القراءة...'
+                    : srcText.trim().length > 0
+                    ? `تم استخراج ${srcText.trim().length.toLocaleString('ar-EG')} حرف`
+                    : 'لا يوجد نص مستخرج بعد'}
+                </span>
+              </div>
               <textarea
                 rows={4}
                 value={srcText}
                 onChange={(e) => setSrcText(e.target.value)}
+                placeholder="يُملأ تلقائياً عند رفع ملف PDF / Word / PowerPoint / نص أو صورة، أو يمكنك لصق النص أو بنك الأسئلة هنا مباشرة..."
                 className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs"
               />
             </div>
@@ -2659,10 +2685,16 @@ export const DiplomaLibrariesView: React.FC<DiplomaLibrariesViewProps> = ({ ctx 
               </button>
               <button
                 type="submit"
-                disabled={saving}
-                className="px-5 py-2 rounded-xl bg-[#0A192F] text-white text-xs font-semibold"
+                disabled={saving || extractingFile}
+                className="px-5 py-2 rounded-xl bg-[#0A192F] text-white text-xs font-semibold disabled:opacity-50"
               >
-                {canManageSources ? 'حفظ المصدر' : 'رفع للمراجعة'}
+                {extractingFile
+                  ? 'جاري قراءة الملف...'
+                  : saving
+                  ? 'جاري الحفظ...'
+                  : canManageSources
+                  ? 'حفظ المصدر'
+                  : 'رفع للمراجعة'}
               </button>
             </div>
           </form>
@@ -3264,7 +3296,7 @@ export const DiplomaLibrariesView: React.FC<DiplomaLibrariesViewProps> = ({ ctx 
                     ))}
                 </select>
               </div>
-              {(canApproveContent || ctx.isOwner) && (
+              {(canApproveContent || canManageSources || ctx.isOwner) && (
                 <div>
                   <label className="block text-xs font-semibold mb-1">حالة الاعتماد</label>
                   <select
@@ -3282,7 +3314,7 @@ export const DiplomaLibrariesView: React.FC<DiplomaLibrariesViewProps> = ({ ctx 
               )}
             </div>
 
-            {(canApproveContent || ctx.isOwner) && editSrcApproval === 'approved' && (
+            {(canApproveContent || canManageSources || ctx.isOwner) && editSrcApproval === 'approved' && (
               <label className="flex items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/50 p-3 text-xs font-semibold cursor-pointer">
                 <input
                   type="checkbox"
@@ -3305,7 +3337,7 @@ export const DiplomaLibrariesView: React.FC<DiplomaLibrariesViewProps> = ({ ctx 
                 </span>
                 <input
                   type="file"
-                  accept=".pdf,.docx,.txt,.md,image/*"
+                  accept=".pdf,.docx,.pptx,.txt,.md,.csv,.rtf,.json,.html,.htm,image/*"
                   onChange={handleEditSourceFileUpload}
                   className="hidden"
                 />
@@ -3334,7 +3366,16 @@ export const DiplomaLibrariesView: React.FC<DiplomaLibrariesViewProps> = ({ ctx 
             </div>
 
             <div>
-              <label className="block text-xs font-semibold mb-1">نص المذكرة / الملخص</label>
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <label className="block text-xs font-semibold">نص المذكرة / الملخص</label>
+                <span className={`text-[10px] font-bold ${editSrcText.trim().length > 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'}`}>
+                  {extractingEditFile
+                    ? 'جاري القراءة...'
+                    : editSrcText.trim().length > 0
+                    ? `النص الحالي: ${editSrcText.trim().length.toLocaleString('ar-EG')} حرف`
+                    : 'لا يوجد نص مستخرج'}
+                </span>
+              </div>
               <textarea
                 rows={4}
                 value={editSrcText}
@@ -3353,10 +3394,10 @@ export const DiplomaLibrariesView: React.FC<DiplomaLibrariesViewProps> = ({ ctx 
               </button>
               <button
                 type="submit"
-                disabled={saving}
-                className="px-5 py-2 rounded-xl bg-[#0A192F] text-white text-xs font-semibold"
+                disabled={saving || extractingEditFile}
+                className="px-5 py-2 rounded-xl bg-[#0A192F] text-white text-xs font-semibold disabled:opacity-50"
               >
-                {saving ? 'جاري الحفظ...' : 'حفظ التعديلات'}
+                {extractingEditFile ? 'جاري قراءة الملف...' : saving ? 'جاري الحفظ...' : 'حفظ التعديلات'}
               </button>
             </div>
           </form>

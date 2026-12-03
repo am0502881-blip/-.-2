@@ -13,6 +13,7 @@ import {
   FileSpreadsheet,
   GraduationCap,
   LogOut,
+  MapPin,
   Menu,
   MessageCircle,
   Monitor,
@@ -102,6 +103,7 @@ interface TopBarHeaderProps {
   securityAlerts?: SecurityAlertEntry[];
   onSelectLibraryItem?: (item: LibraryItem) => void;
   onOpenSmartAssistant?: () => void;
+  onOpenMap?: () => void;
 }
 
 interface SearchResultEntry {
@@ -165,6 +167,7 @@ export const TopBarHeader: React.FC<TopBarHeaderProps> = ({
   securityAlerts = [],
   onSelectLibraryItem,
   onOpenSmartAssistant,
+  onOpenMap,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [searchFocused, setSearchFocused] = useState(false);
@@ -1125,6 +1128,21 @@ export const TopBarHeader: React.FC<TopBarHeaderProps> = ({
             </div>
           )}
         </div>
+
+        {onOpenMap && (
+          <button
+            type="button"
+            onClick={() => {
+              closeAllMenus();
+              onOpenMap();
+            }}
+            className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:border-[#C89B3C] hover:bg-slate-100 dark:hover:bg-slate-800 min-w-[38px] min-h-[38px] flex items-center justify-center text-[#0A192F] dark:text-[#D4AF37]"
+            aria-label="خريطة الكليات والفروع"
+            title="خريطة الكليات والفروع (Google Maps)"
+          >
+            <MapPin className="w-4 h-4" />
+          </button>
+        )}
 
         <PWAInstallButton compact />
 

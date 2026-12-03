@@ -7516,6 +7516,7 @@ export async function generateStudentSelfExamWithAi(payload: {
   questionTypes: DiplomaQuestionType[];
   difficulty: 'easy' | 'medium' | 'hard' | 'mixed';
   approvedMaterialsText: string;
+  preferExistingQuestions?: boolean;
 }): Promise<{
   questions: DiplomaExam['questions'];
   richQuestions: DiplomaBankQuestion[];
@@ -7928,12 +7929,28 @@ export async function extractDiplomaSourceTextFromDataUrl(
 ): Promise<string> {
   const res = await fetch(dataUrl);
   const blob = await res.blob();
-  const extFromMime =
-    (fileMime || blob.type).includes('pdf')
-      ? '.pdf'
-      : (fileMime || blob.type).includes('wordprocessingml')
-      ? '.docx'
-      : '';
+  const resolvedMime = (fileMime || blob.type || '').toLowerCase();
+  const extFromMime = resolvedMime.includes('pdf')
+    ? '.pdf'
+    : resolvedMime.includes('wordprocessingml')
+    ? '.docx'
+    : resolvedMime.includes('presentationml')
+    ? '.pptx'
+    : resolvedMime.includes('png')
+    ? '.png'
+    : resolvedMime.includes('webp')
+    ? '.webp'
+    : resolvedMime.startsWith('image/')
+    ? '.jpg'
+    : resolvedMime.includes('csv')
+    ? '.csv'
+    : resolvedMime.includes('rtf')
+    ? '.rtf'
+    : resolvedMime.includes('html')
+    ? '.html'
+    : resolvedMime.startsWith('text/')
+    ? '.txt'
+    : '';
   const safeName =
     fileName.includes('.') ? fileName : `${fileName || 'source'}${extFromMime || '.pdf'}`;
   const file = new File([blob], safeName, { type: fileMime || blob.type || 'application/pdf' });

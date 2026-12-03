@@ -278,6 +278,40 @@ export function isSourceExamEligible(source: Pick<DiplomaSource, 'approvalStatus
   return source.approvedForExams !== false;
 }
 
+export function normalizeArabicDiplomaText(value?: string): string {
+  return String(value || '')
+    .trim()
+    .replace(/[\u064B-\u065F\u0670]/g, '')
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/\s+/g, ' ')
+    .toLowerCase()
+    .replace(/^(?:مقرر|ماده)\s+/, '')
+    .trim();
+}
+
+export function doesDiplomaSourceMatchCourse(
+  item: { courseId?: string; courseName?: string },
+  course?: { id: string; name: string } | null
+): boolean {
+  if (!course) return true;
+  if (item.courseId && course.id && item.courseId === course.id) return true;
+  const itemNorm = normalizeArabicDiplomaText(item.courseName);
+  const courseNorm = normalizeArabicDiplomaText(course.name);
+  if (!itemNorm || !courseNorm) return false;
+  if (itemNorm === courseNorm) return true;
+  // Also allow matching "اصول البحث الاجرائي" <-> "البحث الاجرائي" / "مقرر البحث الاجرائي"
+  const stripOrigin = (s: string) => s.replace(/^اصول\s+/, '').trim();
+  const itemStem = stripOrigin(itemNorm);
+  const courseStem = stripOrigin(courseNorm);
+  if (itemStem && courseStem && itemStem === courseStem) return true;
+  if (itemStem.length >= 8 && courseStem.length >= 8) {
+    if (itemStem.includes(courseStem) || courseStem.includes(itemStem)) return true;
+  }
+  return false;
+}
+
 export function isDiplomaAdminExpired(
   member?: Pick<DiplomaMember, 'role' | 'adminExpiresAt'> | null
 ): boolean {

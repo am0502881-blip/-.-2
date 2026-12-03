@@ -22,6 +22,7 @@ import {
   ShieldCheck,
   Sparkles,
   Trash2,
+  Upload,
   X,
   Zap,
 } from 'lucide-react';
@@ -42,6 +43,7 @@ import {
   evaluateDiplomaEssayWithAi,
   evaluateLessonUnlockStatus,
   extractDiplomaSourceTextFromDataUrl,
+  extractDiplomaSourceTextFromFile,
   generateDiplomaMcqExam,
   generateStudentSelfExamWithAi,
   logDiplomaActivity,
@@ -68,6 +70,7 @@ import {
   APPROVAL_STATUS_LABELS,
   canAccessCourse,
   canAccessDepartment,
+  doesDiplomaSourceMatchCourse,
   hasDiplomaPerm,
   isSourceExamEligible,
   QUESTION_TYPE_LABELS,
@@ -180,6 +183,9 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
   const [genFromFilesStyle, setGenFromFilesStyle] = useState<'mcq4' | 'true_false' | 'mixed'>('mcq4');
   const [genIncludeMistakes, setGenIncludeMistakes] = useState(false);
   const [generatingFromFiles, setGeneratingFromFiles] = useState(false);
+  const [builderDirectText, setBuilderDirectText] = useState('');
+  const [builderDirectFileName, setBuilderDirectFileName] = useState('');
+  const [builderExtractingFile, setBuilderExtractingFile] = useState(false);
   const [exRequireVideoId, setExRequireVideoId] = useState('');
   const [exMinVideoPct, setExMinVideoPct] = useState(70);
   const [exRequireExamId, setExRequireExamId] = useState('');
@@ -225,6 +231,10 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
   const [selfDiff, setSelfDiff] = useState<'easy' | 'medium' | 'hard' | 'mixed'>('medium');
   const [selfTypes, setSelfTypes] = useState<DiplomaQuestionType[]>(['mcq', 'true_false', 'short_answer']);
   const [generatingSelf, setGeneratingSelf] = useState(false);
+  const [selfDirectText, setSelfDirectText] = useState('');
+  const [selfDirectFileName, setSelfDirectFileName] = useState('');
+  const [selfExtractingFile, setSelfExtractingFile] = useState(false);
+  const [selfPreferExistingQs, setSelfPreferExistingQs] = useState(true);
 
   // Mistake AI note
   const [reinforceMap, setReinforceMap] = useState<Record<string, string>>({});
@@ -256,8 +266,7 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
         const matchedCourse = accessibleCourses.find((c) => c.id === examSubjectFilter);
         return (
           ex.courseId === examSubjectFilter ||
-          ex.courseName === examSubjectFilter ||
-          (matchedCourse ? ex.courseName === matchedCourse.name : false)
+          doesDiplomaSourceMatchCourse(ex, matchedCourse || { id: examSubjectFilter, name: examSubjectFilter })
         );
       })
       .filter((ex) => {
@@ -282,7 +291,11 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
         return q.approvalStatus === 'approved' || q.createdByUid === ctx.currentUserUid;
       })
       .filter((q) => (qFilterType === 'all' ? true : q.questionType === qFilterType))
-      .filter((q) => (qFilterCourse === 'all' ? true : q.courseName === qFilterCourse));
+      .filter((q) =>
+        qFilterCourse === 'all'
+          ? true
+          : doesDiplomaSourceMatchCourse(q, { id: '', name: qFilterCourse })
+      );
   }, [ctx.questionBank, canManageExams, canApproveContent, ctx.currentUserUid, qFilterType, qFilterCourse]);
 
   const serializeSourceContent = (s: DiplomaSource): string => {
@@ -300,14 +313,18 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
   useEffect(() => {
     const scope = ctx.preselectedExamScope;
     if (!scope) return;
-    const matchedCourse = accessibleCourses.find(
-      (c) =>
-        (scope.courseId && c.id === scope.courseId) ||
-        (scope.courseName && c.name === scope.courseName)
+    const matchedCourse = accessibleCourses.find((c) =>
+      doesDiplomaSourceMatchCourse({ courseId: scope.courseId, courseName: scope.courseName }, c)
     );
     const eligibleScopeIds = (scope.sourceIds || []).filter((id) => {
       const found = ctx.sources.find((s) => s.id === id);
-      return found ? isSourceExamEligible(found) : false;
+      if (!found) return false;
+      if (isSourceExamEligible(found)) return true;
+      return (
+        Boolean(scope.openSelfExam) &&
+        found.createdByUid === ctx.currentUserUid &&
+        (found.approvalStatus || 'approved') !== 'rejected'
+      );
     });
     if (scope.openOfficialBuilder && canManageExams) {
       setActiveTab('official');
@@ -334,7 +351,7 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
     ctx.sources.forEach((s) => {
       if (!isSourceExamEligible(s)) return;
       if (exDeptId && s.departmentId && s.departmentId !== exDeptId) return;
-      if (selectedCourse && s.courseId !== selectedCourse.id && s.courseName !== selectedCourse.name) return;
+      if (selectedCourse && !doesDiplomaSourceMatchCourse(s, selectedCourse)) return;
       if (s.folderSection?.trim()) folders.add(s.folderSection.trim());
     });
     return Array.from(folders);
@@ -351,7 +368,7 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
     ctx.sources.forEach((s) => {
       if (!isSourceExamEligible(s)) return;
       if (s.departmentId && !canAccessDepartment(ctx, s.departmentId)) return;
-      if (s.courseId === pullActiveCourse.id || s.courseName === pullActiveCourse.name) {
+      if (doesDiplomaSourceMatchCourse(s, pullActiveCourse)) {
         if (s.folderSection?.trim()) set.add(s.folderSection.trim());
       }
     });
@@ -363,7 +380,7 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
     return ctx.sources.filter((s) => {
       if (!isSourceExamEligible(s)) return false;
       if (s.departmentId && !canAccessDepartment(ctx, s.departmentId)) return false;
-      if (s.courseId !== pullActiveCourse.id && s.courseName !== pullActiveCourse.name) return false;
+      if (!doesDiplomaSourceMatchCourse(s, pullActiveCourse)) return false;
       if (pullFolderSection !== 'all' && (s.folderSection?.trim() || '') !== pullFolderSection) return false;
       return true;
     });
@@ -372,13 +389,13 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
   const accessibleBuilderSources = useMemo(() => {
     const selectedCourse = accessibleCourses.find((c) => c.id === exCourseId);
     const filtered = ctx.sources.filter((s) => {
-      if (!isSourceExamEligible(s)) return false;
+      if (!isSourceExamEligible(s) && s.createdByUid !== ctx.currentUserUid) return false;
       if (s.departmentId && !canAccessDepartment(ctx, s.departmentId)) return false;
       if (builderStrictCourseFilter) {
         if (exDeptId && s.departmentId && s.departmentId !== exDeptId && s.departmentId !== 'dept_general') {
           return false;
         }
-        if (selectedCourse && s.courseId !== selectedCourse.id && s.courseName !== selectedCourse.name) {
+        if (selectedCourse && !doesDiplomaSourceMatchCourse(s, selectedCourse)) {
           return false;
         }
         if (exSourceFolderFilter !== 'all' && (s.folderSection?.trim() || '') !== exSourceFolderFilter) {
@@ -389,8 +406,8 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
     });
     if (!selectedCourse) return filtered;
     return [...filtered].sort((a, b) => {
-      const aMatch = a.courseId === selectedCourse.id || a.courseName === selectedCourse.name ? 0 : 1;
-      const bMatch = b.courseId === selectedCourse.id || b.courseName === selectedCourse.name ? 0 : 1;
+      const aMatch = doesDiplomaSourceMatchCourse(a, selectedCourse) ? 0 : 1;
+      const bMatch = doesDiplomaSourceMatchCourse(b, selectedCourse) ? 0 : 1;
       return aMatch - bMatch;
     });
   }, [ctx, accessibleCourses, exCourseId, exDeptId, builderStrictCourseFilter, exSourceFolderFilter]);
@@ -405,11 +422,8 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
       if (exDeptId && q.departmentId && q.departmentId !== exDeptId && q.departmentId !== 'dept_general') {
         return false;
       }
-      if (selectedCourse) {
-        const matchCourse =
-          (q.courseId && q.courseId === selectedCourse.id) ||
-          q.courseName === selectedCourse.name;
-        if (!matchCourse) return false;
+      if (selectedCourse && !doesDiplomaSourceMatchCourse(q, selectedCourse)) {
+        return false;
       }
       return true;
     });
@@ -424,19 +438,23 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
     if (!activeSelfCourse) return [] as string[];
     const set = new Set<string>(activeSelfCourse.librarySections || []);
     ctx.sources.forEach((s) => {
-      if ((s.courseId === activeSelfCourse.id || s.courseName === activeSelfCourse.name) && isSourceExamEligible(s)) {
+      const usable =
+        isSourceExamEligible(s) ||
+        (s.createdByUid === ctx.currentUserUid && (s.approvalStatus || 'approved') !== 'rejected');
+      if (doesDiplomaSourceMatchCourse(s, activeSelfCourse) && usable) {
         if (s.folderSection?.trim()) set.add(s.folderSection.trim());
       }
     });
     return Array.from(set);
-  }, [ctx.sources, activeSelfCourse]);
+  }, [ctx.sources, ctx.currentUserUid, activeSelfCourse]);
 
   const selfCourseApprovedSources = useMemo(() => {
     if (!activeSelfCourse) return [];
     return ctx.sources.filter(
       (s) =>
-        (s.courseId === activeSelfCourse.id || s.courseName === activeSelfCourse.name) &&
-        isSourceExamEligible(s) &&
+        doesDiplomaSourceMatchCourse(s, activeSelfCourse) &&
+        (isSourceExamEligible(s) ||
+          (s.createdByUid === ctx.currentUserUid && (s.approvalStatus || 'approved') !== 'rejected')) &&
         (!s.departmentId || canAccessDepartment(ctx, s.departmentId)) &&
         (selfFolderFilter === 'all' || (s.folderSection?.trim() || '') === selfFolderFilter)
     );
@@ -511,6 +529,10 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
   ]);
 
   const startExamRunner = (exam: DiplomaExam) => {
+    if (!exam.questions || exam.questions.length === 0) {
+      ctx.notify('error', 'هذا الامتحان لا يحتوي على أسئلة بعد.');
+      return;
+    }
     const myAttemptsCount = ctx.attempts.filter(
       (a) => a.examId === exam.id && a.ownerUid === ctx.currentUserUid
     ).length;
@@ -867,7 +889,7 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
     setEditExTitle(ex.title);
     const matchedCourse =
       accessibleCourses.find((c) => c.id === ex.courseId) ||
-      accessibleCourses.find((c) => c.name === ex.courseName);
+      accessibleCourses.find((c) => doesDiplomaSourceMatchCourse(ex, c));
     setEditExCourseId(matchedCourse?.id || '');
     setEditExDuration(ex.durationMinutes || 20);
     setEditExPassingPct(ex.passingScorePct ?? 60);
@@ -928,17 +950,66 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
     }
   };
 
+  const handleBuilderFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setBuilderDirectFileName(file.name);
+    setBuilderExtractingFile(true);
+    try {
+      const res = await extractDiplomaSourceTextFromFile(file);
+      if (res.extractedText && res.extractedText.trim()) {
+        setBuilderDirectText((prev) =>
+          prev.trim() ? `${prev.trim()}\n\n=== ملف: ${file.name} ===\n${res.extractedText.trim()}` : res.extractedText.trim()
+        );
+        ctx.notify('success', `تم استخراج ${res.extractedText.trim().length} حرف من "${file.name}".`);
+      } else {
+        ctx.notify('error', res.warning || 'لم يتم العثور على نص قابل للقراءة داخل الملف.');
+      }
+    } catch (err) {
+      ctx.notify('error', err instanceof Error ? err.message : 'تعذر قراءة الملف المرفق.');
+    } finally {
+      setBuilderExtractingFile(false);
+      e.target.value = '';
+    }
+  };
+
+  const handleSelfFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setSelfDirectFileName(file.name);
+    setSelfExtractingFile(true);
+    try {
+      const res = await extractDiplomaSourceTextFromFile(file);
+      if (res.extractedText && res.extractedText.trim()) {
+        setSelfDirectText((prev) =>
+          prev.trim() ? `${prev.trim()}\n\n=== ملف: ${file.name} ===\n${res.extractedText.trim()}` : res.extractedText.trim()
+        );
+        ctx.notify('success', `تم استخراج ${res.extractedText.trim().length} حرف من "${file.name}".`);
+      } else {
+        ctx.notify('error', res.warning || 'لم يتم العثور على نص قابل للقراءة داخل الملف.');
+      }
+    } catch (err) {
+      ctx.notify('error', err instanceof Error ? err.message : 'تعذر قراءة الملف المرفق.');
+    } finally {
+      setSelfExtractingFile(false);
+      e.target.value = '';
+    }
+  };
+
   const handleGenerateFromSelectedSources = async (actionMode: 'generate' | 'parse') => {
-    if (selectedSourceIds.length === 0) {
-      ctx.notify('error', 'اختر ملفاً واحداً على الأقل من الملفات المرفوعة مسبقاً أولاً.');
+    const hasDirectText = builderDirectText.trim().length >= 25;
+    if (selectedSourceIds.length === 0 && !hasDirectText) {
+      ctx.notify('error', 'اختر ملفاً من المكتبة أو ارفع ملفاً أو الصق النص/الأسئلة مباشرة أولاً.');
       return;
     }
     setGeneratingFromFiles(true);
     try {
       const selectedFiles = ctx.sources.filter(
-        (s) => selectedSourceIds.includes(s.id) && isSourceExamEligible(s)
+        (s) =>
+          selectedSourceIds.includes(s.id) &&
+          (isSourceExamEligible(s) || s.createdByUid === ctx.currentUserUid)
       );
-      if (selectedFiles.length === 0) {
+      if (selectedSourceIds.length > 0 && selectedFiles.length === 0 && !hasDirectText) {
         ctx.notify('error', 'الملفات المحددة غير مؤكدة للامتحانات بعد — قم باعتماد صلاحيتها للامتحانات من المكتبة أولاً.');
         return;
       }
@@ -947,7 +1018,10 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
 
       for (const s of selectedFiles) {
         let working = s;
-        if (!working.extractedText?.trim() && working.fileDataUrl) {
+        if (
+          working.fileDataUrl &&
+          (!working.extractedText?.trim() || /^--\s*\d+\s+of\s+\d+\s*--/m.test(working.extractedText))
+        ) {
           try {
             const extracted = await extractDiplomaSourceTextFromDataUrl(
               working.fileDataUrl,
@@ -966,6 +1040,14 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
         textChunks.push(serializeSourceContent(working));
       }
 
+      if (hasDirectText) {
+        textChunks.push(
+          builderDirectFileName
+            ? `=== ملف مباشر: ${builderDirectFileName} ===\n${builderDirectText.trim()}`
+            : builderDirectText.trim()
+        );
+      }
+
       if (updatedSourcesMap.size > 0) {
         ctx.onPatchLocalState({
           diplomaSources: ctx.sources.map((x) => updatedSourcesMap.get(x.id) || x),
@@ -974,19 +1056,16 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
 
       const course =
         accessibleCourses.find((c) => c.id === exCourseId) ||
-        accessibleCourses.find(
-          (c) =>
-            c.id === selectedFiles[0]?.courseId || c.name === selectedFiles[0]?.courseName
-        );
+        accessibleCourses.find((c) => doesDiplomaSourceMatchCourse(selectedFiles[0] || {}, c));
       const dept = ctx.departments.find((d) => d.id === exDeptId);
       const combinedText = textChunks.join('\n\n').trim();
       const targetCourseName =
-        course?.name || selectedFiles[0]?.courseName || 'أصول التربية';
+        course?.name || selectedFiles[0]?.courseName || 'عام';
 
       if (combinedText.length < 25) {
         ctx.notify(
           'error',
-          'الملفات المحددة لا تحتوي على نص مستخرج كافٍ. يرجى إضافة نص المذكرة أو نقاطها أولاً.'
+          'النص المتاح قصير جداً. يرجى رفع ملف يحتوي على نص واضح أو لصق المحتوى/الأسئلة مباشرة.'
         );
         return;
       }
@@ -1000,10 +1079,10 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
             })
           : (
               await generateDiplomaMcqExam({
-                title: exTitle.trim() || `امتحان من: ${selectedFiles[0]?.title || targetCourseName}`,
+                title: exTitle.trim() || `امتحان من: ${selectedFiles[0]?.title || builderDirectFileName || targetCourseName}`,
                 departmentName: dept?.name || selectedFiles[0]?.departmentName,
                 courseName: targetCourseName,
-                bookName: selectedFiles.map((f) => f.title).join(' + ').slice(0, 180),
+                bookName: (selectedFiles.map((f) => f.title).join(' + ') || builderDirectFileName || targetCourseName).slice(0, 180),
                 sourceText: combinedText,
                 questionCount: genFromFilesCount,
                 mode: 'standard',
@@ -1015,18 +1094,17 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
             ).questions;
 
       if (!generated || generated.length === 0) {
-        ctx.notify('error', 'لم يتم استخراج أو توليد أسئلة من الملفات المحددة.');
+        ctx.notify('error', 'لم يتم استخراج أو توليد أسئلة من المحتوى المقدم.');
         return;
       }
 
       const now = new Date().toISOString();
-      const savedBankQuestions: DiplomaBankQuestion[] = [];
-      for (const q of generated) {
+      const questionsToSave: DiplomaBankQuestion[] = generated.map((q) => {
         const isTf =
           q.options.length === 2 &&
           q.options[0]?.trim() === 'صح' &&
           q.options[1]?.trim() === 'خطأ';
-        const qObj: DiplomaBankQuestion = {
+        return {
           id: makeId('dbkq'),
           trackId: course?.trackIds?.[0] || dept?.trackId || selectedFiles[0]?.trackId,
           departmentId: dept?.id || selectedFiles[0]?.departmentId,
@@ -1041,14 +1119,19 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
           focusTip: q.focusTip,
           difficulty: 'medium',
           marks: q.marks || 1,
-          approvalStatus: canApproveContent || ctx.isOwner ? 'approved' : 'pending_review',
+          approvalStatus: canApproveContent || canManageExams || ctx.isOwner ? 'approved' : 'pending_review',
           createdByUid: ctx.currentUserUid,
           createdByName: ctx.currentUserName,
           createdAt: now,
           updatedAt: now,
         };
-        const savedQ = await saveDiplomaBankQuestion(qObj);
-        savedBankQuestions.push(savedQ);
+      });
+
+      const savedBankQuestions: DiplomaBankQuestion[] = [];
+      for (let i = 0; i < questionsToSave.length; i += 5) {
+        const batch = questionsToSave.slice(i, i + 5);
+        const batchSaved = await Promise.all(batch.map((qObj) => saveDiplomaBankQuestion(qObj)));
+        savedBankQuestions.push(...batchSaved);
       }
 
       ctx.onPatchLocalState({
@@ -1059,12 +1142,12 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
       );
       if (!exTitle.trim()) {
         setExTitle(
-          `امتحان ${targetCourseName} — من ملفات (${selectedFiles.map((f) => f.title).slice(0, 2).join('، ')})`
+          `امتحان ${targetCourseName}${selectedFiles.length > 0 ? ` — (${selectedFiles.map((f) => f.title).slice(0, 2).join('، ')})` : ''}`
         );
       }
       ctx.notify(
         'success',
-        `تم ${actionMode === 'parse' ? 'استخراج' : 'توليد'} ${savedBankQuestions.length} سؤالاً من الملفات المحددة وإضافتها للبنك وتحديدها للامتحان.`
+        `تم ${actionMode === 'parse' ? 'استخراج' : 'توليد'} ${savedBankQuestions.length} سؤالاً وإضافتها للبنك وتحديدها للامتحان.`
       );
     } catch (err) {
       ctx.notify('error', err instanceof Error ? err.message : 'تعذر توليد الأسئلة من الملفات.');
@@ -1081,33 +1164,79 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
       ctx.notify('error', 'لا يوجد مقرر متاح لتوليد الامتحان.');
       return;
     }
-    // Strictly gather ONLY approved lessons and selected approved uploaded files for this course
-    const approvedLessonsText = ctx.lessons
-      .filter((l) => l.courseId === course.id && l.approvalStatus === 'approved')
-      .map((l) => `${l.title}:\n${l.explanation}\n${l.summary || ''}`)
-      .join('\n\n');
-    const approvedCourseSources = ctx.sources.filter(
-      (s) =>
-        (s.courseId === course.id || s.courseName === course.name) &&
-        isSourceExamEligible(s)
-    );
-    const usedSources =
-      selectedSelfSourceIds.length > 0
-        ? approvedCourseSources.filter((s) => selectedSelfSourceIds.includes(s.id))
-        : approvedCourseSources;
-    const approvedSourcesText = usedSources.map(serializeSourceContent).join('\n\n');
-    const combinedText = `${approvedSourcesText}\n\n${approvedLessonsText}`.trim();
-
-    if (combinedText.length < 40) {
-      ctx.notify(
-        'error',
-        'لا توجد ملفات أو دروس معتمدة ذات محتوى نصي كافٍ داخل هذا المقرر لتوليد امتحان ذاتي منه.'
-      );
-      return;
-    }
-
     setGeneratingSelf(true);
     try {
+      const approvedLessonsText = ctx.lessons
+        .filter(
+          (l) =>
+            doesDiplomaSourceMatchCourse({ courseId: l.courseId, courseName: course.name }, course) &&
+            l.approvalStatus === 'approved'
+        )
+        .map((l) => `${l.title}:\n${l.explanation}\n${l.summary || ''}`)
+        .join('\n\n');
+
+      const eligibleCourseSources = ctx.sources.filter(
+        (s) =>
+          doesDiplomaSourceMatchCourse(s, course) &&
+          (isSourceExamEligible(s) ||
+            (s.createdByUid === ctx.currentUserUid && (s.approvalStatus || 'approved') !== 'rejected'))
+      );
+      const usedSources =
+        selectedSelfSourceIds.length > 0
+          ? eligibleCourseSources.filter((s) => selectedSelfSourceIds.includes(s.id))
+          : eligibleCourseSources;
+
+      const updatedSourcesMap = new Map<string, DiplomaSource>();
+      const sourceTexts: string[] = [];
+      for (const s of usedSources) {
+        let working = s;
+        if (
+          working.fileDataUrl &&
+          (!working.extractedText?.trim() || /^--\s*\d+\s+of\s+\d+\s*--/m.test(working.extractedText))
+        ) {
+          try {
+            const extracted = await extractDiplomaSourceTextFromDataUrl(
+              working.fileDataUrl,
+              working.fileName || working.title,
+              working.fileMime
+            );
+            if (extracted) {
+              working = { ...working, extractedText: extracted, updatedAt: new Date().toISOString() };
+              await saveDiplomaSource(working);
+              updatedSourcesMap.set(working.id, working);
+            }
+          } catch {
+            // Continue with any existing text/summary
+          }
+        }
+        sourceTexts.push(serializeSourceContent(working));
+      }
+
+      if (updatedSourcesMap.size > 0) {
+        ctx.onPatchLocalState({
+          diplomaSources: ctx.sources.map((x) => updatedSourcesMap.get(x.id) || x),
+        });
+      }
+
+      const directChunk = selfDirectText.trim()
+        ? selfDirectFileName
+          ? `=== ملف الطالب: ${selfDirectFileName} ===\n${selfDirectText.trim()}`
+          : selfDirectText.trim()
+        : '';
+
+      const combinedText = [directChunk, sourceTexts.join('\n\n'), approvedLessonsText]
+        .filter((part) => Boolean(part && part.trim()))
+        .join('\n\n')
+        .trim();
+
+      if (combinedText.length < 25) {
+        ctx.notify(
+          'error',
+          'لا يوجد محتوى نصي كافٍ داخل المقرر — ارفع ملفاً أو الصق النص/الأسئلة مباشرة بالأسفل لبدء الامتحان.'
+        );
+        return;
+      }
+
       const res = await generateStudentSelfExamWithAi({
         courseId: course.id,
         courseName: course.name,
@@ -1118,7 +1247,13 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
         questionTypes: selfTypes.length > 0 ? selfTypes : ['mcq'],
         difficulty: selfDiff,
         approvedMaterialsText: combinedText,
+        preferExistingQuestions: selfPreferExistingQs,
       });
+
+      if (!res.questions || res.questions.length === 0) {
+        ctx.notify('error', 'تعذر استخراج أو توليد أسئلة صالحة من النص أو الملفات المحددة.');
+        return;
+      }
 
       const now = new Date().toISOString();
       const privateExam: DiplomaExam = {
@@ -1128,7 +1263,7 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
         courseName: course.name,
         departmentId: ctx.memberProfile?.departmentId,
         departmentName: ctx.memberProfile?.departmentName,
-        durationMinutes: Math.max(10, selfCount * 2),
+        durationMinutes: Math.max(10, res.questions.length * 2),
         questions: res.questions,
         richQuestions: res.richQuestions,
         questionTypes: selfTypes,
@@ -1147,7 +1282,7 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
       };
       await saveDiplomaExam(privateExam);
       ctx.onPatchLocalState({ diplomaExams: [privateExam, ...ctx.exams] });
-      ctx.notify('success', 'تم توليد الامتحان التدريبي الخاص بك من الملفات والمحتوى المعتمد!');
+      ctx.notify('success', `تم إنشاء الامتحان التدريبي (${res.questions.length} سؤالاً)!`);
       startExamRunner(privateExam);
     } catch (err) {
       ctx.notify('error', err instanceof Error ? err.message : 'تعذر توليد الامتحان الذاتي.');
@@ -1694,8 +1829,8 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
                 <span>كل المواد ({baseOfficialExams.length})</span>
               </button>
               {accessibleCourses.map((c) => {
-                const count = baseOfficialExams.filter(
-                  (ex) => ex.courseId === c.id || ex.courseName === c.name
+                const count = baseOfficialExams.filter((ex) =>
+                  doesDiplomaSourceMatchCourse(ex, c)
                 ).length;
                 const active = examSubjectFilter === c.id;
                 return (
@@ -2227,10 +2362,10 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
               <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3 space-y-2">
                 <p className="text-[11px] font-bold text-[#0A192F] dark:text-[#D4AF37] flex items-center gap-1.5">
                   <FileText className="w-3.5 h-3.5" />
-                  <span>ملفات المكتبة المؤكدة للامتحانات ({selfCourseApprovedSources.length}):</span>
+                  <span>ملفات المقرر المتاحة للامتحان ({selfCourseApprovedSources.length}):</span>
                 </p>
                 <p className="text-[10px] text-slate-500">
-                  تظهر هنا فقط الملفات التي راجعها الأدمن وأكد صلاحيتها للامتحانات (أما ملفات القراءة فقط فتُستبعد تلقائياً).
+                  تظهر هنا الملفات المعتمدة للامتحانات وملفاتك المرفوعة لهذا المقرر.
                 </p>
                 <div className="space-y-1 max-h-28 overflow-y-auto">
                   {selfCourseApprovedSources.map((src) => (
@@ -2251,15 +2386,70 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
               </div>
             )}
 
+            <div className="rounded-xl border border-[#C89B3C]/50 bg-amber-50/40 dark:bg-[#0A192F]/50 p-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="cursor-pointer inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-[11px] font-bold">
+                  <Upload className="w-3.5 h-3.5 text-[#C89B3C]" />
+                  <span>
+                    {selfExtractingFile
+                      ? 'جاري قراءة الملف...'
+                      : selfDirectFileName
+                      ? `تم إرفاق: ${selfDirectFileName}`
+                      : 'أو ارفع ملفاً مباشرة (PDF / Word / نص / صورة)'}
+                  </span>
+                  <input
+                    type="file"
+                    accept=".pdf,.docx,.pptx,.txt,.md,.csv,.rtf,.json,.html,.htm,image/*"
+                    onChange={handleSelfFileUpload}
+                    className="hidden"
+                  />
+                </label>
+                {selfDirectText.trim().length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelfDirectText('');
+                      setSelfDirectFileName('');
+                    }}
+                    className="text-[10px] font-bold text-rose-600 hover:underline"
+                  >
+                    مسح النص
+                  </button>
+                )}
+              </div>
+              <textarea
+                rows={3}
+                value={selfDirectText}
+                onChange={(e) => setSelfDirectText(e.target.value)}
+                placeholder="أو الصق هنا نص المحاضرة أو بنك أسئلة البابل شيت ومفتاح الإجابات مباشرة..."
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs"
+              />
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={selfPreferExistingQs}
+                    onChange={(e) => setSelfPreferExistingQs(e.target.checked)}
+                  />
+                  <span>استخراج الأسئلة الجاهزة ومفاتيح إجاباتها كما هي إن وجدت</span>
+                </label>
+                {selfDirectText.trim().length > 0 && (
+                  <span className="text-[10px] font-bold text-emerald-600 dark:text-emerald-400">
+                    {selfDirectText.trim().length.toLocaleString('ar-EG')} حرف جاهز
+                  </span>
+                )}
+              </div>
+            </div>
+
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs font-semibold mb-1">عدد الأسئلة</label>
                 <input
                   type="number"
-                  min={3}
-                  max={25}
+                  min={1}
+                  max={50}
                   value={selfCount}
-                  onChange={(e) => setSelfCount(Number(e.target.value) || 5)}
+                  onChange={(e) => setSelfCount(Math.min(50, Math.max(1, Number(e.target.value) || 5)))}
                   className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-mono"
                 />
               </div>
@@ -2311,11 +2501,17 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
 
             <button
               type="submit"
-              disabled={generatingSelf}
-              className="w-full rounded-xl bg-[#0A192F] text-white py-2.5 text-xs font-bold flex items-center justify-center gap-2"
+              disabled={generatingSelf || selfExtractingFile}
+              className="w-full rounded-xl bg-[#0A192F] text-white py-2.5 text-xs font-bold flex items-center justify-center gap-2 disabled:opacity-50"
             >
               <Sparkles className="w-4 h-4 text-[#D4AF37]" />
-              <span>{generatingSelf ? 'جاري التوليد من المقرر المعتمد...' : 'إنشاء وبدء الامتحان التدريبي'}</span>
+              <span>
+                {selfExtractingFile
+                  ? 'جاري قراءة الملف...'
+                  : generatingSelf
+                  ? 'جاري تجهيز الامتحان التدريبي...'
+                  : 'إنشاء وبدء الامتحان التدريبي'}
+              </span>
             </button>
           </form>
 
@@ -2877,109 +3073,155 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
 
               {accessibleBuilderSources.length === 0 ? (
                 <p className="text-[11px] text-slate-500">
-                  لا توجد ملفات مؤكدة للامتحانات لهذا المقرر/التخصص — فعّل صلاحية الامتحانات للملفات من «المكتبات التعليمية» أو أوقف العزل الصارم أعلاه.
+                  لا توجد ملفات مؤكدة في مكتبة هذا المقرر بعد — يمكنك رفع ملف مباشرة أو لصق النص وبنك الأسئلة أدناه لتوليد/استخراج الأسئلة فوراً.
                 </p>
               ) : (
-                <>
-                  <div className="max-h-36 overflow-y-auto space-y-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-2.5">
-                    {accessibleBuilderSources.map((src) => {
-                      const hasContent = Boolean(
-                        src.extractedText?.trim() ||
-                          src.focusPoints?.length ||
-                          src.summary?.trim() ||
-                          src.fileDataUrl
-                      );
-                      return (
-                        <label
-                          key={src.id}
-                          className="flex items-center justify-between gap-2 text-xs cursor-pointer py-0.5"
-                        >
-                          <span className="flex items-center gap-2 min-w-0">
-                            <input
-                              type="checkbox"
-                              checked={selectedSourceIds.includes(src.id)}
-                              onChange={(e) =>
-                                setSelectedSourceIds((prev) =>
-                                  e.target.checked
-                                    ? [...prev, src.id]
-                                    : prev.filter((id) => id !== src.id)
-                                )
-                              }
-                            />
-                            <span className="truncate font-semibold">{src.title}</span>
-                          </span>
-                          <span className="text-[10px] text-slate-500 shrink-0">
-                            {src.courseName}
-                            {src.folderSection ? ` · ${src.folderSection}` : ''} ·{' '}
-                            {hasContent ? 'جاهز للتوليد' : 'نص غير متاح'}
-                          </span>
-                        </label>
-                      );
-                    })}
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 items-end">
-                    <div>
-                      <label className="block text-[10px] font-bold mb-1">عدد الأسئلة المولّدة</label>
-                      <input
-                        type="number"
-                        min={3}
-                        max={40}
-                        value={genFromFilesCount}
-                        onChange={(e) => setGenFromFilesCount(Number(e.target.value) || 10)}
-                        className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-mono"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[10px] font-bold mb-1">نمط التوليد</label>
-                      <select
-                        value={genFromFilesStyle}
-                        onChange={(e) =>
-                          setGenFromFilesStyle(e.target.value as 'mcq4' | 'true_false' | 'mixed')
-                        }
-                        className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs"
+                <div className="max-h-36 overflow-y-auto space-y-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-2.5">
+                  {accessibleBuilderSources.map((src) => {
+                    const hasContent = Boolean(
+                      src.extractedText?.trim() ||
+                        src.focusPoints?.length ||
+                        src.summary?.trim() ||
+                        src.fileDataUrl
+                    );
+                    return (
+                      <label
+                        key={src.id}
+                        className="flex items-center justify-between gap-2 text-xs cursor-pointer py-0.5"
                       >
-                        <option value="mcq4">اختيار من متعدد (4 خيارات)</option>
-                        <option value="true_false">صح وخطأ فقط</option>
-                        <option value="mixed">مزيج اختيار من متعدد وصح/خطأ</option>
-                      </select>
-                    </div>
-                    <label className="flex items-center gap-1.5 text-[11px] font-semibold pb-1.5 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={genIncludeMistakes}
-                        onChange={(e) => setGenIncludeMistakes(e.target.checked)}
-                      />
-                      <span>دمج أخطاء سابقة</span>
-                    </label>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={generatingFromFiles || selectedSourceIds.length === 0}
-                      onClick={() => void handleGenerateFromSelectedSources('generate')}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#0A192F] text-white px-3.5 py-2 text-xs font-bold disabled:opacity-50"
-                    >
-                      <Sparkles className="w-3.5 h-3.5 text-[#D4AF37]" />
-                      <span>
-                        {generatingFromFiles
-                          ? 'جاري توليد الأسئلة من الملفات...'
-                          : 'توليد أسئلة بابل شيت من الملفات المحددة'}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={generatingFromFiles || selectedSourceIds.length === 0}
-                      onClick={() => void handleGenerateFromSelectedSources('parse')}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#C89B3C] px-3.5 py-2 text-xs font-bold text-[#9A721C] dark:text-[#D4AF37] disabled:opacity-50"
-                    >
-                      <FileText className="w-3.5 h-3.5" />
-                      <span>استخراج أسئلة من ملف امتحان سابق</span>
-                    </button>
-                  </div>
-                </>
+                        <span className="flex items-center gap-2 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={selectedSourceIds.includes(src.id)}
+                            onChange={(e) =>
+                              setSelectedSourceIds((prev) =>
+                                e.target.checked
+                                  ? [...prev, src.id]
+                                  : prev.filter((id) => id !== src.id)
+                              )
+                            }
+                          />
+                          <span className="truncate font-semibold">{src.title}</span>
+                        </span>
+                        <span className="text-[10px] text-slate-500 shrink-0">
+                          {src.courseName}
+                          {src.folderSection ? ` · ${src.folderSection}` : ''} ·{' '}
+                          {hasContent ? 'جاهز للتوليد' : 'نص غير متاح'}
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
               )}
+
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-2.5 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="cursor-pointer inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1.5 text-[11px] font-bold">
+                    <Upload className="w-3.5 h-3.5 text-[#C89B3C]" />
+                    <span>
+                      {builderExtractingFile
+                        ? 'جاري قراءة الملف...'
+                        : builderDirectFileName
+                        ? `مرفق مباشر: ${builderDirectFileName}`
+                        : 'رفع ملف مباشر لبناء/استخراج الأسئلة (PDF / Word / نص / صورة)'}
+                    </span>
+                    <input
+                      type="file"
+                      accept=".pdf,.docx,.pptx,.txt,.md,.csv,.rtf,.json,.html,.htm,image/*"
+                      onChange={handleBuilderFileUpload}
+                      className="hidden"
+                    />
+                  </label>
+                  {builderDirectText.trim().length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBuilderDirectText('');
+                        setBuilderDirectFileName('');
+                      }}
+                      className="text-[10px] font-bold text-rose-600 hover:underline"
+                    >
+                      مسح النص المباشر
+                    </button>
+                  )}
+                </div>
+                <textarea
+                  rows={3}
+                  value={builderDirectText}
+                  onChange={(e) => setBuilderDirectText(e.target.value)}
+                  placeholder="أو الصق هنا نص المذكرة أو أسئلة البابل شيت ومفتاح الإجابات مباشرة..."
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 items-end">
+                <div>
+                  <label className="block text-[10px] font-bold mb-1">عدد الأسئلة المولّدة</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={60}
+                    value={genFromFilesCount}
+                    onChange={(e) => setGenFromFilesCount(Math.min(60, Math.max(1, Number(e.target.value) || 10)))}
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-bold mb-1">نمط التوليد</label>
+                  <select
+                    value={genFromFilesStyle}
+                    onChange={(e) =>
+                      setGenFromFilesStyle(e.target.value as 'mcq4' | 'true_false' | 'mixed')
+                    }
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs"
+                  >
+                    <option value="mcq4">اختيار من متعدد (4 خيارات)</option>
+                    <option value="true_false">صح وخطأ فقط</option>
+                    <option value="mixed">مزيج اختيار من متعدد وصح/خطأ</option>
+                  </select>
+                </div>
+                <label className="flex items-center gap-1.5 text-[11px] font-semibold pb-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={genIncludeMistakes}
+                    onChange={(e) => setGenIncludeMistakes(e.target.checked)}
+                  />
+                  <span>دمج أخطاء سابقة</span>
+                </label>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={
+                    generatingFromFiles ||
+                    builderExtractingFile ||
+                    (selectedSourceIds.length === 0 && builderDirectText.trim().length < 25)
+                  }
+                  onClick={() => void handleGenerateFromSelectedSources('generate')}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#0A192F] text-white px-3.5 py-2 text-xs font-bold disabled:opacity-50"
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-[#D4AF37]" />
+                  <span>
+                    {generatingFromFiles
+                      ? 'جاري تجهيز الأسئلة...'
+                      : 'توليد أسئلة بابل شيت'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    generatingFromFiles ||
+                    builderExtractingFile ||
+                    (selectedSourceIds.length === 0 && builderDirectText.trim().length < 25)
+                  }
+                  onClick={() => void handleGenerateFromSelectedSources('parse')}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#C89B3C] px-3.5 py-2 text-xs font-bold text-[#9A721C] dark:text-[#D4AF37] disabled:opacity-50"
+                >
+                  <FileText className="w-3.5 h-3.5" />
+                  <span>استخراج الأسئلة الجاهزة ومفاتيح إجاباتها</span>
+                </button>
+              </div>
             </div>
 
             <div className="space-y-1.5 max-h-40 overflow-y-auto rounded-xl border border-slate-200 dark:border-slate-800 p-3">
