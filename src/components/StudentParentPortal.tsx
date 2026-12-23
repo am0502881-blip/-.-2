@@ -5,24 +5,32 @@ import {
   Bell,
   Bookmark,
   BookOpen,
+  Building2,
   Calendar,
   Camera,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronLeft,
   Clock,
   Compass,
+  Copy,
   CreditCard,
   Eye,
   FileCheck2,
   Flame,
   Gauge,
+  Gift,
+  Headphones,
   HelpCircle,
   KeyRound,
+  Layers,
   Lock,
   Megaphone,
   MessageSquare,
   Pause,
   PenTool,
+  Pin,
   Play,
   Printer,
   Radio,
@@ -31,6 +39,7 @@ import {
   Send,
   Sparkles,
   Target,
+  Ticket,
   Timer,
   TrendingUp,
   Trophy,
@@ -68,11 +77,15 @@ import {
   type ExamAttempt,
   type Group,
   type GroupLeaderboardEntry,
+  type HallBookingEntry,
+  type HallBookingSession,
+  type HallSeatCount,
   type HomeworkSubmission,
   type InteractiveActivity,
   type LibraryItem,
   type MakeupRequest,
   type PaymentTransferRequest,
+  type PinnedLessonFaq,
   type PlatformFeatureKey,
   type PlatformSettings,
   type QuestionBreakdownItem,
@@ -88,6 +101,7 @@ import {
   type StudentCertificate,
   type StudentPortalSnapshot,
   type StudentQuestion,
+  type SubscriptionPackage,
   type UserLink,
   type VideoLesson,
   type VideoWatchProgress,
@@ -99,11 +113,14 @@ import {
   enrollStudentInSubjectSelfService,
   evaluateLessonUnlockStatus,
   fetchPaymentTransferRequestsForStudent,
+  fetchPublishedPosterDecks,
   fetchVideoProgressForStudent,
   findMatchingGroup,
   getOrInitStudentAchievements,
+  getStudentReferralCode,
   makeId,
   normalizeArabicCompare,
+  reserveHallSeat,
   saveAdaptivePracticeSession,
   saveHomeworkSubmission,
   saveMakeupRequest,
@@ -112,7 +129,13 @@ import {
   submitPaymentTransferRequest,
   subscribeLiveWhiteboards,
 } from '../services/platformService';
-import { copyTextSafely, formatUserError, getShareableAppOrigin } from '../lib/clipboard';
+import {
+  copyTextSafely,
+  formatUserError,
+  getShareableAppOrigin,
+  safeParseJsonResponse,
+} from '../lib/clipboard';
+import { buildWhatsAppUrl } from '../lib/whatsapp';
 import { InteractiveActivitiesHub } from './InteractiveActivitiesHub';
 import { TeacherAvatar } from './TeacherBrand';
 import { ExcellenceLeaderboardPanel } from './ExcellenceLeaderboardPanel';
@@ -120,6 +143,18 @@ import { LiveQuizArena } from './LiveQuizArena';
 import { QrCodeSvg } from './QrCodeSvg';
 import { ProtectedVideoPlayer } from './VideoStudioView';
 import { LiveWhiteboardViewer } from './SmartWhiteboardView';
+import { PublishedPostersGallery } from './poster/PublishedPostersGallery';
+import { SmartStudyProgressAndReportCard } from './SmartStudyProgressAndReportCard';
+import { MonthlyComparisonCard } from './MonthlyComparisonCard';
+import { StudentSmartReviewDeck } from './StudentSmartReviewDeck';
+import { StudentExamNightRadar } from './StudentExamNightRadar';
+import { StudentFocusStudyPlanner } from './StudentFocusStudyPlanner';
+import { MonthlyReportCardModal } from './MonthlyReportCardModal';
+import { CurriculumRoadmapStrip } from './CurriculumRoadmapStrip';
+import { CommuteAudioPlayerModal } from './CommuteAudioPlayerModal';
+import { syncSessionPulseToCloud } from '../lib/cloudSyncHelpers';
+import { getStudiedItemIdsLocal } from '../lib/posterStudyUtils';
+import type { PublishedPosterDeck } from '../types/poster';
 import type { ShowcaseDataset } from '../services/showcaseData';
 
 type StudentTab =
@@ -188,6 +223,26 @@ export const StudentParentPortal: React.FC<StudentParentPortalProps> = ({
   const [platformSubjects, setPlatformSubjects] = useState<string[]>([...SUBJECTS]);
   const [portalPlatformSettings, setPortalPlatformSettings] = useState<PlatformSettings | null>(null);
   const [enrollingSubject, setEnrollingSubject] = useState<string | null>(null);
+  const [studentCode, setStudentCode] = useState<string>(teacherFallbackStudent?.studentCode || '');
+  const [hallBookings, setHallBookings] = useState<HallBookingEntry[]>([]);
+  const [hallSeatCounts, setHallSeatCounts] = useState<HallSeatCount[]>([]);
+  const [bookingHallSessionId, setBookingHallSessionId] = useState<string | null>(null);
+  const [lessonFaqInput, setLessonFaqInput] = useState('');
+  const [submittingLessonFaq, setSubmittingLessonFaq] = useState(false);
+  const [monthlyReportCardOpen, setMonthlyReportCardOpen] = useState(false);
+  const [examNightModeOpen, setExamNightModeOpen] = useState(false);
+  const [commuteAudioOpen, setCommuteAudioOpen] = useState(false);
+  const [sessionPulseRating, setSessionPulseRating] = useState<'great' | 'partial' | 'confused' | ''>('');
+  const [sessionPulseNote, setSessionPulseNote] = useState('');
+  const [sessionPulseSent, setSessionPulseSent] = useState(false);
+  const [videoCompensatedDates, setVideoCompensatedDates] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem(`makeup_video_comp_${selectedStudentId}`);
+      return raw ? (JSON.parse(raw) as string[]) : [];
+    } catch {
+      return [];
+    }
+  });
   const [loading, setLoading] = useState(true);
 
   // Active Formal Exam Runner
@@ -204,10 +259,24 @@ export const StudentParentPortal: React.FC<StudentParentPortalProps> = ({
   const timerArmedRef = useRef<boolean>(false);
   const [submitting, setSubmitting] = useState(false);
 
-  // Review Attempt Modal & AI Mistake Explainer
+  // Review Attempt Modal, AI Mistake Explainer & Instant Essay Grader
   const [reviewAttempt, setReviewAttempt] = useState<ExamAttempt | null>(null);
   const [explainLoadingKey, setExplainLoadingKey] = useState<string | null>(null);
   const [explainResults, setExplainResults] = useState<Record<string, string>>({});
+  const [gradingEssayKey, setGradingEssayKey] = useState<string | null>(null);
+  const [essayGradeResults, setEssayGradeResults] = useState<
+    Record<
+      string,
+      {
+        suggestedScore: number;
+        maxPoints: number;
+        isCorrect: boolean;
+        verdict: string;
+        feedback: string;
+        idealHint: string;
+      }
+    >
+  >({});
 
   // Handwritten Homework Photo Submission State
   const [hwTitle, setHwTitle] = useState('');
@@ -293,12 +362,31 @@ export const StudentParentPortal: React.FC<StudentParentPortalProps> = ({
   const [transferRef, setTransferRef] = useState<string>('');
   const [transferNotes, setTransferNotes] = useState<string>('');
   const [transferReceiptImg, setTransferReceiptImg] = useState<string>('');
+  const [promoInput, setPromoInput] = useState<string>('');
+  const [appliedCoupon, setAppliedCoupon] = useState<{ code: string; discountPercent: number; title?: string } | null>(null);
   const [submittingTransfer, setSubmittingTransfer] = useState(false);
   const [printTransferReceipt, setPrintTransferReceipt] = useState<PaymentTransferRequest | null>(null);
   const [previewTransferReceiptImg, setPreviewTransferReceiptImg] = useState<string | null>(null);
   const [notifPermission, setNotifPermission] = useState(() => getBrowserNotificationPermission());
   const seenLiveBoardsRef = useRef<Set<string>>(new Set());
   const paymentSectionRef = useRef<HTMLDivElement | null>(null);
+
+  // Published Illustrated Posters, Unified Curriculum Tree & Self-Generated Timed Quiz / Mistakes Tracker
+  const [publishedPosters, setPublishedPosters] = useState<PublishedPosterDeck[]>([]);
+  const [treeExpandedSubject, setTreeExpandedSubject] = useState<string>('');
+  const [treeCompletedKeys, setTreeCompletedKeys] = useState<string[]>([]);
+  const [selfQuizSubject, setSelfQuizSubject] = useState<string>('');
+  const [selfQuizLesson, setSelfQuizLesson] = useState<string>('');
+  const [selfQuizSourceMode, setSelfQuizSourceMode] = useState<'ai_topic' | 'bank_and_mistakes'>('ai_topic');
+  const [selfQuizCount, setSelfQuizCount] = useState<number>(6);
+  const [selfQuizMinutes, setSelfQuizMinutes] = useState<number>(10);
+  const [selfQuizLoading, setSelfQuizLoading] = useState<boolean>(false);
+  const [selfQuizQuestions, setSelfQuizQuestions] = useState<PracticeQuestion[]>([]);
+  const [selfQuizAnswers, setSelfQuizAnswers] = useState<Record<number, string>>({});
+  const [selfQuizSecondsLeft, setSelfQuizSecondsLeft] = useState<number>(0);
+  const [selfQuizSubmitted, setSelfQuizSubmitted] = useState<{ score: number; total: number; pct: number } | null>(null);
+  const [mistakeSearch, setMistakeSearch] = useState<string>('');
+  const [mistakeFilterExam, setMistakeFilterExam] = useState<string>('');
 
   const loadPortalData = async () => {
     if (demoShowcaseData) {
@@ -369,6 +457,10 @@ export const StudentParentPortal: React.FC<StudentParentPortalProps> = ({
       setPaymentTransferRequests(
         demoShowcaseData.paymentTransferRequests.filter((t) => t.studentId === baseSnap.studentId)
       );
+      setPublishedPosters([]);
+      setStudentCode(fallbackStu?.studentCode || '');
+      setHallBookings([]);
+      setHallSeatCounts([]);
       if (!transferAmount && baseSnap.monthlyFee) {
         setTransferAmount(String(baseSnap.monthlyFee));
       }
@@ -401,6 +493,10 @@ export const StudentParentPortal: React.FC<StudentParentPortalProps> = ({
         vidSnap,
         loadedVideoProg,
         loadedTransfers,
+        loadedPosters,
+        stuDocSnap,
+        hallBkSnap,
+        hallSeatSnap,
       ] = await Promise.all([
         getDoc(doc(db, 'studentPortals', selectedStudentId)),
         getDocs(collection(db, 'groups')),
@@ -440,6 +536,13 @@ export const StudentParentPortal: React.FC<StudentParentPortalProps> = ({
         getDocs(query(collection(db, 'videoLessons'), where('published', '==', true))).catch(() => null),
         fetchVideoProgressForStudent(selectedStudentId).catch(() => []),
         fetchPaymentTransferRequestsForStudent(selectedStudentId).catch(() => []),
+        fetchPublishedPosterDecks('students').catch(() => [] as PublishedPosterDeck[]),
+        getDoc(doc(db, 'students', selectedStudentId)).catch(() => null),
+        (useUidFilter
+          ? getDocs(query(collection(db, 'hallBookings'), where('studentUid', '==', userUid)))
+          : getDocs(query(collection(db, 'hallBookings'), where('studentId', '==', selectedStudentId)))
+        ).catch(() => null),
+        getDocs(collection(db, 'hallSeatCounts')).catch(() => null),
       ]);
 
       const portalData: StudentPortalSnapshot | null = portalSnap.exists()
@@ -469,6 +572,7 @@ export const StudentParentPortal: React.FC<StudentParentPortalProps> = ({
       const loadedGroups = grpSnap.docs.map((d) => d.data() as Group);
       if (portalData) {
         if (!adaptiveSubject) setAdaptiveSubject(portalData.subjects[0] || 'اللغة العربية');
+        if (!selfQuizSubject) setSelfQuizSubject(portalData.subjects[0] || 'اللغة العربية');
         if (!hwSubject) setHwSubject(portalData.subjects[0] || 'اللغة العربية');
         if (!askSubject) setAskSubject(portalData.subjects[0] || 'اللغة العربية');
         if (!revisionSubject) setRevisionSubject(portalData.subjects[0] || 'اللغة العربية');
@@ -601,6 +705,30 @@ export const StudentParentPortal: React.FC<StudentParentPortalProps> = ({
       }
       setVideoProgress(loadedVideoProg);
       setPaymentTransferRequests(loadedTransfers);
+      setPublishedPosters(
+        loadedPosters.filter((p) => {
+          if (!portalData || !p.sharedWithStudents || p.audience === 'diploma') return false;
+          const gradeOk = !p.grade || p.grade === 'الكل' || p.grade === portalData.grade;
+          const stageOk = !p.stage || p.stage === portalData.stage;
+          const subjectOk = !p.subject || portalData.subjects.includes(p.subject);
+          return (gradeOk && stageOk) || (subjectOk && stageOk);
+        })
+      );
+      if (stuDocSnap && stuDocSnap.exists()) {
+        const stuData = stuDocSnap.data() as Student;
+        setStudentCode(stuData.studentCode || teacherFallbackStudent?.studentCode || '');
+      }
+      if (hallBkSnap) {
+        setHallBookings(
+          hallBkSnap.docs
+            .map((d) => d.data() as HallBookingEntry)
+            .filter((b) => b.studentId === selectedStudentId)
+            .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
+        );
+      }
+      if (hallSeatSnap) {
+        setHallSeatCounts(hallSeatSnap.docs.map((d) => d.data() as HallSeatCount));
+      }
       if (portalData && !transferAmount && portalData.monthlyFee) {
         setTransferAmount(String(portalData.monthlyFee));
       }
@@ -642,6 +770,37 @@ export const StudentParentPortal: React.FC<StudentParentPortalProps> = ({
   useEffect(() => {
     void loadPortalData();
   }, [selectedStudentId, demoShowcaseData]);
+
+  useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem(`student_tree_done_${selectedStudentId}`);
+      setTreeCompletedKeys(raw ? (JSON.parse(raw) as string[]) : []);
+    } catch {
+      setTreeCompletedKeys([]);
+    }
+  }, [selectedStudentId]);
+
+  useEffect(() => {
+    if (selfQuizQuestions.length === 0 || selfQuizSubmitted !== null) return;
+    if (selfQuizSecondsLeft <= 0) {
+      let correct = 0;
+      selfQuizQuestions.forEach((q, idx) => {
+        const ans = selfQuizAnswers[idx] || '';
+        if (ans && normalizeArabicCompare(ans) === normalizeArabicCompare(q.correctAnswer)) {
+          correct += 1;
+        }
+      });
+      const total = Math.max(1, selfQuizQuestions.length);
+      const pct = Math.round((correct / total) * 100);
+      setSelfQuizSubmitted({ score: correct, total, pct });
+      notify('info', `انتهى وقت الاختبار الذاتي! نتيجتك: ${correct} / ${total} (${pct}%)`);
+      return;
+    }
+    const t = window.setTimeout(() => {
+      setSelfQuizSecondsLeft((prev) => Math.max(0, prev - 1));
+    }, 1000);
+    return () => window.clearTimeout(t);
+  }, [selfQuizQuestions, selfQuizSubmitted, selfQuizSecondsLeft]);
 
   // Real-time subscription to shared/live smart whiteboards + browser push alerts
   useEffect(() => {
@@ -978,17 +1137,17 @@ export const StudentParentPortal: React.FC<StudentParentPortalProps> = ({
           showAnswersToStudents: Boolean(activeExam.showAnswersToStudents),
         }),
       });
-      const result = (await resp.json()) as {
+      const result = await safeParseJsonResponse<{
         objectiveScore: number;
         hasEssayQuestions: boolean;
         submittedAt: string;
         gradingReceipt: string;
         breakdown?: QuestionBreakdownItem[];
         error?: string;
-      };
+      }>(resp);
 
       if (!resp.ok) {
-        notify('error', result.error || 'تعذر تسليم الامتحان.');
+        notify('error', formatUserError(result.error, 'تعذر تسليم الامتحان.'));
         setSubmitting(false);
         return;
       }
@@ -1047,9 +1206,9 @@ export const StudentParentPortal: React.FC<StudentParentPortalProps> = ({
           grade: portal?.grade || '',
         }),
       });
-      const data = (await resp.json()) as { explanationText?: string; error?: string };
+      const data = await safeParseJsonResponse<{ explanationText?: string; error?: string }>(resp);
       if (!resp.ok || !data.explanationText) {
-        notify('error', data.error || 'تعذر الحصول على الشرح الآن.');
+        notify('error', formatUserError(data.error, 'تعذر الحصول على الشرح الآن.'));
         return;
       }
       setExplainResults((prev) => ({ ...prev, [key]: data.explanationText! }));
@@ -1057,6 +1216,69 @@ export const StudentParentPortal: React.FC<StudentParentPortalProps> = ({
       notify('error', 'تعذر الاتصال بمساعد جوجل.');
     } finally {
       setExplainLoadingKey(null);
+    }
+  };
+
+  const handleGradeEssayQuestionsForStudent = async (
+    items: Array<{
+      key: string;
+      questionId: string;
+      prompt: string;
+      studentAnswer?: string;
+      modelAnswer?: string;
+      maxPoints?: number;
+    }>
+  ) => {
+    if (items.length === 0) return;
+    setGradingEssayKey(items.length === 1 ? items[0].key : '__batch__');
+    try {
+      const headers = await getAuthHeader();
+      const resp = await fetch('/api/ai/student-grade-essay', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...headers },
+        body: JSON.stringify({
+          subject: portal?.subjects[0] || '',
+          grade: portal?.grade || '',
+          items: items.map((it) => ({
+            questionId: it.questionId,
+            prompt: it.prompt,
+            studentAnswer: it.studentAnswer || '',
+            modelAnswer: it.modelAnswer || '',
+            maxPoints: it.maxPoints || 2,
+          })),
+        }),
+      });
+      const data = await safeParseJsonResponse<{
+        evaluations?: Record<
+          string,
+          {
+            suggestedScore: number;
+            maxPoints: number;
+            isCorrect: boolean;
+            verdict: string;
+            feedback: string;
+            idealHint: string;
+          }
+        >;
+        error?: string;
+      }>(resp);
+      if (!resp.ok || !data.evaluations) {
+        notify('error', formatUserError(data.error, 'تعذر تقييم الإجابة المقالية حالياً.'));
+        return;
+      }
+      setEssayGradeResults((prev) => {
+        const next = { ...prev };
+        for (const it of items) {
+          const ev = data.evaluations?.[it.questionId];
+          if (ev) next[it.key] = ev;
+        }
+        return next;
+      });
+      notify('success', 'تم تقييم الإجابات المقالية وإظهار الدرجة والتوجيه فوراً!');
+    } catch {
+      notify('error', 'تعذر الاتصال بخدمة التصحيح الفوري.');
+    } finally {
+      setGradingEssayKey(null);
     }
   };
 
@@ -1253,32 +1475,269 @@ export const StudentParentPortal: React.FC<StudentParentPortalProps> = ({
 
   const collectedWrongQuestions = useMemo(() => {
     const items: Array<{
+      key: string;
+      questionId: string;
+      examId?: string;
       examTitle?: string;
       prompt: string;
       studentAnswer?: string;
       correctAnswer?: string;
+      explanation?: string;
+      options?: string[];
       lesson?: string;
       skill?: string;
       type?: string;
     }> = [];
+    const seen = new Set<string>();
     for (const att of attempts) {
       if (!att.questionBreakdown) continue;
-      for (const qb of att.questionBreakdown) {
+      const sourceExam = exams.find((e) => e.id === att.examId);
+      for (let i = 0; i < att.questionBreakdown.length; i++) {
+        const qb = att.questionBreakdown[i];
         if (qb.isCorrect === false && qb.prompt) {
+          const normPrompt = normalizeArabicCompare(qb.prompt);
+          if (seen.has(normPrompt)) continue;
+          seen.add(normPrompt);
+          const matchedQ = sourceExam?.questions.find(
+            (q) => q.id === qb.questionId || normalizeArabicCompare(q.prompt) === normPrompt
+          );
           items.push({
+            key: `${att.id}_${qb.questionId || i}`,
+            questionId: qb.questionId || `q_${i}`,
+            examId: att.examId,
             examTitle: att.examTitle || 'امتحان سابق',
             prompt: qb.prompt,
             studentAnswer: qb.studentAnswer || '',
-            correctAnswer: qb.correctAnswer || '',
-            lesson: qb.lesson || '',
-            skill: qb.skill || '',
-            type: qb.type || 'mcq',
+            correctAnswer: qb.correctAnswer || matchedQ?.correctAnswer || '',
+            explanation: qb.explanation || matchedQ?.explanation || '',
+            options: matchedQ?.options,
+            lesson: qb.lesson || matchedQ?.lesson || '',
+            skill: qb.skill || matchedQ?.skill || '',
+            type: qb.type || matchedQ?.type || 'mcq',
           });
         }
       }
     }
     return items;
-  }, [attempts]);
+  }, [attempts, exams]);
+
+  const handleToggleTreeDone = (nodeKey: string) => {
+    setTreeCompletedKeys((prev) => {
+      const exists = prev.includes(nodeKey);
+      const next = exists ? prev.filter((k) => k !== nodeKey) : [...prev, nodeKey];
+      try {
+        window.localStorage.setItem(`student_tree_done_${selectedStudentId}`, JSON.stringify(next));
+      } catch {
+        // ignore quota errors
+      }
+      return next;
+    });
+  };
+
+  const handleStartSelfQuiz = async (opts?: {
+    overrideMode?: 'ai_topic' | 'bank_and_mistakes';
+    overrideSubject?: string;
+    overrideLesson?: string;
+  }) => {
+    if (!portal) return;
+    const modeToUse = opts?.overrideMode || selfQuizSourceMode;
+    const subjectToUse = opts?.overrideSubject || selfQuizSubject || portal.subjects[0] || 'اللغة العربية';
+    const lessonToUse = (opts?.overrideLesson ?? selfQuizLesson).trim();
+
+    setSelfQuizSubmitted(null);
+    setSelfQuizAnswers({});
+
+    if (modeToUse === 'bank_and_mistakes') {
+      const pool: PracticeQuestion[] = [];
+      const seenPrompts = new Set<string>();
+
+      collectedWrongQuestions.forEach((wq, idx) => {
+        const key = normalizeArabicCompare(wq.prompt);
+        if (!key || seenPrompts.has(key) || !wq.correctAnswer) return;
+        seenPrompts.add(key);
+        const fallbackOpts =
+          wq.options && wq.options.length >= 2
+            ? wq.options
+            : [wq.correctAnswer, wq.studentAnswer || 'إجابة أخرى غير صحيحة', 'صواب', 'خطأ'].filter(
+                (v, i, a) => v && a.indexOf(v) === i
+              );
+        pool.push({
+          id: `wq_${idx}`,
+          type: (wq.type as QuestionItem['type']) || 'اختر الإجابة الصحيحة',
+          prompt: wq.prompt,
+          options: fallbackOpts,
+          correctAnswer: wq.correctAnswer,
+          explanation: wq.explanation || `من أخطائك السابقة في: ${wq.examTitle}`,
+          points: 1,
+          difficulty: 'medium',
+          lesson: wq.lesson || 'مراجعة الأخطاء',
+        });
+      });
+
+      exams
+        .filter((e) => !subjectToUse || e.subject === subjectToUse)
+        .forEach((ex) => {
+          ex.questions.forEach((q) => {
+            const key = normalizeArabicCompare(q.prompt);
+            if (!key || seenPrompts.has(key) || !q.correctAnswer) return;
+            if (!q.options || q.options.length < 2) return;
+            seenPrompts.add(key);
+            pool.push({
+              ...q,
+              correctAnswer: q.correctAnswer,
+              explanation: q.explanation || `من اختبار: ${ex.title}`,
+            });
+          });
+        });
+
+      const chosen = pool.slice(0, selfQuizCount);
+      if (chosen.length === 0) {
+        notify('info', 'لا توجد أسئلة كافية في بنك الأخطاء أو الاختبارات لهذه المادة بعد — جرب خيار التوليد الذكي حسب الدرس.');
+        return;
+      }
+      setSelfQuizQuestions(chosen);
+      setSelfQuizSecondsLeft(Math.max(2, selfQuizMinutes) * 60);
+      notify('success', `تم تجهيز اختبار ذاتي بتايمر (${chosen.length} أسئلة · ${selfQuizMinutes} دقيقة)!`);
+      return;
+    }
+
+    setSelfQuizLoading(true);
+    try {
+      const headers = await getAuthHeader();
+      const resp = await fetch('/api/student/adaptive-drill', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...headers },
+        body: JSON.stringify({
+          grade: portal.grade,
+          system: portal.system,
+          subject: subjectToUse,
+          lesson: lessonToUse || `مراجعة شاملة — ${subjectToUse}`,
+          difficulty: 'medium',
+          count: Math.min(10, Math.max(3, selfQuizCount)),
+        }),
+      });
+      const data = await safeParseJsonResponse<{ questions?: PracticeQuestion[]; error?: string }>(resp);
+      if (!resp.ok || !data.questions || data.questions.length === 0) {
+        notify('error', formatUserError(data.error, 'تعذر تجهيز الاختبار الذاتي حالياً.'));
+        return;
+      }
+      setSelfQuizQuestions(data.questions);
+      setSelfQuizSecondsLeft(Math.max(2, selfQuizMinutes) * 60);
+      notify('success', `بدأ الاختبار الذاتي (${data.questions.length} أسئلة · ${selfQuizMinutes} دقيقة) — بالتوفيق!`);
+    } catch {
+      notify('error', 'تعذر الاتصال بالخادم لتوليد الاختبار الذاتي.');
+    } finally {
+      setSelfQuizLoading(false);
+    }
+  };
+
+  const handleSubmitSelfQuiz = async () => {
+    if (selfQuizQuestions.length === 0) return;
+    let correct = 0;
+    const essayBatch: Array<{
+      key: string;
+      questionId: string;
+      prompt: string;
+      studentAnswer?: string;
+      modelAnswer?: string;
+      maxPoints?: number;
+    }> = [];
+
+    selfQuizQuestions.forEach((q, idx) => {
+      const ans = selfQuizAnswers[idx] || '';
+      const isEssayQ = !q.options || q.options.length === 0;
+      if (isEssayQ) {
+        if (ans.trim()) {
+          essayBatch.push({
+            key: `selfq_${idx}`,
+            questionId: String(q.id || `sq_${idx}`),
+            prompt: q.prompt,
+            studentAnswer: ans,
+            modelAnswer: q.correctAnswer,
+            maxPoints: 2,
+          });
+        }
+      } else if (ans && normalizeArabicCompare(ans) === normalizeArabicCompare(q.correctAnswer)) {
+        correct += 1;
+      }
+    });
+
+    if (essayBatch.length > 0 && !demoShowcaseData) {
+      try {
+        const headers = await getAuthHeader();
+        const resp = await fetch('/api/ai/student-grade-essay', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...headers },
+          body: JSON.stringify({
+            subject: selfQuizSubject || portal?.subjects[0] || '',
+            grade: portal?.grade || '',
+            items: essayBatch.map((b) => ({
+              questionId: b.questionId,
+              prompt: b.prompt,
+              studentAnswer: b.studentAnswer,
+              modelAnswer: b.modelAnswer,
+              maxPoints: b.maxPoints,
+            })),
+          }),
+        });
+        const data = await safeParseJsonResponse<{
+          evaluations?: Record<
+            string,
+            {
+              suggestedScore: number;
+              maxPoints: number;
+              isCorrect: boolean;
+              verdict: string;
+              feedback: string;
+              idealHint: string;
+            }
+          >;
+        }>(resp);
+        if (resp.ok && data.evaluations) {
+          setEssayGradeResults((prev) => {
+            const next = { ...prev };
+            essayBatch.forEach((b) => {
+              const ev = data.evaluations?.[b.questionId];
+              if (ev) {
+                next[b.key] = ev;
+                if (ev.isCorrect) correct += 1;
+              }
+            });
+            return next;
+          });
+        }
+      } catch {
+        // ignore and proceed with objective score
+      }
+    }
+
+    const total = selfQuizQuestions.length;
+    const pct = Math.round((correct / Math.max(1, total)) * 100);
+    setSelfQuizSubmitted({ score: correct, total, pct });
+    const pts = pct >= 85 ? 25 : pct >= 60 ? 15 : 8;
+    try {
+      await saveAdaptivePracticeSession({
+        id: makeId('prac'),
+        studentId: selectedStudentId,
+        studentUid: userUid,
+        subject: selfQuizSubject || portal?.subjects[0] || 'اللغة العربية',
+        grade: portal?.grade || '',
+        lesson: selfQuizLesson.trim() || 'اختبار ذاتي بتايمر',
+        difficultyReached: 'medium',
+        totalQuestions: total,
+        correctCount: correct,
+        scorePct: pct,
+        answeredQuestionIds: selfQuizQuestions.map((q) => q.prompt.slice(0, 60)),
+        pointsEarned: pts,
+        mode: 'curriculum',
+        createdAt: new Date().toISOString(),
+      });
+      notify('success', `نتيجة اختبارك الذاتي: ${correct}/${total} (${pct}%) · +${pts} نقطة!`);
+      await loadPortalData();
+    } catch {
+      notify('info', `نتيجة اختبارك الذاتي: ${correct}/${total} (${pct}%)`);
+    }
+  };
 
   const handleGenerateSmartRevisionPlan = async () => {
     if (!portal) return;
@@ -1316,9 +1775,9 @@ export const StudentParentPortal: React.FC<StudentParentPortalProps> = ({
           questionCount: revisionCount,
         }),
       });
-      const data = (await resp.json()) as SmartRevisionPlanResult & { error?: string };
+      const data = await safeParseJsonResponse<SmartRevisionPlanResult & { error?: string }>(resp);
       if (!resp.ok || !data.revisionSteps) {
-        notify('error', data.error || 'تعذر إنشاء خطة المراجعة الذكية.');
+        notify('error', formatUserError(data.error, 'تعذر إنشاء خطة المراجعة الذكية.'));
         return;
       }
       setRevisionPlan(data);
@@ -1414,9 +1873,9 @@ export const StudentParentPortal: React.FC<StudentParentPortalProps> = ({
           excludePrompts,
         }),
       });
-      const data = (await resp.json()) as { questions?: PracticeQuestion[]; error?: string };
+      const data = await safeParseJsonResponse<{ questions?: PracticeQuestion[]; error?: string }>(resp);
       if (!resp.ok || !data.questions || data.questions.length === 0) {
-        notify('error', data.error || 'تعذر تجهيز التدريب الذكي حالياً.');
+        notify('error', formatUserError(data.error, 'تعذر تجهيز التدريب الذكي حالياً.'));
         return;
       }
       setAdaptiveQuestions(data.questions);
@@ -1585,6 +2044,10 @@ export const StudentParentPortal: React.FC<StudentParentPortalProps> = ({
       const monthClean = transferMonth.replace('-', '');
       const receiptCode = `REC-${monthClean}-${Math.floor(100 + Math.random() * 899)}`;
       const now = new Date().toISOString();
+      const couponNoteTag = appliedCoupon
+        ? `[كوبون خصم: ${appliedCoupon.code} (${appliedCoupon.discountPercent}%)]`
+        : '';
+      const mergedNotes = [transferNotes.trim(), couponNoteTag].filter(Boolean).join(' · ');
       const payload: PaymentTransferRequest = {
         id: makeId('ptr'),
         studentId: selectedStudentId,
@@ -1596,7 +2059,7 @@ export const StudentParentPortal: React.FC<StudentParentPortalProps> = ({
         senderPhoneLast4: transferSender.trim().slice(0, 20) || undefined,
         transactionRef: transferRef.trim() || undefined,
         receiptImageDataUrl: transferReceiptImg || undefined,
-        notes: transferNotes.trim() || undefined,
+        notes: mergedNotes || undefined,
         receiptCode,
         status: 'pending',
         createdAt: now,
@@ -1607,6 +2070,8 @@ export const StudentParentPortal: React.FC<StudentParentPortalProps> = ({
       setTransferRef('');
       setTransferNotes('');
       setTransferReceiptImg('');
+      setAppliedCoupon(null);
+      setPromoInput('');
       notify('success', `تم إرسال إيصال التحويل (${receiptCode}) بنجاح للمراجعة والاعتماد.`);
     } catch (err) {
       notify('error', formatUserError(err, 'تعذر إرسال طلب التحويل المالي.'));
@@ -1679,8 +2144,7 @@ export const StudentParentPortal: React.FC<StudentParentPortalProps> = ({
       );
       await loadPortalData();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'تعذر تحديث الاشتراك في المادة.';
-      notify('error', msg);
+      notify('error', formatUserError(err, 'تعذر تحديث الاشتراك في المادة.'));
     } finally {
       setEnrollingSubject(null);
     }
@@ -1714,6 +2178,97 @@ export const StudentParentPortal: React.FC<StudentParentPortalProps> = ({
     );
     return matched.length > 0 ? matched : activities;
   }, [activities, showAllActivities, portal]);
+
+  const isStudentFeatureAllowed = (feat: PlatformFeatureKey): boolean => {
+    if (!portal || !portalPlatformSettings) return true;
+    if (!isFeatureEnabledForSection(portalPlatformSettings, `stage:${portal.stage}`, feat)) {
+      return false;
+    }
+    const matchingDivs = (portalPlatformSettings.customDivisions || []).filter(
+      (d) =>
+        d.active !== false &&
+        !d.archived &&
+        (!d.stageFilter || d.stageFilter === portal.stage) &&
+        (!d.gradeFilter || d.gradeFilter === portal.grade) &&
+        (!d.subjectFilter || portal.subjects.includes(d.subjectFilter))
+    );
+    return matchingDivs.every((d) =>
+      isFeatureEnabledForSection(portalPlatformSettings, `div:${d.id}`, feat)
+    );
+  };
+
+  // Unified Curriculum Tree: Subject -> Unit -> Lesson aggregating Library, Posters, Videos & Exams
+  const curriculumTree = useMemo(() => {
+    if (!portal) return [];
+    const subjectNames = Array.from(
+      new Set([
+        ...(portal.subjects || []),
+        ...sharedLibrary.map((i) => i.subject),
+        ...publishedPosters.map((p) => p.subject),
+        ...videoLessons.map((v) => v.subject),
+        ...exams.map((e) => e.subject),
+      ])
+    ).filter(Boolean);
+
+    return subjectNames.map((subj) => {
+      const unitsMap = new Map<
+        string,
+        Map<
+          string,
+          {
+            lessonTitle: string;
+            libItems: LibraryItem[];
+            posters: PublishedPosterDeck[];
+            videos: VideoLesson[];
+            examItems: Exam[];
+          }
+        >
+      >();
+
+      const ensureNode = (unitRaw?: string, lessonRaw?: string) => {
+        const u = (unitRaw || '').trim() || 'الوحدة الرئيسية والمراجعة';
+        const l = (lessonRaw || '').trim() || 'محتوى المنهج والتدريبات';
+        if (!unitsMap.has(u)) unitsMap.set(u, new Map());
+        const lMap = unitsMap.get(u)!;
+        if (!lMap.has(l)) {
+          lMap.set(l, { lessonTitle: l, libItems: [], posters: [], videos: [], examItems: [] });
+        }
+        return lMap.get(l)!;
+      };
+
+      sharedLibrary
+        .filter((i) => i.subject === subj)
+        .forEach((i) => ensureNode(i.unit, i.lesson || i.title).libItems.push(i));
+      publishedPosters
+        .filter((p) => p.subject === subj)
+        .forEach((p) => ensureNode(p.unit, p.lesson || p.title).posters.push(p));
+      videoLessons
+        .filter((v) => v.subject === subj)
+        .forEach((v) => ensureNode('حصص الشرح المصوّرة', v.lesson || v.title).videos.push(v));
+      exams
+        .filter((e) => e.subject === subj)
+        .forEach((e) => ensureNode('التقييم والامتحانات', e.lesson || e.title).examItems.push(e));
+
+      const unitList = Array.from(unitsMap.entries()).map(([unitTitle, lessonMap]) => ({
+        unitTitle,
+        lessons: Array.from(lessonMap.values()),
+      }));
+      const totalLessons = unitList.reduce((acc, u) => acc + u.lessons.length, 0);
+      const completedLessons = unitList.reduce(
+        (acc, u) =>
+          acc +
+          u.lessons.filter((l) => treeCompletedKeys.includes(`${subj}::${u.unitTitle}::${l.lessonTitle}`))
+            .length,
+        0
+      );
+      return {
+        subject: subj,
+        units: unitList,
+        totalLessons,
+        completedLessons,
+      };
+    });
+  }, [portal, sharedLibrary, publishedPosters, videoLessons, exams, treeCompletedKeys]);
 
   if (loading) {
     return (
@@ -2011,11 +2566,19 @@ export const StudentParentPortal: React.FC<StudentParentPortalProps> = ({
   const studentGroups = groups.filter((g) => portal?.groupIds.includes(g.id));
   const studentSchedule = schedule.filter((s) => portal?.groupIds.includes(s.groupId));
   const remainingBalance = Math.max(0, (portal?.monthlyFee || 0) - (portal?.totalPaid || 0));
-  const pendingExamsCount = exams.filter((ex) => {
+  const pendingExamsList = exams.filter((ex) => {
     const done = attempts.filter((a) => a.examId === ex.id && a.status !== 'in_progress').length;
     return done < (ex.maxAttempts || 1);
-  }).length;
-  const pendingRemedialCount = remedialList.filter((r) => r.status === 'assigned').length;
+  });
+  const pendingExamsCount = pendingExamsList.length;
+  const firstPendingExam = pendingExamsList[0] || null;
+  const pendingRemedialList = remedialList.filter((r) => r.status === 'assigned');
+  const pendingRemedialCount = pendingRemedialList.length;
+  const firstPendingRemedial = pendingRemedialList[0] || null;
+  const liveWhiteboardItem = whiteboards.find((b) => b.isLive) || null;
+  const attPresentCount = portal?.attendanceSummary.filter((a) => a.status === 'present' || a.status === 'late').length || 0;
+  const attTotalCount = portal?.attendanceSummary.length || 0;
+  const attRatePct = attTotalCount > 0 ? Math.round((attPresentCount / attTotalCount) * 100) : 100;
 
   return (
     <div className="space-y-6">
@@ -2197,46 +2760,102 @@ export const StudentParentPortal: React.FC<StudentParentPortalProps> = ({
                 isFeatureEnabledForSection(portalPlatformSettings, `div:${d.id}`, feat)
               );
             };
-            const tabItems = [
-              { id: 'dashboard' as StudentTab, label: 'لوحتي وتقدمي', allowed: true },
+            const studyAllowed =
+              true;
+            const libraryAllowed =
+              isPortalFeatureAllowed('library') || isPortalFeatureAllowed('poster_studio');
+            const videosAllowed =
+              isPortalFeatureAllowed('video_lessons') || isPortalFeatureAllowed('whiteboard');
+            const examsAllowed = isPortalFeatureAllowed('exams');
+            const accountAllowed =
+              isPortalFeatureAllowed('rewards') || isPortalFeatureAllowed('competitions');
+
+            const isStudyGroupActive =
+              studentTab === 'dashboard' ||
+              studentTab === 'library_activities' ||
+              studentTab === 'videos_whiteboard';
+
+            const primaryTabs = [
               {
-                id: 'videos_whiteboard' as StudentTab,
-                label: `الحصص والسبورة الذكية (${videoLessons.length + whiteboards.length})`,
-                allowed: isPortalFeatureAllowed('video_lessons') || isPortalFeatureAllowed('whiteboard'),
+                id: 'dashboard' as StudentTab,
+                label: '١. مذاكرتي اليوم',
+                active: isStudyGroupActive,
+                allowed: studyAllowed,
               },
               {
                 id: 'exams_training' as StudentTab,
-                label: `الامتحانات والتدريب (${pendingExamsCount + pendingRemedialCount})`,
-                allowed: isPortalFeatureAllowed('exams'),
-              },
-              {
-                id: 'library_activities' as StudentTab,
-                label: 'مكتبتي والأنشطة التفاعلية',
-                allowed: isPortalFeatureAllowed('library'),
+                label: `٢. امتحاناتي ونتائجي (${pendingExamsCount + pendingRemedialCount})`,
+                active: studentTab === 'exams_training',
+                allowed: examsAllowed,
               },
               {
                 id: 'achievements' as StudentTab,
-                label: 'إنجازاتي وشهاداتي',
-                allowed: isPortalFeatureAllowed('rewards') || isPortalFeatureAllowed('competitions'),
+                label: '٣. حسابي وإنجازاتي',
+                active: studentTab === 'achievements',
+                allowed: accountAllowed,
               },
-            ].filter((item) => item.allowed);
+            ].filter((t) => t.allowed);
 
             return (
-              <div className="flex flex-wrap items-center gap-1 p-1 rounded-xl bg-slate-200/70 dark:bg-slate-800/80 w-fit no-print">
-                {tabItems.map((t) => (
-                  <button
-                    key={t.id}
-                    type="button"
-                    onClick={() => setStudentTab(t.id)}
-                    className={`px-3.5 py-2 rounded-lg text-xs font-bold whitespace-nowrap transition-colors ${
-                      studentTab === t.id
-                        ? 'bg-white dark:bg-[#0A192F] text-slate-900 dark:text-[#D4AF37] shadow-sm'
-                        : 'text-slate-600 dark:text-slate-300'
-                    }`}
-                  >
-                    {t.label}
-                  </button>
-                ))}
+              <div className="space-y-2.5 no-print">
+                <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-xl bg-slate-200/70 dark:bg-slate-800/80 w-fit">
+                  {primaryTabs.map((t) => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => setStudentTab(t.id)}
+                      className={`px-4 py-2 rounded-lg text-xs font-black whitespace-nowrap transition-colors ${
+                        t.active
+                          ? 'bg-[#0A192F] text-[#FDE68A] shadow-sm'
+                          : 'text-slate-700 dark:text-slate-200 hover:bg-white/60 dark:hover:bg-slate-700/60'
+                      }`}
+                    >
+                      {t.label}
+                    </button>
+                  ))}
+                </div>
+
+                {isStudyGroupActive && (libraryAllowed || videosAllowed) && (
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => setStudentTab('dashboard')}
+                      className={`rounded-lg border px-3 py-1.5 font-bold whitespace-nowrap transition ${
+                        studentTab === 'dashboard'
+                          ? 'border-[#C89B3C] bg-amber-50/70 dark:bg-amber-950/25 text-[#0A192F] dark:text-[#FDE68A]'
+                          : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0D1B30] text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      ملخصي وتقدمي
+                    </button>
+                    {libraryAllowed && (
+                      <button
+                        type="button"
+                        onClick={() => setStudentTab('library_activities')}
+                        className={`rounded-lg border px-3 py-1.5 font-bold whitespace-nowrap transition tabular-nums ${
+                          studentTab === 'library_activities'
+                            ? 'border-[#C89B3C] bg-amber-50/70 dark:bg-amber-950/25 text-[#0A192F] dark:text-[#FDE68A]'
+                            : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0D1B30] text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        مكتبتي والإنفوجرافيك ({publishedPosters.length + sharedLibrary.length})
+                      </button>
+                    )}
+                    {videosAllowed && (
+                      <button
+                        type="button"
+                        onClick={() => setStudentTab('videos_whiteboard')}
+                        className={`rounded-lg border px-3 py-1.5 font-bold whitespace-nowrap transition tabular-nums ${
+                          studentTab === 'videos_whiteboard'
+                            ? 'border-[#C89B3C] bg-amber-50/70 dark:bg-amber-950/25 text-[#0A192F] dark:text-[#FDE68A]'
+                            : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0D1B30] text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        الحصص والسبورة الذكية ({videoLessons.length + whiteboards.length})
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             );
           })()}
@@ -2293,8 +2912,140 @@ export const StudentParentPortal: React.FC<StudentParentPortalProps> = ({
                 )}
               </div>
 
-              {/* Student KPI Cards */}
-              {userLink.role === 'student' && (
+              {/* Executive Quick Status & Next Best Action Strip (Students & Parents) */}
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 no-print">
+                {/* Attendance Rate Card */}
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1B30] p-4 flex flex-col justify-between gap-2">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
+                      <Calendar className="w-4 h-4 text-[#C89B3C]" />
+                      <span>نسبة الانتظام والحضور</span>
+                    </span>
+                    <strong className="text-sm font-display tabular-nums text-emerald-700 dark:text-emerald-400">
+                      {attRatePct}%
+                    </strong>
+                  </div>
+                  <div className="w-full h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                    <div
+                      className={`h-full rounded-full transition-all duration-500 ${
+                        attRatePct >= 80 ? 'bg-emerald-500' : attRatePct >= 60 ? 'bg-amber-500' : 'bg-red-500'
+                      }`}
+                      style={{ width: `${Math.min(100, attRatePct)}%` }}
+                    />
+                  </div>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                    {attTotalCount > 0 ? `تم حضور ${attPresentCount} من أصل ${attTotalCount} حصة مسجلة` : 'سجل الحضور منتظم من البداية'}
+                  </p>
+                </div>
+
+                {/* Financial Balance Card */}
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1B30] p-4 flex flex-col justify-between gap-2">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
+                      <CreditCard className="w-4 h-4 text-[#C89B3C]" />
+                      <span>الاشتراك الشهري</span>
+                    </span>
+                    <strong
+                      className={`text-xs font-display font-bold tabular-nums ${
+                        remainingBalance === 0
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : 'text-amber-700 dark:text-amber-400'
+                      }`}
+                    >
+                      {remainingBalance === 0 ? 'مُسدد بالكامل' : `${remainingBalance} ج.م متبقي`}
+                    </strong>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                      المدفوع: {portal.totalPaid} من {portal.monthlyFee} ج.م
+                    </span>
+                    {remainingBalance > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => paymentSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+                        className="rounded-lg bg-[#C89B3C] text-[#0A192F] px-2.5 py-1 text-[11px] font-bold whitespace-nowrap"
+                      >
+                        سداد / إيصال ←
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Next Best Action Card */}
+                <div className="rounded-xl border border-[#C89B3C]/40 bg-amber-50/50 dark:bg-amber-950/15 p-4 flex flex-col justify-between gap-2">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="font-bold text-slate-900 dark:text-[#D4AF37] flex items-center gap-1.5">
+                      <Target className="w-4 h-4 text-[#C89B3C]" />
+                      <span>{userLink.role === 'parent' ? 'ملخص المتابعة الفوري' : 'الخطوة التالية الموصى بها'}</span>
+                    </span>
+                  </div>
+                  {userLink.role === 'student' ? (
+                    liveWhiteboardItem ? (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] text-slate-700 dark:text-slate-200 truncate">
+                          بث مباشر: {liveWhiteboardItem.title}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveWhiteboard(liveWhiteboardItem);
+                            setStudentTab('videos_whiteboard');
+                          }}
+                          className="rounded-lg bg-red-600 text-white px-3 py-1.5 text-[11px] font-bold whitespace-nowrap"
+                        >
+                          دخول البث الآن
+                        </button>
+                      </div>
+                    ) : firstPendingExam ? (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] text-slate-700 dark:text-slate-200 truncate">
+                          امتحان منتظر: {firstPendingExam.title}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void handleStartExam(firstPendingExam)}
+                          className="rounded-lg bg-[#0A192F] text-white px-3 py-1.5 text-[11px] font-bold whitespace-nowrap"
+                        >
+                          ابدأ الامتحان
+                        </button>
+                      </div>
+                    ) : firstPendingRemedial ? (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] text-slate-700 dark:text-slate-200 truncate">
+                          تدريب علاجي: {firstPendingRemedial.title}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setActiveRemedial(firstPendingRemedial)}
+                          className="rounded-lg bg-amber-600 text-white px-3 py-1.5 text-[11px] font-bold whitespace-nowrap"
+                        >
+                          بدء التدريب
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] text-slate-700 dark:text-slate-200">
+                          أنجزت مهامك! راجع البوسترات والملخصات الذكية
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setStudentTab('library_activities')}
+                          className="rounded-lg bg-[#0A192F] text-white px-3 py-1.5 text-[11px] font-bold whitespace-nowrap"
+                        >
+                          فتح المكتبة
+                        </button>
+                      </div>
+                    )
+                  ) : (
+                    <p className="text-[11px] text-slate-700 dark:text-slate-300 tabular-nums">
+                      متوسط الامتحانات: <strong>{overallExamPct}%</strong> · متاح <strong>{pendingExamsCount}</strong> امتحان و<strong>{pendingRemedialCount}</strong> تدريب علاجي
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              {/* Student & Parent KPI Cards */}
+              {userLink.role === 'student' ? (
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
                   <button
                     type="button"
@@ -2324,6 +3075,217 @@ export const StudentParentPortal: React.FC<StudentParentPortalProps> = ({
                       {achievements?.streakDays || 0}
                     </p>
                   </div>
+                </div>
+              ) : (
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1B30] p-4">
+                    <span className="text-slate-500">متوسط درجات الطالب</span>
+                    <p className="text-xl font-display font-bold tabular-nums mt-1 text-[#0A192F] dark:text-[#D4AF37]">
+                      {overallExamPct}%
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1B30] p-4">
+                    <span className="text-slate-500">امتحانات متاحة لم تُحل</span>
+                    <p className="text-xl font-display font-bold tabular-nums mt-1">{pendingExamsCount}</p>
+                  </div>
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1B30] p-4">
+                    <span className="text-slate-500">تدريبات علاجية مطلوبة</span>
+                    <p className="text-xl font-display font-bold tabular-nums mt-1 text-amber-600">{pendingRemedialCount}</p>
+                  </div>
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1B30] p-4">
+                    <span className="text-slate-500">أيام المثابرة والالتزام</span>
+                    <p className="text-xl font-display font-bold tabular-nums mt-1 text-emerald-600">
+                      {achievements?.streakDays || 0}
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {/* Daily Study Progress Alerts & Weekly Follow-Up Report (Students & Parents) */}
+              {(() => {
+                const studyKey = userUid || selectedStudentId;
+                const studiedSet = new Set(getStudiedItemIdsLocal(studyKey));
+                const pendingPostersList = publishedPosters
+                  .filter((p) => !studiedSet.has(p.id))
+                  .map((p) => ({ id: p.id, title: p.title, subject: p.subject }));
+                const pendingExamItems = exams
+                  .filter((ex) => {
+                    const done = attempts.filter((a) => a.examId === ex.id && a.status !== 'in_progress').length;
+                    return done < (ex.maxAttempts || 1);
+                  })
+                  .map((ex) => ({ id: ex.id, title: ex.title, subject: ex.subject }));
+                const attPres = portal.attendanceSummary.filter(
+                  (a) => a.status === 'present' || a.status === 'late'
+                ).length;
+                return (
+                  <div className="space-y-4">
+                    <SmartStudyProgressAndReportCard
+                      mode={userLink.role === 'parent' ? 'parent' : 'student'}
+                      learnerName={portal.fullName}
+                      stageOrTrackLabel={`${portal.stage} — ${portal.grade}`}
+                      studentId={selectedStudentId}
+                      postersCount={publishedPosters.length}
+                      studiedPostersCount={publishedPosters.filter((p) => studiedSet.has(p.id)).length}
+                      pendingPosters={pendingPostersList}
+                      pendingExams={pendingExamItems}
+                      completedExamsCount={(portal.examResultsSummary || []).length}
+                      examAveragePct={overallExamPct}
+                      attendanceSummaryText={
+                        portal.attendanceSummary.length > 0
+                          ? `حضور ${attPres} من ${portal.attendanceSummary.length} حصة`
+                          : 'سجل الحضور منتظم'
+                      }
+                      weakTopics={(portal.lessonMastery || [])
+                        .filter((l) => l.pct < 70)
+                        .map((l) => l.name)}
+                      strongTopics={(portal.lessonMastery || [])
+                        .filter((l) => l.pct >= 80)
+                        .map((l) => l.name)}
+                      onJumpToPosters={() => setStudentTab('library_activities')}
+                      onJumpToExams={() => setStudentTab('exams_training')}
+                      notify={notify}
+                    />
+                    <div className="flex flex-wrap items-center justify-end gap-2 no-print">
+                      <button
+                        type="button"
+                        onClick={() => setCommuteAudioOpen(true)}
+                        className="inline-flex items-center gap-2 rounded-xl border border-[#C89B3C] bg-white dark:bg-[#0D1B30] text-[#0A192F] dark:text-[#FDE68A] px-4 py-2 text-xs font-black hover:bg-amber-50 dark:hover:bg-slate-800 whitespace-nowrap"
+                      >
+                        <Headphones className="w-4 h-4 text-[#C89B3C]" />
+                        <span>مراجعة صوتية في المواصلات</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setExamNightModeOpen(true)}
+                        className="inline-flex items-center gap-2 rounded-xl bg-[#C89B3C] text-[#0A192F] px-4 py-2 text-xs font-black hover:brightness-105 whitespace-nowrap"
+                      >
+                        <Sparkles className="w-4 h-4" />
+                        <span>وضع ليلة الامتحان المجمّع</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setMonthlyReportCardOpen(true)}
+                        className="inline-flex items-center gap-2 rounded-xl bg-[#0A192F] text-[#D4AF37] px-4 py-2 text-xs font-black hover:bg-[#13294B] whitespace-nowrap"
+                      >
+                        <Award className="w-4 h-4" />
+                        <span>بطاقة النشرة الشهرية المصوّرة (PNG)</span>
+                      </button>
+                    </div>
+                    <CurriculumRoadmapStrip
+                      milestones={(portal.lessonMastery || []).map((l) => ({
+                        id: l.name,
+                        title: l.name,
+                        pct: l.pct,
+                      }))}
+                    />
+                  </div>
+                );
+              })()}
+
+              {/* Quick 10-Second Post-Session Understanding Check */}
+              {!demoShowcaseData && userLink.role === 'student' && (
+                <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1B30] p-4 sm:p-5 space-y-3 no-print">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-black text-[#0A192F] dark:text-white">
+                        استطلاع فهم سريع بعد الحصة (10 ثواني)
+                      </h3>
+                      <p className="text-[11px] text-slate-500">
+                        فهمت درس اليوم بوضوح؟ رأيك يساعد الأستاذ يراجع أي نقطة صعبة في الحصة القادمة
+                      </p>
+                    </div>
+                    {sessionPulseSent && (
+                      <span className="text-xs font-black text-emerald-600">شكراً لتقييمك ✓</span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {[
+                      { id: 'great' as const, label: 'فهمت ممتاز' },
+                      { id: 'partial' as const, label: 'فهمت جزء' },
+                      { id: 'confused' as const, label: 'محتاج إعادة شرح' },
+                    ].map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => {
+                          setSessionPulseRating(opt.id);
+                          setSessionPulseSent(false);
+                        }}
+                        className={`rounded-xl border px-3.5 py-2 text-xs font-bold whitespace-nowrap transition ${
+                          sessionPulseRating === opt.id
+                            ? opt.id === 'confused'
+                              ? 'bg-rose-600 text-white border-rose-700'
+                              : opt.id === 'partial'
+                              ? 'bg-amber-600 text-white border-amber-700'
+                              : 'bg-emerald-600 text-white border-emerald-700'
+                            : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                    {sessionPulseRating && !sessionPulseSent && (
+                      <div className="flex-1 min-w-[200px] flex items-center gap-2">
+                        <input
+                          type="text"
+                          value={sessionPulseNote}
+                          onChange={(e) => setSessionPulseNote(e.target.value)}
+                          placeholder="اكتب أي نقطة محتاجة توضيح (اختياري)..."
+                          className="flex-1 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs"
+                        />
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const synced = await syncSessionPulseToCloud({
+                              studentId: selectedStudentId,
+                              studentName: portal.fullName,
+                              studentUid: userUid,
+                              grade: portal.grade,
+                              rating: sessionPulseRating,
+                              note: sessionPulseNote.trim(),
+                            });
+                            setSessionPulseSent(true);
+                            setSessionPulseNote('');
+                            notify(
+                              'success',
+                              synced
+                                ? 'تم إرسال رأيك ومزامنته مباشرة مع لوحة تحضير الأستاذ!'
+                                : 'تم تسجيل رأيك محلياً وإضافته لتنبيهات تحضير الحصة القادمة!'
+                            );
+                          }}
+                          className="rounded-xl bg-[#0A192F] text-[#D4AF37] px-4 py-2 text-xs font-black whitespace-nowrap"
+                        >
+                          إرسال
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Exam-Night Personal Radar & Focus Study Planner */}
+              {!demoShowcaseData && (
+                <div className="space-y-4">
+                  <StudentExamNightRadar
+                    studentId={selectedStudentId}
+                    studentName={portal.fullName}
+                    groupId={portal.groupIds[0] || ''}
+                    exams={exams}
+                    attempts={attempts}
+                    remedialList={remedialList}
+                    onNotify={notify}
+                    onRefresh={loadPortalData}
+                  />
+                  <StudentFocusStudyPlanner
+                    studentId={selectedStudentId}
+                    studentName={portal.fullName}
+                    groupId={portal.groupIds[0] || ''}
+                    suggestedLessonTitle={
+                      (portal.lessonMastery || []).sort((a, b) => a.pct - b.pct)[0]?.name
+                    }
+                    onNotify={notify}
+                    onRefresh={loadPortalData}
+                  />
                 </div>
               )}
 
@@ -2747,6 +3709,78 @@ export const StudentParentPortal: React.FC<StudentParentPortalProps> = ({
                 </div>
               </div>
 
+              {/* Automatic Makeup Credits on Absence */}
+              {(() => {
+                const requestedDates = new Set(makeupRequests.map((m) => m.missedDate));
+                const compensatedSet = new Set(videoCompensatedDates);
+                const uncompensatedAbsences = portal.attendanceSummary.filter(
+                  (a) => a.status === 'absent' && !requestedDates.has(a.date) && !compensatedSet.has(a.date)
+                );
+                if (uncompensatedAbsences.length === 0) return null;
+                return (
+                  <div className="rounded-2xl border border-[#C89B3C]/60 bg-amber-50/40 dark:bg-amber-950/15 p-5 space-y-3 no-print">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-sm font-black text-[#0A192F] dark:text-[#FDE68A]">
+                          رصيد الحصص التعويضية التلقائي ({uncompensatedAbsences.length})
+                        </h3>
+                        <p className="text-[11px] font-bold text-slate-600 dark:text-slate-300 mt-0.5">
+                          رصدت المنصة غيابك في الحصص التالية — يمكنك طلب حضورها مع مجموعة بديلة أو تعويضها بفيديو الشرح فوراً
+                        </p>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      {uncompensatedAbsences.slice(0, 4).map((abs, idx) => (
+                        <div
+                          key={`${abs.date}_${idx}`}
+                          className="rounded-xl border border-[#C89B3C]/40 bg-white dark:bg-[#0D1B30] p-3.5 flex flex-wrap items-center justify-between gap-2"
+                        >
+                          <div className="text-xs">
+                            <div className="font-black text-[#0A192F] dark:text-white tabular-nums">
+                              حصة بتاريخ {abs.date}
+                            </div>
+                            <div className="text-[11px] text-slate-500">
+                              {abs.notes || 'مستحق حصة تعويضية أو فيديو بديل'}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            {userLink.role === 'student' && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setMakeupMissedDate(abs.date);
+                                  notify('info', `تم تحديد تاريخ ${abs.date} بالأسفل — اختر المجموعة البديلة وأرسل الطلب.`);
+                                }}
+                                className="px-2.5 py-1.5 rounded-lg bg-[#0A192F] text-[#D4AF37] text-[11px] font-black whitespace-nowrap"
+                              >
+                                مجموعة بديلة
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const next = Array.from(new Set([...videoCompensatedDates, abs.date]));
+                                setVideoCompensatedDates(next);
+                                try {
+                                  localStorage.setItem(`makeup_video_comp_${selectedStudentId}`, JSON.stringify(next));
+                                } catch {
+                                  // ignore storage error
+                                }
+                                setStudentTab('videos_whiteboard');
+                                notify('success', 'تم فتح درس الفيديو التعويضي!');
+                              }}
+                              className="px-2.5 py-1.5 rounded-lg border border-emerald-500 text-emerald-700 dark:text-emerald-300 text-[11px] font-black whitespace-nowrap"
+                            >
+                              فيديو بديل
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
+
               {/* Makeup Session Request Card (Student submits, Parent monitors) */}
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1B30] p-6 space-y-4 no-print">
                 <div>
@@ -2940,6 +3974,53 @@ export const StudentParentPortal: React.FC<StudentParentPortalProps> = ({
                   </div>
                 )}
 
+                {(() => {
+                  const activePkgs: SubscriptionPackage[] = (portalPlatformSettings?.subscriptionPackages || []).filter(
+                    (p) => p.active && (!p.grade || p.grade === portal.grade)
+                  );
+                  if (activePkgs.length === 0) return null;
+                  return (
+                    <div className="space-y-2 text-xs">
+                      <p className="font-bold text-slate-700 dark:text-slate-200">
+                        باقات الاشتراك المتاحة (اضغط لاختيار الباقة تلقائياً):
+                      </p>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                        {activePkgs.map((pkg) => (
+                          <button
+                            key={pkg.id}
+                            type="button"
+                            onClick={() => {
+                              setTransferAmount(String(pkg.price));
+                              setTransferNotes(`باقة: ${pkg.title} (${pkg.monthsCount} شهر)`);
+                              setAppliedCoupon(null);
+                              notify('success', `تم اختيار "${pkg.title}" بمبلغ ${pkg.price} ج.م.`);
+                            }}
+                            className="text-right rounded-xl border border-[#C89B3C]/50 bg-amber-50/40 dark:bg-amber-950/15 hover:border-[#C89B3C] p-3 transition-colors space-y-1"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-bold text-[#0A192F] dark:text-[#D4AF37]">{pkg.title}</span>
+                              <span className="font-black text-emerald-700 dark:text-emerald-300 tabular-nums">
+                                {pkg.price} ج.م
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-500">
+                              لمدة {pkg.monthsCount} شهر
+                              {pkg.originalPrice && pkg.originalPrice > pkg.price
+                                ? ` (بدلاً من ${pkg.originalPrice} ج.م)`
+                                : ''}
+                            </p>
+                            {pkg.features && pkg.features.length > 0 && (
+                              <p className="text-[11px] text-slate-600 dark:text-slate-300 truncate">
+                                ✓ {pkg.features.join(' · ')}
+                              </p>
+                            )}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })()}
+
                 <form onSubmit={handleSubmitTransferRequest} className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
                   <div>
                     <label className="block text-slate-500 mb-1">وسيلة التحويل</label>
@@ -3005,6 +4086,71 @@ export const StudentParentPortal: React.FC<StudentParentPortalProps> = ({
                       placeholder="اشتراك شهر أو مذكرة..."
                       className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2"
                     />
+                  </div>
+                  <div className="md:col-span-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 p-3 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2 flex-1">
+                      <label className="text-slate-600 dark:text-slate-300 font-semibold whitespace-nowrap">
+                        كود خصم / كوبون (اختياري):
+                      </label>
+                      <input
+                        type="text"
+                        dir="ltr"
+                        value={promoInput}
+                        onChange={(e) => setPromoInput(e.target.value.toUpperCase())}
+                        placeholder="مثل TOP20"
+                        className="w-36 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 font-mono font-bold"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const clean = promoInput.trim().toUpperCase();
+                          if (!clean) return;
+                          const matched = (portalPlatformSettings?.promoCoupons || []).find(
+                            (c) => c.active && c.code.trim().toUpperCase() === clean
+                          );
+                          if (!matched) {
+                            notify('error', 'كود الخصم غير صالح أو منتهي الصلاحية.');
+                            return;
+                          }
+                          const baseFee = Number(portal?.monthlyFee || transferAmount || 250);
+                          const finalAmt = Math.max(
+                            1,
+                            Math.round(baseFee * (1 - matched.discountPercent / 100))
+                          );
+                          setTransferAmount(String(finalAmt));
+                          setAppliedCoupon({
+                            code: matched.code,
+                            discountPercent: matched.discountPercent,
+                            title: matched.title,
+                          });
+                          notify(
+                            'success',
+                            `تم تطبيق خصم ${matched.discountPercent}% (${matched.code}) — المبلغ بعد الخصم ${finalAmt} ج.م.`
+                          );
+                        }}
+                        className="rounded-lg bg-[#0A192F] text-[#D4AF37] px-3 py-1.5 font-bold"
+                      >
+                        تطبيق
+                      </button>
+                      {appliedCoupon && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAppliedCoupon(null);
+                            setPromoInput('');
+                            if (portal?.monthlyFee) setTransferAmount(String(portal.monthlyFee));
+                          }}
+                          className="text-rose-600 font-bold"
+                        >
+                          إزالة
+                        </button>
+                      )}
+                    </div>
+                    {appliedCoupon && (
+                      <span className="text-[11px] font-bold text-emerald-700 dark:text-emerald-300 tabular-nums">
+                        ✓ مطبّق: {appliedCoupon.code} ({appliedCoupon.discountPercent}% خصم{appliedCoupon.title ? ` · ${appliedCoupon.title}` : ''})
+                      </span>
+                    )}
                   </div>
                   <div className="md:col-span-3 flex flex-wrap items-center justify-between gap-3 pt-1">
                     <label className="cursor-pointer inline-flex items-center gap-2 rounded-xl border border-slate-300 dark:border-slate-700 px-4 py-2 font-semibold">
@@ -3116,6 +4262,147 @@ export const StudentParentPortal: React.FC<StudentParentPortalProps> = ({
                   </div>
                 )}
               </div>
+
+              {/* Hall Reservations & QR Tickets */}
+              {(() => {
+                const activeHallSessions: HallBookingSession[] = (portalPlatformSettings?.hallSessions || []).filter(
+                  (hs) => hs.active && (!hs.grade || hs.grade === portal.grade)
+                );
+                if (activeHallSessions.length === 0 && hallBookings.length === 0) return null;
+                const countBySession = new Map(hallSeatCounts.map((c) => [c.sessionId, c.bookedCount]));
+                return (
+                  <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1B30] p-6 space-y-4">
+                    <div>
+                      <h3 className="text-base font-display font-bold flex items-center gap-2">
+                        <Building2 className="w-4 h-4 text-[#C89B3C]" />
+                        <span>حجز القاعات والمراجعات النهائية وتذاكر الدخول (QR)</span>
+                      </h3>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                        احجز مقعدك مبكراً قبل اكتمال العدد واحصل على تذكرة QR فورية للدخول من بوابة القاعة
+                      </p>
+                    </div>
+
+                    {activeHallSessions.length > 0 && (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                        {activeHallSessions.map((hs) => {
+                          const myBooking = hallBookings.find(
+                            (b) => b.sessionId === hs.id && b.status !== 'cancelled'
+                          );
+                          const booked = Math.max(
+                            countBySession.get(hs.id) || 0,
+                            myBooking?.seatNumber || 0
+                          );
+                          const remaining = Math.max(0, hs.maxSeats - booked);
+                          return (
+                            <div
+                              key={hs.id}
+                              className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-3"
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <div>
+                                  <p className="font-bold text-sm text-slate-900 dark:text-white">{hs.title}</p>
+                                  <p className="text-slate-500 mt-0.5">
+                                    {hs.hallName} · {hs.sessionDate} · {hs.startTime}
+                                  </p>
+                                </div>
+                                <span
+                                  className={`px-2 py-0.5 rounded-full text-[11px] font-bold tabular-nums ${
+                                    remaining > 0
+                                      ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/30 dark:text-emerald-300'
+                                      : 'bg-rose-50 text-rose-700 dark:bg-rose-950/30 dark:text-rose-300'
+                                  }`}
+                                >
+                                  {remaining > 0 ? `متاح ${remaining} مقعد` : 'مكتمل العدد'}
+                                </span>
+                              </div>
+
+                              {myBooking ? (
+                                <div className="rounded-xl border border-[#C89B3C]/60 bg-amber-50/40 dark:bg-amber-950/20 p-3 flex items-center justify-between gap-3">
+                                  <div className="space-y-1">
+                                    <p className="font-bold text-[#0A192F] dark:text-[#D4AF37] flex items-center gap-1.5">
+                                      <Ticket className="w-4 h-4" />
+                                      <span>تذكرتك محجوزة — مقعد #{myBooking.seatNumber}</span>
+                                    </p>
+                                    <p className="font-mono text-[11px] text-slate-600 dark:text-slate-300">
+                                      {myBooking.ticketCode}
+                                    </p>
+                                    <p className="text-[11px] font-bold text-emerald-700 dark:text-emerald-300">
+                                      {myBooking.status === 'checked_in'
+                                        ? '✓ تم تسجيل دخولك للقاعة'
+                                        : 'أبرز رمز QR للمسؤول عند دخول القاعة'}
+                                    </p>
+                                  </div>
+                                  <div className="bg-white p-1.5 rounded-lg border border-slate-200 shrink-0">
+                                    <QrCodeSvg value={myBooking.ticketCode} size={76} />
+                                  </div>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={remaining <= 0 || bookingHallSessionId === hs.id || Boolean(demoShowcaseData)}
+                                  onClick={async () => {
+                                    setBookingHallSessionId(hs.id);
+                                    try {
+                                      const created = await reserveHallSeat({
+                                        session: hs,
+                                        student: {
+                                          id: selectedStudentId,
+                                          fullName: portal.fullName,
+                                          grade: portal.grade,
+                                        },
+                                        studentUid: userUid,
+                                      });
+                                      setHallBookings((prev) => [created, ...prev]);
+                                      notify('success', `تم حجز مقعد #${created.seatNumber} بنجاح!`);
+                                      await loadPortalData();
+                                    } catch (err) {
+                                      notify('error', formatUserError(err, 'تعذر إتمام حجز المقعد.'));
+                                    } finally {
+                                      setBookingHallSessionId(null);
+                                    }
+                                  }}
+                                  className="w-full rounded-xl bg-[#0A192F] text-white py-2 font-bold disabled:opacity-50"
+                                >
+                                  {bookingHallSessionId === hs.id
+                                    ? 'جاري تأكيد المقعد...'
+                                    : remaining <= 0
+                                    ? 'اكتملت المقاعد'
+                                    : 'احجز مقعدك الآن واحصل على تذكرة QR'}
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {/* Month-over-Month Performance Comparison */}
+              <MonthlyComparisonCard
+                studentName={portal.fullName}
+                compact
+                attempts={
+                  attempts.length > 0
+                    ? attempts
+                    : (portal.examResultsSummary || []).map((r, idx) => ({
+                        id: `${r.examId}_${idx}`,
+                        examId: r.examId,
+                        examTitle: r.examTitle,
+                        studentId: portal.studentId,
+                        studentName: portal.fullName,
+                        studentUid: userUid,
+                        attemptNumber: 1,
+                        status: 'graded' as const,
+                        totalScore: r.totalScore,
+                        maxScore: r.maxScore,
+                        startedAt: r.submittedAt,
+                        submittedAt: r.submittedAt,
+                      }))
+                }
+                attendance={portal.attendanceSummary}
+              />
             </div>
           )}
 
@@ -3262,6 +4549,41 @@ export const StudentParentPortal: React.FC<StudentParentPortalProps> = ({
                     createdAt: '',
                   } as Student}
                   onNotify={(msg, type) => notify(type || 'info', msg)}
+                  duelFallbackQuestions={(() => {
+                    const fromRemedial = remedialList.flatMap((r) =>
+                      (r.questions || [])
+                        .filter((q) => Array.isArray(q.options) && q.options.length >= 2 && Boolean(q.correctAnswer))
+                        .map((q) => ({
+                          id: q.id,
+                          prompt: q.prompt,
+                          options: q.options || [],
+                          correctAnswer: String(q.correctAnswer || ''),
+                          explanation: q.explanation || '',
+                          subject: r.subject,
+                          grade: r.grade,
+                        }))
+                    );
+                    if (fromRemedial.length > 0) return fromRemedial;
+                    const optsMap = new Map<string, string[]>();
+                    exams.forEach((ex) => {
+                      (ex.questions || []).forEach((q) => {
+                        if (Array.isArray(q.options) && q.options.length >= 2) {
+                          optsMap.set(q.id, q.options);
+                        }
+                      });
+                    });
+                    return attempts.flatMap((att) =>
+                      (att.questionBreakdown || [])
+                        .filter((b) => b.isObjective && Boolean(b.correctAnswer) && optsMap.has(b.questionId))
+                        .map((b) => ({
+                          id: b.questionId,
+                          prompt: b.prompt || 'سؤال مراجعة',
+                          options: optsMap.get(b.questionId) || [],
+                          correctAnswer: String(b.correctAnswer || ''),
+                          explanation: b.explanation || '',
+                        }))
+                    );
+                  })()}
                   onRefresh={loadPortalData}
                 />
               )}
@@ -3466,6 +4788,378 @@ export const StudentParentPortal: React.FC<StudentParentPortalProps> = ({
                       </div>
                     );
                   })()
+                )}
+              </div>
+
+              {/* Self-Generated Timed Practice Exam Builder (Full Parity across Primary/Prep/Sec/Divisions) */}
+              <div className="rounded-2xl border border-[#0A192F]/30 dark:border-[#C89B3C]/40 bg-white dark:bg-[#0D1B30] p-6 space-y-5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-base font-display font-bold flex items-center gap-2">
+                      <Timer className="w-4 h-4 text-[#C89B3C]" />
+                      <span>مُنشئ الاختبار الذاتي بتايمر (محاكاة فورية)</span>
+                    </h3>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      أنشئ لنفسك اختباراً موقوتاً في أي مادة أو درس أو من أخطائك المسجلة مع تصحيح تلقائي فوري ونقاط تميز
+                    </p>
+                  </div>
+                  {selfQuizQuestions.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelfQuizQuestions([]);
+                        setSelfQuizSubmitted(null);
+                      }}
+                      className="rounded-xl border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-bold"
+                    >
+                      إنهاء والعودة للإعدادات
+                    </button>
+                  )}
+                </div>
+
+                {selfQuizQuestions.length === 0 ? (
+                  <div className="space-y-4 text-xs">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <button
+                        type="button"
+                        onClick={() => setSelfQuizSourceMode('ai_topic')}
+                        className={`rounded-xl border p-3.5 text-right transition-colors ${
+                          selfQuizSourceMode === 'ai_topic'
+                            ? 'border-[#C89B3C] bg-amber-50/40 dark:bg-amber-950/20'
+                            : 'border-slate-200 dark:border-slate-800'
+                        }`}
+                      >
+                        <p className="font-bold text-sm">اختبار ذاتي حسب المادة والدرس</p>
+                        <p className="text-slate-500 mt-1">
+                          توليد أسئلة اختيار من متعدد وصح/خطأ جديدة مع شروحات ومؤقت عد تنازلي
+                        </p>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSelfQuizSourceMode('bank_and_mistakes')}
+                        className={`rounded-xl border p-3.5 text-right transition-colors ${
+                          selfQuizSourceMode === 'bank_and_mistakes'
+                            ? 'border-[#C89B3C] bg-amber-50/40 dark:bg-amber-950/20'
+                            : 'border-slate-200 dark:border-slate-800'
+                        }`}
+                      >
+                        <p className="font-bold text-sm">
+                          تحدي من أخطائي والامتحانات السابقة ({collectedWrongQuestions.length} خطأ)
+                        </p>
+                        <p className="text-slate-500 mt-1">
+                          تجميع فوري من أسئلة أخطأت فيها سابقاً وبنك الأسئلة المتاح بتايمر زمني
+                        </p>
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+                      <select
+                        value={selfQuizSubject}
+                        onChange={(e) => setSelfQuizSubject(e.target.value)}
+                        className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2"
+                      >
+                        {portal.subjects.map((sub) => (
+                          <option key={sub} value={sub}>{sub}</option>
+                        ))}
+                      </select>
+                      {selfQuizSourceMode === 'ai_topic' && (
+                        <input
+                          type="text"
+                          value={selfQuizLesson}
+                          onChange={(e) => setSelfQuizLesson(e.target.value)}
+                          placeholder="اسم الوحدة أو الدرس (اختياري)..."
+                          className="lg:col-span-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2"
+                        />
+                      )}
+                      <select
+                        value={selfQuizCount}
+                        onChange={(e) => setSelfQuizCount(Number(e.target.value))}
+                        className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2"
+                      >
+                        <option value={5}>5 أسئلة</option>
+                        <option value={6}>6 أسئلة</option>
+                        <option value={8}>8 أسئلة</option>
+                        <option value={10}>10 أسئلة</option>
+                      </select>
+                      <select
+                        value={selfQuizMinutes}
+                        onChange={(e) => setSelfQuizMinutes(Number(e.target.value))}
+                        className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2"
+                      >
+                        <option value={5}>تايمر: 5 دقائق</option>
+                        <option value={10}>تايمر: 10 دقائق</option>
+                        <option value={15}>تايمر: 15 دقيقة</option>
+                        <option value={20}>تايمر: 20 دقيقة</option>
+                      </select>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={selfQuizLoading}
+                      onClick={() => void handleStartSelfQuiz()}
+                      className="inline-flex items-center gap-2 rounded-xl bg-[#0A192F] text-white px-5 py-2.5 text-xs font-bold disabled:opacity-60"
+                    >
+                      <Play className="w-4 h-4 text-[#D4AF37]" />
+                      <span>{selfQuizLoading ? 'جاري تجهيز الاختبار...' : 'ابدأ الاختبار الذاتي الموقوت الآن'}</span>
+                    </button>
+                  </div>
+                ) : (
+                  <div className="space-y-4">
+                    {/* Countdown Timer Header */}
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-[#0A192F] text-white px-4 py-3 text-xs">
+                      <span className="font-bold">
+                        {selfQuizSubject} {selfQuizLesson ? `· ${selfQuizLesson}` : ''} · {Object.keys(selfQuizAnswers).length}/{selfQuizQuestions.length} مُجاب
+                      </span>
+                      <div className="flex items-center gap-3">
+                        <span className="font-mono font-bold text-sm text-[#D4AF37] tabular-nums">
+                          {String(Math.floor(selfQuizSecondsLeft / 60)).padStart(2, '0')}:
+                          {String(selfQuizSecondsLeft % 60).padStart(2, '0')}
+                        </span>
+                        {!selfQuizSubmitted && (
+                          <button
+                            type="button"
+                            onClick={() => void handleSubmitSelfQuiz()}
+                            className="rounded-lg bg-[#C89B3C] text-[#0A192F] px-3.5 py-1.5 font-bold"
+                          >
+                            اعتماد والنتيجة الفورية
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {selfQuizSubmitted && (
+                      <div className="rounded-xl border border-emerald-300 bg-emerald-50/70 dark:bg-emerald-950/25 p-4 text-center space-y-1">
+                        <p className="text-lg font-display font-bold text-emerald-700 dark:text-emerald-300 tabular-nums">
+                          نتيجتك: {selfQuizSubmitted.score} / {selfQuizSubmitted.total} ({selfQuizSubmitted.pct}%)
+                        </p>
+                        <p className="text-xs text-slate-600 dark:text-slate-300">
+                          راجع تفاصيل كل سؤال وإجابته النموذجية بالأسفل
+                        </p>
+                      </div>
+                    )}
+
+                    <div className="space-y-3 text-xs">
+                      {selfQuizQuestions.map((q, qIdx) => {
+                        const chosen = selfQuizAnswers[qIdx] || '';
+                        const isEssayQ = !q.options || q.options.length === 0;
+                        const essayEval = essayGradeResults[`selfq_${qIdx}`];
+                        const isCorrect =
+                          selfQuizSubmitted !== null &&
+                          (isEssayQ
+                            ? Boolean(essayEval?.isCorrect)
+                            : normalizeArabicCompare(chosen) === normalizeArabicCompare(q.correctAnswer));
+                        return (
+                          <div
+                            key={q.id || qIdx}
+                            className={`rounded-xl border p-4 space-y-2.5 ${
+                              selfQuizSubmitted === null
+                                ? 'border-slate-200 dark:border-slate-800'
+                                : isCorrect
+                                ? 'border-emerald-300 bg-emerald-50/30 dark:bg-emerald-950/15'
+                                : 'border-rose-300 bg-rose-50/30 dark:bg-rose-950/15'
+                            }`}
+                          >
+                            <p className="font-bold text-sm">
+                              {qIdx + 1}. {q.prompt}
+                            </p>
+                            {isEssayQ ? (
+                              <textarea
+                                rows={3}
+                                disabled={selfQuizSubmitted !== null}
+                                value={chosen}
+                                onChange={(e) =>
+                                  setSelfQuizAnswers((prev) => ({ ...prev, [qIdx]: e.target.value }))
+                                }
+                                placeholder="اكتب إجابتك المقالية ليتم تصحيحها تلقائياً بالذكاء الاصطناعي..."
+                                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 p-2.5 text-xs"
+                              />
+                            ) : (
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                {q.options!.map((opt, oIdx) => (
+                                  <label
+                                    key={oIdx}
+                                    className={`flex items-center gap-2 rounded-lg border p-2.5 cursor-pointer ${
+                                      chosen === opt
+                                        ? 'border-[#C89B3C] bg-amber-50/50 dark:bg-amber-950/25 font-bold'
+                                        : 'border-slate-200 dark:border-slate-800'
+                                    }`}
+                                  >
+                                    <input
+                                      type="radio"
+                                      name={`self_quiz_${qIdx}`}
+                                      disabled={selfQuizSubmitted !== null}
+                                      checked={chosen === opt}
+                                      onChange={() =>
+                                        setSelfQuizAnswers((prev) => ({ ...prev, [qIdx]: opt }))
+                                      }
+                                    />
+                                    <span>{opt}</span>
+                                  </label>
+                                ))}
+                              </div>
+                            )}
+                            {selfQuizSubmitted !== null && (
+                              <div className="pt-1 text-[11px] space-y-1">
+                                {essayEval ? (
+                                  <div className="rounded-lg bg-amber-50/80 dark:bg-amber-950/25 border border-[#C89B3C]/40 p-2.5 space-y-1">
+                                    <p className="font-bold text-[#0A192F] dark:text-[#FDE68A]">
+                                      تقييم الذكاء الاصطناعي: {essayEval.verdict} ({essayEval.suggestedScore}/{essayEval.maxPoints})
+                                    </p>
+                                    <p className="text-slate-700 dark:text-slate-200">{essayEval.feedback}</p>
+                                  </div>
+                                ) : (
+                                  <p className={isCorrect ? 'text-emerald-700 dark:text-emerald-400 font-bold' : 'text-rose-700 dark:text-rose-400 font-bold'}>
+                                    {isCorrect ? 'إجابة صحيحة ✓' : `الإجابة الصحيحة: ${q.correctAnswer}`}
+                                  </p>
+                                )}
+                                {q.explanation && <p className="text-slate-600 dark:text-slate-300">{q.explanation}</p>}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Mistakes Bank & Continuous Drill (بنك أخطائي والتذكير المستمر) */}
+              <div className="rounded-2xl border border-rose-200/80 dark:border-rose-900/50 bg-white dark:bg-[#0D1B30] p-6 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-base font-display font-bold flex items-center gap-2">
+                      <RotateCcw className="w-4 h-4 text-rose-600" />
+                      <span>بنك أخطائي والتذكير المستمر ({collectedWrongQuestions.length})</span>
+                    </h3>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      حفظ تلقائي لكل سؤال أخطأت فيه بالامتحانات مع الإجابة النموذجية وإمكانية إعادة حله مباشرة
+                    </p>
+                  </div>
+                  {collectedWrongQuestions.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelfQuizSourceMode('bank_and_mistakes');
+                        void handleStartSelfQuiz({ overrideMode: 'bank_and_mistakes' });
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 text-white px-4 py-2 text-xs font-bold whitespace-nowrap"
+                    >
+                      <Play className="w-3.5 h-3.5" />
+                      <span>تحدي إعادة حل أخطائي بتايمر الآن</span>
+                    </button>
+                  )}
+                </div>
+
+                {collectedWrongQuestions.length === 0 ? (
+                  <p className="text-xs text-slate-400 text-center py-4">
+                    سجلك نظيف حتى الآن — بمجرد وجود أي أخطاء في امتحاناتك ستظهر هنا للمراجعة المستمرة.
+                  </p>
+                ) : (
+                  <div className="space-y-3">
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <input
+                        type="text"
+                        value={mistakeSearch}
+                        onChange={(e) => setMistakeSearch(e.target.value)}
+                        placeholder="ابحث داخل أخطائك..."
+                        className="flex-1 min-w-[180px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5"
+                      />
+                      <select
+                        value={mistakeFilterExam}
+                        onChange={(e) => setMistakeFilterExam(e.target.value)}
+                        className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5"
+                      >
+                        <option value="">كل الامتحانات</option>
+                        {Array.from(new Set(collectedWrongQuestions.map((w) => w.examTitle || ''))).map(
+                          (title) =>
+                            title ? (
+                              <option key={title} value={title}>{title}</option>
+                            ) : null
+                        )}
+                      </select>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3 max-h-96 overflow-y-auto pr-0.5 text-xs">
+                      {collectedWrongQuestions
+                        .filter((w) => {
+                          if (mistakeFilterExam && w.examTitle !== mistakeFilterExam) return false;
+                          if (
+                            mistakeSearch.trim() &&
+                            !`${w.prompt} ${w.correctAnswer || ''} ${w.lesson || ''}`
+                              .toLowerCase()
+                              .includes(mistakeSearch.trim().toLowerCase())
+                          ) {
+                            return false;
+                          }
+                          return true;
+                        })
+                        .map((wq) => {
+                          const expKey = `bank_${wq.key}`;
+                          const aiExp = explainResults[expKey];
+                          return (
+                            <div
+                              key={wq.key}
+                              className="rounded-xl border border-slate-200 dark:border-slate-800 p-3.5 space-y-2 flex flex-col justify-between"
+                            >
+                              <div className="space-y-1">
+                                <p className="text-[11px] text-slate-400">
+                                  {wq.examTitle} {wq.lesson ? `· ${wq.lesson}` : ''}
+                                </p>
+                                <p className="font-bold text-slate-900 dark:text-white">{wq.prompt}</p>
+                                <p className="text-rose-600 dark:text-rose-400">
+                                  إجابتك السابقة: <strong>{wq.studentAnswer || '(لم تُجب)'}</strong>
+                                </p>
+                                {wq.correctAnswer && (
+                                  <p className="text-emerald-700 dark:text-emerald-400 font-bold">
+                                    الصحيح: {wq.correctAnswer}
+                                  </p>
+                                )}
+                                {wq.explanation && (
+                                  <p className="text-slate-500">{wq.explanation}</p>
+                                )}
+                              </div>
+
+                              <div className="pt-1">
+                                <button
+                                  type="button"
+                                  disabled={explainLoadingKey === expKey}
+                                  onClick={() =>
+                                    void handleExplainMistake(
+                                      {
+                                        questionId: wq.questionId,
+                                        prompt: wq.prompt,
+                                        type: wq.type || 'mcq',
+                                        studentAnswer: wq.studentAnswer || '',
+                                        correctAnswer: wq.correctAnswer,
+                                        isObjective: true,
+                                        isCorrect: false,
+                                        earnedPoints: 0,
+                                        maxPoints: 1,
+                                        lesson: wq.lesson,
+                                        skill: wq.skill,
+                                        explanation: wq.explanation,
+                                      },
+                                      expKey
+                                    )
+                                  }
+                                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#C89B3C]/60 px-2.5 py-1 text-[11px] font-bold text-[#0A192F] dark:text-[#D4AF37]"
+                                >
+                                  <HelpCircle className="w-3.5 h-3.5 text-[#C89B3C]" />
+                                  <span>
+                                    {explainLoadingKey === expKey ? 'جاري التبسيط...' : 'اشرح لي سبب الخطأ ببساطة'}
+                                  </span>
+                                </button>
+                                {aiExp && (
+                                  <div className="mt-2 rounded-lg bg-amber-50/70 dark:bg-amber-950/20 border border-[#C89B3C]/40 p-2 text-slate-800 dark:text-slate-200 whitespace-pre-wrap">
+                                    {aiExp}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                    </div>
+                  </div>
                 )}
               </div>
 
@@ -3692,8 +5386,25 @@ export const StudentParentPortal: React.FC<StudentParentPortalProps> = ({
                         <div>
                           <p className="font-bold">{hw.title} · <span className="text-slate-400">{hw.subject}</span></p>
                           <p className="text-slate-500 font-mono text-[11px]">{hw.createdAt.slice(0, 10)}</p>
-                          {hw.teacherFeedback && (
-                            <p className="text-emerald-700 dark:text-emerald-400 mt-1">{hw.teacherFeedback}</p>
+                          {hw.aiRecognizedText && (
+                            <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-1">
+                              <strong>النص المقروء من خطك:</strong> {hw.aiRecognizedText}
+                            </p>
+                          )}
+                          {(hw.teacherFeedback || hw.aiFeedback) && (
+                            <p className="text-emerald-700 dark:text-emerald-400 mt-1">
+                              {hw.teacherFeedback || hw.aiFeedback}
+                            </p>
+                          )}
+                          {hw.aiStrengths && hw.aiStrengths.length > 0 && (
+                            <p className="text-[11px] text-emerald-600 dark:text-emerald-300 mt-0.5">
+                              نقاط القوة: {hw.aiStrengths.join(' · ')}
+                            </p>
+                          )}
+                          {hw.aiImprovements && hw.aiImprovements.length > 0 && (
+                            <p className="text-[11px] text-amber-700 dark:text-amber-300 mt-0.5">
+                              للتحسين: {hw.aiImprovements.join(' · ')}
+                            </p>
                           )}
                         </div>
                         <span className="font-bold tabular-nums">
@@ -3709,10 +5420,186 @@ export const StudentParentPortal: React.FC<StudentParentPortalProps> = ({
             </div>
           )}
 
-          {/* TAB 3: MY EDUCATIONAL LIBRARY & INTERACTIVE ACTIVITIES */}
+          {/* TAB 3: MY EDUCATIONAL LIBRARY, ILLUSTRATED POSTERS, CURRICULUM TREE & ACTIVITIES */}
           {userLink.role === 'student' && studentTab === 'library_activities' && (
             <div className="space-y-6">
+              {/* Published Illustrated Posters & Final Revisions Gallery */}
+              {isStudentFeatureAllowed('poster_studio') && (
+                <PublishedPostersGallery
+                  posters={publishedPosters}
+                  title="البوسترات والملخصات المصوّرة المنشورة"
+                  subtitle="استعرض بوسترات المنهج وصفحات المراجعة النهائية مع بطاقات الحفظ، الملخص الصوتي، تحدي 5 دقائق، وتصدير كتيب PDF"
+                  userKey={userUid || selectedStudentId}
+                  watermarkText={`${portal.fullName} · ${portal.grade}`}
+                  emptyText="لا توجد بوسترات مصوّرة منشورة لصفك وموادك حتى الآن."
+                  onPosterQuizFinished={({ poster, scorePct }) => {
+                    if (!demoShowcaseData && userLink.role === 'student') {
+                      const pts = scorePct >= 80 ? 20 : 10;
+                      void awardStudentProgress(selectedStudentId, {
+                        pointsDelta: pts,
+                        completedSessionIncrement: 1,
+                      })
+                        .then((updated) => {
+                          setAchievements(updated);
+                          notify('success', `أحسنت في تحدي بوستر "${poster.title}" (${scorePct}%) · +${pts} نقطة تميز!`);
+                        })
+                        .catch(() => {
+                          notify('success', `نتيجة تحدي "${poster.title}": ${scorePct}%!`);
+                        });
+                    } else {
+                      notify('success', `نتيجة تحدي "${poster.title}": ${scorePct}%!`);
+                    }
+                  }}
+                  notify={notify}
+                />
+              )}
+
+              {/* Unified Curriculum Tree (الشجرة الدراسية الموحدة: المادة ← الوحدة ← الدرس) */}
+              {curriculumTree.length > 0 && (
+                <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1B30] p-6 space-y-4">
+                  <div>
+                    <h3 className="text-base font-display font-bold flex items-center gap-2">
+                      <Layers className="w-4 h-4 text-[#C89B3C]" />
+                      <span>الشجرة الدراسية الموحدة (المادة ← الوحدة ← الدرس)</span>
+                    </h3>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      مسار منظم يجمع مذكراتك وبوستراتك المصوّرة وحصص الفيديو والاختبارات الذاتية لكل درس مع متابعة الإنجاز
+                    </p>
+                  </div>
+
+                  <div className="space-y-3">
+                    {curriculumTree.map((node) => {
+                      const isOpen = (treeExpandedSubject || curriculumTree[0]?.subject) === node.subject;
+                      const pct =
+                        node.totalLessons > 0
+                          ? Math.round((node.completedLessons / node.totalLessons) * 100)
+                          : 0;
+                      return (
+                        <div
+                          key={node.subject}
+                          className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden"
+                        >
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setTreeExpandedSubject(isOpen ? '__none__' : node.subject)
+                            }
+                            className="w-full flex flex-wrap items-center justify-between gap-3 px-4 py-3 bg-slate-50/70 dark:bg-slate-900/50 text-right"
+                          >
+                            <div className="flex items-center gap-2">
+                              {isOpen ? (
+                                <ChevronDown className="w-4 h-4 text-[#C89B3C]" />
+                              ) : (
+                                <ChevronLeft className="w-4 h-4 text-slate-400" />
+                              )}
+                              <span className="font-bold text-sm">{node.subject}</span>
+                              <span className="text-[11px] text-slate-500">
+                                · {node.units.length} وحدات · {node.totalLessons} موضوعاً
+                              </span>
+                            </div>
+                            <span className="text-xs font-bold text-emerald-600 tabular-nums">
+                              إنجاز المذاكرة: {node.completedLessons}/{node.totalLessons} ({pct}%)
+                            </span>
+                          </button>
+
+                          {isOpen && (
+                            <div className="p-4 space-y-4">
+                              {node.units.length === 0 ? (
+                                <p className="text-xs text-slate-400">
+                                  ستظهر دروس ووحدات هذه المادة تلقائياً فور نشر أي مصدر أو بوستر أو حصة فيديو لها.
+                                </p>
+                              ) : (
+                                node.units.map((unit) => (
+                                  <div key={unit.unitTitle} className="space-y-2">
+                                    <h4 className="text-xs font-bold text-[#0A192F] dark:text-[#D4AF37] border-b border-slate-100 dark:border-slate-800 pb-1">
+                                      {unit.unitTitle}
+                                    </h4>
+                                    <div className="space-y-2">
+                                      {unit.lessons.map((lesson) => {
+                                        const doneKey = `${node.subject}::${unit.unitTitle}::${lesson.lessonTitle}`;
+                                        const done = treeCompletedKeys.includes(doneKey);
+                                        return (
+                                          <div
+                                            key={lesson.lessonTitle}
+                                            className={`rounded-lg border p-3 flex flex-wrap items-center justify-between gap-2 text-xs ${
+                                              done
+                                                ? 'border-emerald-300 bg-emerald-50/40 dark:bg-emerald-950/15'
+                                                : 'border-slate-200 dark:border-slate-800'
+                                            }`}
+                                          >
+                                            <label className="inline-flex items-center gap-2 cursor-pointer font-bold">
+                                              <input
+                                                type="checkbox"
+                                                checked={done}
+                                                onChange={() => handleToggleTreeDone(doneKey)}
+                                              />
+                                              <span className={done ? 'line-through text-slate-500' : ''}>
+                                                {lesson.lessonTitle}
+                                              </span>
+                                            </label>
+
+                                            <div className="flex flex-wrap items-center gap-1.5">
+                                              {lesson.libItems[0] && (
+                                                <button
+                                                  type="button"
+                                                  onClick={() => setReadingItem(lesson.libItems[0])}
+                                                  className="rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1 font-semibold"
+                                                >
+                                                  قراءة الملخص ({lesson.libItems.length})
+                                                </button>
+                                              )}
+                                              {lesson.videos[0] && (
+                                                <button
+                                                  type="button"
+                                                  onClick={() => {
+                                                    setActiveVideoLesson(lesson.videos[0]);
+                                                    setStudentTab('videos_whiteboard');
+                                                  }}
+                                                  className="rounded-lg border border-sky-300 text-sky-700 dark:text-sky-300 px-2.5 py-1 font-semibold"
+                                                >
+                                                  شاهد الفيديو ({lesson.videos.length})
+                                                </button>
+                                              )}
+                                              {lesson.examItems[0] && (
+                                                <button
+                                                  type="button"
+                                                  onClick={() => setStudentTab('exams_training')}
+                                                  className="rounded-lg border border-emerald-300 text-emerald-700 dark:text-emerald-300 px-2.5 py-1 font-semibold"
+                                                >
+                                                  امتحان ({lesson.examItems.length})
+                                                </button>
+                                              )}
+                                              <button
+                                                type="button"
+                                                onClick={() => {
+                                                  setSelfQuizSubject(node.subject);
+                                                  setSelfQuizLesson(lesson.lessonTitle);
+                                                  setSelfQuizSourceMode('ai_topic');
+                                                  setStudentTab('exams_training');
+                                                }}
+                                                className="rounded-lg bg-[#0A192F] text-[#D4AF37] px-2.5 py-1 font-bold"
+                                              >
+                                                اختبر نفسك في هذا الدرس
+                                              </button>
+                                            </div>
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+                                ))
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               {/* Student Educational Library */}
+              {isStudentFeatureAllowed('library') && (
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1B30] p-6 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
@@ -3801,6 +5688,7 @@ export const StudentParentPortal: React.FC<StudentParentPortalProps> = ({
                   </div>
                 )}
               </div>
+              )}
 
               {/* Interactive Curriculum Activities Hub */}
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1B30] p-6 space-y-4">
@@ -3922,6 +5810,25 @@ export const StudentParentPortal: React.FC<StudentParentPortalProps> = ({
                   </div>
                 )}
               </div>
+
+              {/* Spaced Repetition Flashcards (SM-2) & Sequential Audio Study Mode */}
+              <StudentSmartReviewDeck
+                studentId={selectedStudentId}
+                attempts={attempts}
+                exams={exams}
+                activities={activities}
+                libraryItems={sharedLibrary}
+                videoLessons={videoLessons}
+                onDailyGoalBonus={async () => {
+                  if (demoShowcaseData) return;
+                  const updated = await awardStudentProgress(selectedStudentId, {
+                    pointsDelta: 10,
+                    completedSessionIncrement: 1,
+                  });
+                  setAchievements(updated);
+                }}
+                notify={notify}
+              />
             </div>
           )}
 
@@ -3974,6 +5881,128 @@ export const StudentParentPortal: React.FC<StudentParentPortalProps> = ({
                   onOpenLibraryItem={(item) => setReadingItem(item)}
                   onClose={() => setActiveVideoLesson(null)}
                 />
+              )}
+
+              {activeVideoLesson && (
+                <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1B30] p-5 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h4 className="text-sm font-display font-bold flex items-center gap-2">
+                        <Pin className="w-4 h-4 text-[#C89B3C]" />
+                        <span>ركن الأسئلة الشائعة والتعليقات على درس: {activeVideoLesson.title}</span>
+                      </h4>
+                      <p className="text-[11px] text-slate-500 mt-0.5">
+                        الأسئلة المثبتة من الأستاذ لجميع طلاب الدرس بالإضافة إلى أسئلتك الخاصة على هذا الفيديو
+                      </p>
+                    </div>
+                  </div>
+
+                  {(() => {
+                    const faqs: PinnedLessonFaq[] = (portalPlatformSettings?.pinnedLessonFaqs || []).filter(
+                      (f) =>
+                        f.subject === activeVideoLesson.subject &&
+                        (!f.lessonTitle ||
+                          f.lessonTitle === 'عام' ||
+                          normalizeArabicCompare(f.lessonTitle).includes(
+                            normalizeArabicCompare(activeVideoLesson.title)
+                          ) ||
+                          normalizeArabicCompare(activeVideoLesson.title).includes(
+                            normalizeArabicCompare(f.lessonTitle)
+                          ))
+                    );
+                    const myLessonQuestions = studentQuestions.filter(
+                      (q) =>
+                        q.subject === activeVideoLesson.subject &&
+                        q.lesson &&
+                        normalizeArabicCompare(q.lesson) === normalizeArabicCompare(activeVideoLesson.title)
+                    );
+                    return (
+                      <div className="space-y-3 text-xs">
+                        {faqs.length > 0 ? (
+                          <div className="space-y-2">
+                            {faqs.map((faq) => (
+                              <div
+                                key={faq.id}
+                                className="rounded-xl border border-[#C89B3C]/40 bg-amber-50/40 dark:bg-amber-950/15 p-3 space-y-1"
+                              >
+                                <p className="font-bold text-[#0A192F] dark:text-[#D4AF37]">
+                                  س: {faq.questionText}
+                                </p>
+                                <p className="text-slate-700 dark:text-slate-200 whitespace-pre-line">
+                                  <strong>إجابة الأستاذ:</strong> {faq.answerText}
+                                </p>
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          <p className="text-slate-400">
+                            لا توجد أسئلة شائعة مثبتة لهذا الدرس حتى الآن — كن أول من يطرح سؤالاً مفيداً!
+                          </p>
+                        )}
+
+                        {myLessonQuestions.length > 0 && (
+                          <div className="space-y-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                            <p className="font-bold text-slate-700 dark:text-slate-200">أسئلتك على هذا الدرس:</p>
+                            {myLessonQuestions.map((mq) => (
+                              <div key={mq.id} className="rounded-xl border border-slate-200 dark:border-slate-800 p-3 space-y-1">
+                                <p className="font-semibold">{mq.questionText}</p>
+                                <p className="text-[11px] text-slate-500">
+                                  {mq.teacherAnswer ? `رد الأستاذ: ${mq.teacherAnswer}` : 'بانتظار رد الأستاذ أحمد أبو'}
+                                </p>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        <form
+                          onSubmit={async (e) => {
+                            e.preventDefault();
+                            if (!lessonFaqInput.trim() || demoShowcaseData) return;
+                            setSubmittingLessonFaq(true);
+                            try {
+                              await saveStudentQuestion({
+                                id: makeId('sq'),
+                                studentId: selectedStudentId,
+                                studentName: portal.fullName,
+                                studentUid: userUid,
+                                grade: portal.grade,
+                                subject: activeVideoLesson.subject,
+                                lesson: activeVideoLesson.title,
+                                questionText: lessonFaqInput.trim(),
+                                status: 'open',
+                                createdAt: new Date().toISOString(),
+                              });
+                              setLessonFaqInput('');
+                              notify('success', 'تم إرسال سؤالك للأستاذ على هذا الدرس.');
+                              await loadPortalData();
+                            } catch (err) {
+                              notify('error', formatUserError(err, 'تعذر إرسال السؤال.'));
+                            } finally {
+                              setSubmittingLessonFaq(false);
+                            }
+                          }}
+                          className="flex flex-wrap items-center gap-2 pt-1"
+                        >
+                          <input
+                            type="text"
+                            value={lessonFaqInput}
+                            onChange={(e) => setLessonFaqInput(e.target.value)}
+                            placeholder={`اسأل الأستاذ حول درس "${activeVideoLesson.title}"...`}
+                            className="flex-1 min-w-[220px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2"
+                          />
+                          <button
+                            type="submit"
+                            disabled={submittingLessonFaq || !lessonFaqInput.trim()}
+                            className="inline-flex items-center gap-1.5 rounded-xl bg-[#0A192F] text-[#D4AF37] px-4 py-2 font-bold disabled:opacity-50 whitespace-nowrap"
+                          >
+                            <Send className="w-3.5 h-3.5" />
+                            <span>{submittingLessonFaq ? 'جاري الإرسال...' : 'إرسال السؤال'}</span>
+                          </button>
+                        </form>
+                      </div>
+                    );
+                  })()}
+                </div>
               )}
 
               {/* Shared & Live Smart Whiteboards */}
@@ -4199,6 +6228,50 @@ export const StudentParentPortal: React.FC<StudentParentPortalProps> = ({
                 </div>
               </div>
 
+              {/* Referral Invite Card (+25 Excellence Points) */}
+              {(() => {
+                const refCode = getStudentReferralCode({ id: portal.studentId, studentCode });
+                const refLink = `${getShareableAppOrigin()}/?register=1&ref=${encodeURIComponent(refCode)}`;
+                const waText = `أهلاً بك! أدعوك للتسجيل في منصة الأستاذ أحمد أبو التعليمية باستخدام كود الدعوة الخاص بي: ${refCode}\nرابط التسجيل المباشر:\n${refLink}`;
+                return (
+                  <div className="rounded-2xl border border-[#C89B3C]/60 bg-gradient-to-l from-amber-50/70 to-white dark:from-amber-950/25 dark:to-[#0D1B30] p-5 flex flex-wrap items-center justify-between gap-4">
+                    <div className="space-y-1">
+                      <h3 className="text-sm font-display font-bold flex items-center gap-2 text-[#0A192F] dark:text-[#D4AF37]">
+                        <Gift className="w-4 h-4 text-[#C89B3C]" />
+                        <span>ادعُ أصدقاءك واكسب +25 نقطة تميز لكل صديق</span>
+                      </h3>
+                      <p className="text-xs text-slate-600 dark:text-slate-300">
+                        شارك كود الدعوة الخاص بك أو الرابط المباشر؛ وفور قبول الأستاذ لزميلك تُضاف +25 نقطة تلقائياً إلى رصيدك!
+                      </p>
+                      <p className="text-xs font-mono font-black text-indigo-700 dark:text-indigo-300" dir="ltr">
+                        كود الدعوة: {refCode}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const ok = await copyTextSafely(refLink);
+                          notify(ok ? 'success' : 'info', ok ? 'تم نسخ رابط الدعوة الخاص بك!' : `كود الدعوة: ${refCode}`);
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-[#0A192F] text-[#D4AF37] px-3.5 py-2 font-bold whitespace-nowrap"
+                      >
+                        <Copy className="w-3.5 h-3.5" />
+                        <span>نسخ رابط الدعوة</span>
+                      </button>
+                      <a
+                        href={`https://wa.me/?text=${encodeURIComponent(waText)}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 text-white px-3.5 py-2 font-bold whitespace-nowrap"
+                      >
+                        <span>مشاركة واتساب</span>
+                      </a>
+                    </div>
+                  </div>
+                );
+              })()}
+
               {/* Fair Group Competition Leaderboard & Personal Excellence Rewards */}
               <ExcellenceLeaderboardPanel
                 mode="student"
@@ -4285,6 +6358,7 @@ export const StudentParentPortal: React.FC<StudentParentPortalProps> = ({
               {(reviewAttempt.questionBreakdown || []).map((qb, i) => {
                 const expKey = `${reviewAttempt.id}_${qb.questionId}_${i}`;
                 const aiExplain = explainResults[expKey];
+                const essayEval = essayGradeResults[expKey];
                 return (
                   <div key={i} className="rounded-xl border border-slate-200 dark:border-slate-800 p-3.5 space-y-1.5">
                     <p className="font-bold">س{i + 1}: {qb.prompt}</p>
@@ -4296,7 +6370,7 @@ export const StudentParentPortal: React.FC<StudentParentPortalProps> = ({
                     )}
                     {qb.explanation && <p className="text-slate-500">{qb.explanation}</p>}
 
-                    <div className="pt-1">
+                    <div className="pt-1 flex flex-wrap items-center gap-2">
                       <button
                         type="button"
                         disabled={explainLoadingKey === expKey}
@@ -4310,7 +6384,48 @@ export const StudentParentPortal: React.FC<StudentParentPortalProps> = ({
                             : 'افهم غلطتك من مساعد جوجل'}
                         </span>
                       </button>
+
+                      {!qb.isObjective && userLink.role === 'student' && (
+                        <button
+                          type="button"
+                          disabled={gradingEssayKey === expKey}
+                          onClick={() =>
+                            void handleGradeEssayQuestionsForStudent([
+                              {
+                                key: expKey,
+                                questionId: qb.questionId,
+                                prompt: qb.prompt || '',
+                                studentAnswer: qb.studentAnswer,
+                                modelAnswer: qb.correctAnswer,
+                                maxPoints: qb.maxPoints || 2,
+                              },
+                            ])
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#0A192F] text-[#FDE68A] px-2.5 py-1 text-[11px] font-bold disabled:opacity-50"
+                        >
+                          <Sparkles className="w-3.5 h-3.5" />
+                          <span>
+                            {gradingEssayKey === expKey
+                              ? 'جاري تصحيح المقالي...'
+                              : 'تصحيح فوري لإجابتي المقالية'}
+                          </span>
+                        </button>
+                      )}
                     </div>
+
+                    {essayEval && (
+                      <div className="rounded-lg bg-emerald-50/70 dark:bg-emerald-950/25 border border-emerald-300 dark:border-emerald-800 p-2.5 space-y-1 text-slate-800 dark:text-slate-200">
+                        <p className="font-bold text-emerald-700 dark:text-emerald-300">
+                          تقييم فوري ({essayEval.verdict}): {essayEval.suggestedScore} / {essayEval.maxPoints} درجة
+                        </p>
+                        <p>{essayEval.feedback}</p>
+                        {essayEval.idealHint && (
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                            نموذج مقترح: {essayEval.idealHint}
+                          </p>
+                        )}
+                      </div>
+                    )}
 
                     {aiExplain && (
                       <div className="rounded-lg bg-amber-50/70 dark:bg-amber-950/20 border border-[#C89B3C]/40 p-2.5 text-slate-800 dark:text-slate-200 leading-relaxed whitespace-pre-wrap">
@@ -4542,6 +6657,152 @@ export const StudentParentPortal: React.FC<StudentParentPortalProps> = ({
           </div>
         </div>
       )}
+
+      {/* Monthly Visual Report Card PNG Modal */}
+      {portal && (
+        <MonthlyReportCardModal
+          open={monthlyReportCardOpen}
+          onClose={() => setMonthlyReportCardOpen(false)}
+          student={{
+            id: selectedStudentId,
+            fullName: portal.fullName,
+            parentName: '',
+            parentPhone: userLink.parentPhone || '',
+            stage: portal.stage,
+            grade: portal.grade,
+            system: portal.system,
+            subjects: portal.subjects,
+            groupIds: portal.groupIds,
+            enrolledAt: '',
+            isArchived: false,
+            createdAt: '',
+          } as Student}
+          attempts={attempts}
+          attendance={portal.attendanceSummary.map((a, idx) => ({
+            id: `att_${idx}_${a.date}`,
+            studentId: selectedStudentId,
+            groupId: portal.groupIds[0] || '',
+            date: a.date,
+            status: a.status,
+            notes: a.notes || '',
+            createdAt: a.date,
+          }))}
+          points={achievements?.points || 0}
+          notify={notify}
+        />
+      )}
+
+      {/* Calm Unified Exam-Night Mode Overlay */}
+      {examNightModeOpen && portal && (
+        <div
+          dir="rtl"
+          className="fixed inset-0 z-50 bg-slate-50 dark:bg-[#071120] overflow-y-auto p-4 sm:p-8"
+        >
+          <div className="max-w-5xl mx-auto space-y-6">
+            <div className="rounded-2xl bg-[#0A192F] text-white p-5 flex flex-wrap items-center justify-between gap-3 border border-[#D4AF37]/50">
+              <div>
+                <h2 className="text-lg font-display font-black text-[#FDE68A]">
+                  وضع ليلة الامتحان المجمّع — {portal.grade}
+                </h2>
+                <p className="text-xs text-slate-300 mt-0.5">
+                  صفحة واحدة هادئة تجمع كل مذكرات الإنفوجرافيك وأضعف الدروس وزر الاختبار السريع بدون تشتيت
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExamNightModeOpen(false);
+                    setStudentTab('exams_training');
+                  }}
+                  className="rounded-xl bg-[#D4AF37] text-[#0A192F] px-4 py-2 text-xs font-black whitespace-nowrap"
+                >
+                  بدء اختبار سريع الآن
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setExamNightModeOpen(false)}
+                  className="rounded-xl border border-white/25 px-3.5 py-2 text-xs font-bold"
+                >
+                  إغلاق
+                </button>
+              </div>
+            </div>
+
+            {/* Weak Lessons Recap */}
+            {(portal.lessonMastery || []).filter((l) => l.pct < 75).length > 0 && (
+              <div className="rounded-2xl border border-amber-300 dark:border-amber-800 bg-amber-50/60 dark:bg-amber-950/20 p-5 space-y-2">
+                <h3 className="text-sm font-black text-amber-900 dark:text-amber-300">
+                  أهم الدروس التي تستحق مراجعة هادئة الآن:
+                </h3>
+                <div className="flex flex-wrap gap-2">
+                  {(portal.lessonMastery || [])
+                    .filter((l) => l.pct < 75)
+                    .map((l) => (
+                      <span
+                        key={l.name}
+                        className="text-xs font-bold text-slate-800 dark:text-slate-200 tabular-nums"
+                      >
+                        • {l.name} ({l.pct}%)
+                      </span>
+                    ))}
+                </div>
+              </div>
+            )}
+
+            {/* Stacked Complete Infographics */}
+            <div className="space-y-4">
+              <h3 className="text-base font-black text-[#0A192F] dark:text-white">
+                مذكرات الإنفوجرافيك المجمّعة للمراجعة ({publishedPosters.length})
+              </h3>
+              {publishedPosters.length === 0 ? (
+                <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 p-8 text-center text-xs font-bold text-slate-500">
+                  لم يتم نشر مذكرات إنفوجرافيك لصفك بعد.
+                </div>
+              ) : (
+                <PublishedPostersGallery
+                  posters={publishedPosters}
+                  userKey={selectedStudentId}
+                />
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      <CommuteAudioPlayerModal
+        open={commuteAudioOpen}
+        onClose={() => setCommuteAudioOpen(false)}
+        tracks={[
+          ...publishedPosters.slice(0, 10).map((d) => ({
+            title: d.title,
+            text: d.blueprint.pages
+              .slice(0, 4)
+              .map((p) => {
+                const secText = (p.sections || [])
+                  .slice(0, 3)
+                  .map((s) => {
+                    const bText = (s.bullets || [])
+                      .slice(0, 3)
+                      .map((b) => (b.label ? `${b.label}: ${b.text}` : b.text))
+                      .join('. ');
+                    return `${s.title}. ${bText}`;
+                  })
+                  .join(' ');
+                return `${p.heroTitle}. ${secText}`;
+              })
+              .join(' '),
+          })),
+          ...sharedLibrary
+            .filter((it) => Boolean(it.extractedText))
+            .slice(0, 8)
+            .map((it) => ({
+              title: it.title,
+              text: String(it.extractedText || '').slice(0, 900),
+            })),
+        ]}
+        notify={notify}
+      />
     </div>
   );
 };

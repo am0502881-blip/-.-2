@@ -94,10 +94,78 @@ html[data-reduce-motion="true"] *::after {
     break-before: page;
   }
 
+  body[data-assistant-printing="true"] html,
+  body[data-assistant-printing="true"],
+  body[data-assistant-printing="true"] #root,
+  body[data-assistant-printing="true"] #root > div,
+  body[data-assistant-printing="true"] main {
+    display: block !important;
+    overflow: visible !important;
+    height: auto !important;
+    min-height: 0 !important;
+    max-width: none !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+
   body[data-assistant-printing="true"] aside,
   body[data-assistant-printing="true"] header,
   body[data-assistant-printing="true"] main,
   body[data-assistant-printing="true"] nav {
     display: none !important;
+  }
+
+  html:has(body[data-poster-printing="true"]),
+  body[data-poster-printing="true"],
+  body[data-poster-printing="true"] #root,
+  body[data-poster-printing="true"] #root > div,
+  body[data-poster-printing="true"] #root > div > div,
+  body[data-poster-printing="true"] main {
+    display: block !important;
+    overflow: visible !important;
+    height: auto !important;
+    min-height: 0 !important;
+    max-width: none !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+  }
+
+  body[data-poster-printing="true"] aside,
+  body[data-poster-printing="true"] header,
+  body[data-poster-printing="true"] nav {
+    display: none !important;
+  }
+
+  body[data-poster-printing="true"] .poster-print-container {
+    display: block !important;
+    position: static !important;
+    width: 100% !important;
+    overflow: visible !important;
+  }
+
+  body[data-poster-printing="true"] .poster-print-page {
+    display: flex !important;
+    justify-content: center !important;
+    align-items: flex-start !important;
+    width: 100% !important;
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+    break-after: page !important;
+    page-break-after: always !important;
+    margin: 0 auto !important;
+    padding: 0 !important;
+  }
+
+  body[data-poster-printing="true"] .poster-print-page:last-child {
+    break-after: auto !important;
+    page-break-after: auto !important;
+  }
+
+  body[data-poster-printing="true"] .poster-print-page > div {
+    max-width: 100% !important;
+    box-shadow: none !important;
   }
 }

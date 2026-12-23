@@ -59,6 +59,7 @@ import { BrandEmblem, TeacherAvatar } from './TeacherBrand';
 import { PWAInstallButton } from './PWAInstallButton';
 import type { NavSection } from './DashboardView';
 import { SIDEBAR_ITEMS } from './MainSidebar';
+import { CommandPaletteModal } from './CommandPaletteModal';
 
 export type ThemeMode = 'light' | 'dark' | 'system';
 
@@ -172,6 +173,7 @@ export const TopBarHeader: React.FC<TopBarHeaderProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [searchFocused, setSearchFocused] = useState(false);
   const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
   const [syncOpen, setSyncOpen] = useState(false);
   const [themeMenuOpen, setThemeMenuOpen] = useState(false);
@@ -211,18 +213,17 @@ export const TopBarHeader: React.FC<TopBarHeaderProps> = ({
     return () => window.removeEventListener('mr-aboo-sync-changed', updateSync);
   }, []);
 
-  // Keyboard shortcut Ctrl+K / Cmd+K for Global Search, Escape to close popovers
+  // Keyboard shortcut Ctrl+K / Cmd+K for Spotlight Command Palette, Escape to close popovers
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        if (window.innerWidth < 768) {
-          setMobileSearchOpen(true);
-          window.setTimeout(() => mobileSearchInputRef.current?.focus(), 40);
-        } else {
-          window.setTimeout(() => desktopSearchInputRef.current?.focus(), 40);
-        }
+        closeAllMenus();
+        setSearchFocused(false);
+        setMobileSearchOpen(false);
+        setCommandPaletteOpen((prev) => !prev);
       } else if (e.key === 'Escape') {
+        setCommandPaletteOpen(false);
         setSearchFocused(false);
         setMobileSearchOpen(false);
         setNotifOpen(false);
@@ -831,7 +832,7 @@ export const TopBarHeader: React.FC<TopBarHeaderProps> = ({
         </div>
       </div>
 
-      {/* Center Zone: Global Categorized Search (Desktop) */}
+      {/* Center Zone: Global Categorized Search & Command Palette Trigger (Desktop) */}
       <div className="hidden md:block flex-1 max-w-md relative">
         <div className="relative flex items-center">
           <Search className="w-4 h-4 text-slate-400 absolute right-3 pointer-events-none" />
@@ -847,35 +848,46 @@ export const TopBarHeader: React.FC<TopBarHeaderProps> = ({
               setSearchQuery(e.target.value);
               setSearchFocused(true);
             }}
-            placeholder="بحث شامل: طالب، مجموعة، امتحان، أو درس... (Ctrl+K)"
-            className="w-full h-9 pr-9 pl-8 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0D1B30] text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-[#C89B3C] transition-colors"
+            placeholder="بحث شامل: طالب، مجموعة، امتحان، أو درس..."
+            className="w-full h-9 pr-9 pl-20 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0D1B30] text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-[#C89B3C] transition-colors"
           />
-          {searchQuery && (
+          {searchQuery ? (
             <button
               type="button"
               onClick={() => setSearchQuery('')}
-              className="absolute left-2 p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+              className="absolute left-14 p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
               aria-label="مسح البحث"
             >
               <X className="w-3.5 h-3.5" />
             </button>
-          )}
+          ) : null}
+          <button
+            type="button"
+            onClick={() => {
+              closeAllMenus();
+              setSearchFocused(false);
+              setCommandPaletteOpen(true);
+            }}
+            title="فتح لوحة الأوامر السريعة (Ctrl+K)"
+            className="absolute left-1.5 px-1.5 py-0.5 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0A192F] text-[10px] font-mono text-slate-500 dark:text-slate-300 hover:border-[#C89B3C] hover:text-[#C89B3C]"
+          >
+            Ctrl+K
+          </button>
         </div>
         {searchFocused && renderSearchDropdown()}
       </div>
 
       {/* Left Zone: Date/Time + Sync Status + Notifications + Theme + Settings + Profile */}
       <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-        {/* Mobile Search Toggle */}
+        {/* Mobile Search & Command Palette Toggle */}
         <button
           type="button"
           onClick={() => {
             closeAllMenus();
-            setMobileSearchOpen((o) => !o);
-            window.setTimeout(() => mobileSearchInputRef.current?.focus(), 50);
+            setCommandPaletteOpen(true);
           }}
           className="md:hidden p-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 min-w-[40px] min-h-[40px] flex items-center justify-center"
-          aria-label="بحث شامل"
+          aria-label="لوحة الأوامر والبحث الشامل"
         >
           <Search className="w-4 h-4" />
         </button>
@@ -1317,6 +1329,24 @@ export const TopBarHeader: React.FC<TopBarHeaderProps> = ({
           )}
         </div>
       )}
+
+      <CommandPaletteModal
+        open={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        onNavigate={onNavigate}
+        isSectionPermitted={isSectionPermitted}
+        students={students}
+        groups={groups}
+        exams={exams}
+        libraryItems={libraryItems}
+        onSelectLibraryItem={onSelectLibraryItem}
+        onOpenSmartAssistant={onOpenSmartAssistant}
+        onManualSync={onManualSync}
+        isOnline={isOnline}
+        themeMode={themeMode}
+        onChangeThemeMode={onChangeThemeMode}
+        teacherName={settings.teacherName}
+      />
     </header>
   );
 };

@@ -1,5 +1,6 @@
 import React from 'react';
 import { AlertTriangle, Home, RefreshCw } from 'lucide-react';
+import { formatUserError } from '../lib/clipboard';
 
 interface ErrorBoundaryState {
   hasError: boolean;
@@ -16,15 +17,30 @@ export class ErrorBoundary extends React.Component<
   }
 
   static getDerivedStateFromError(error: unknown): ErrorBoundaryState {
-    const rawMsg = error instanceof Error ? error.message : String(error || '');
+    const cleanMsg = formatUserError(error, 'حدث خطأ غير متوقع أثناء عرض الواجهة.');
     return {
       hasError: true,
-      errorMessage: rawMsg || 'حدث خطأ غير متوقع أثناء عرض الواجهة.',
+      errorMessage: cleanMsg,
     };
   }
 
   override componentDidCatch(error: unknown) {
     console.error('Platform UI ErrorBoundary caught error:', error);
+    const msg = error instanceof Error ? error.message : String(error || '');
+    const isDynamicChunkError =
+      msg.includes('Failed to fetch dynamically imported module') ||
+      msg.includes('Loading chunk') ||
+      msg.includes('Importing a module script failed') ||
+      msg.includes('error loading dynamically imported module');
+    if (isDynamicChunkError && typeof window !== 'undefined') {
+      const key = 'platform-eb-chunk-reload-at';
+      const last = Number(window.sessionStorage.getItem(key) || '0');
+      const now = Date.now();
+      if (!last || now - last > 10000) {
+        window.sessionStorage.setItem(key, String(now));
+        window.location.reload();
+      }
+    }
   }
 
   private handleReload = () => {
@@ -61,11 +77,8 @@ export class ErrorBoundary extends React.Component<
                 حدث خطأ تقني مفاجئ أثناء تحميل الصفحة. يمكنك إعادة التحميل الآن ولن تتأثر بياناتك المحفوظة.
               </p>
               {this.state.errorMessage && (
-                <p
-                  dir="ltr"
-                  className="mt-2 rounded-lg bg-slate-100 dark:bg-slate-900 px-3 py-2 text-[11px] font-mono text-red-600 dark:text-red-400 break-words"
-                >
-                  {this.state.errorMessage.slice(0, 260)}
+                <p className="mt-2 rounded-lg bg-slate-100 dark:bg-slate-900 px-3 py-2 text-[11px] font-medium text-red-600 dark:text-red-400 break-words">
+                  {this.state.errorMessage.slice(0, 220)}
                 </p>
               )}
             </div>

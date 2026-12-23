@@ -6,6 +6,8 @@ import {
   Download,
   Layers,
   MessageSquare,
+  Pin,
+  PinOff,
   Plus,
   Search,
   Send,
@@ -16,12 +18,15 @@ import {
   Upload,
 } from 'lucide-react';
 import { getAuthHeader } from '../lib/firebase';
+import { formatUserError, safeParseJsonResponse } from '../lib/clipboard';
 import {
   ALL_GRADES,
   COGNITIVE_SKILLS,
   QUESTION_TYPES,
   SUBJECTS,
   type AiAuditIssue,
+  type PinnedLessonFaq,
+  type PlatformSettings,
   type QuestionBankItem,
   type QuestionItem,
   type StudentQuestion,
@@ -32,14 +37,18 @@ import {
   deleteQuestionBankItemById,
   makeId,
   markStudentQuestionConverted,
+  savePinnedLessonFaqsToSettings,
   saveQuestionBankItem,
 } from '../services/platformService';
+import type { CurriculumEntry } from '../types/curriculum';
 import { GoogleAiAuditPanel } from './GoogleAIAssistantBar';
 
 interface QuestionBankViewProps {
   questionBank: QuestionBankItem[];
   studentQuestions?: StudentQuestion[];
+  curriculumEntries?: CurriculumEntry[];
   subjects?: string[];
+  settings?: PlatformSettings;
   subAction?: string;
   subActionNonce?: number;
   onRefresh: () => Promise<void>;
@@ -50,7 +59,9 @@ interface QuestionBankViewProps {
 export const QuestionBankView: React.FC<QuestionBankViewProps> = ({
   questionBank,
   studentQuestions = [],
+  curriculumEntries = [],
   subjects,
+  settings,
   subAction,
   subActionNonce,
   onRefresh,
@@ -100,9 +111,22 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({
   const [extractRawText, setExtractRawText] = useState('');
   const [extractSubject, setExtractSubject] = useState<string>(SUBJECTS[0]);
   const [extractGrade, setExtractGrade] = useState<string>('الصف الأول الإعدادي');
+  const [selectedCurriculumId, setSelectedCurriculumId] = useState('');
   const [extractingBulk, setExtractingBulk] = useState(false);
   const [showDuplicates, setShowDuplicates] = useState(false);
   const csvInputRef = useRef<HTMLInputElement>(null);
+
+  const approvedCurriculumEntries = useMemo(
+    () =>
+      curriculumEntries.filter(
+        (c) => c.status === 'معتمد' || c.approvalStatus === 'approved' || c.approvedForOutputs
+      ),
+    [curriculumEntries]
+  );
+  const selectedCurriculumEntry = useMemo(
+    () => approvedCurriculumEntries.find((c) => c.id === selectedCurriculumId) || null,
+    [approvedCurriculumEntries, selectedCurriculumId]
+  );
 
   useEffect(() => {
     if (!subAction) return;
@@ -201,6 +225,14 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({
         usedInExamIds: [],
         isApproved: true,
         clarityFlag: 'clear',
+        ...(selectedCurriculumEntry
+          ? {
+              academicYear: selectedCurriculumEntry.academicYear,
+              curriculumId: selectedCurriculumEntry.id,
+              curriculumVersionId: selectedCurriculumEntry.activeVersionNumber,
+              curriculumSourceIds: (selectedCurriculumEntry.sources || []).map((s) => s.id),
+            }
+          : {}),
         createdAt: new Date().toISOString(),
       });
       setQbPrompt('');
@@ -275,7 +307,7 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({
           grade: extractGrade,
         }),
       });
-      const data = (await resp.json()) as {
+      const data = await safeParseJsonResponse<{
         questions?: Array<{
           type: string;
           prompt: string;
@@ -288,9 +320,9 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({
           points?: number;
         }>;
         error?: string;
-      };
+      }>(resp);
       if (!resp.ok || !data.questions?.length) {
-        notify('error', data.error || 'تعذر استخراج أسئلة من النص.');
+        notify('error', formatUserError(data.error, 'تعذر استخراج أسئلة من النص.'));
         return;
       }
       for (const q of data.questions) {
@@ -308,6 +340,14 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({
           points: q.points || 1,
           difficulty: q.difficulty || 'medium',
           sourceTitle: 'استخراج ذكي من نص خارجي',
+          ...(selectedCurriculumEntry
+            ? {
+                academicYear: selectedCurriculumEntry.academicYear,
+                curriculumId: selectedCurriculumEntry.id,
+                curriculumVersionId: selectedCurriculumEntry.activeVersionNumber,
+                curriculumSourceIds: (selectedCurriculumEntry.sources || []).map((s) => s.id),
+              }
+            : {}),
           createdAt: new Date().toISOString(),
         });
       }
@@ -559,18 +599,28 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({
                                   questionText: sq.questionText,
                                 }),
                               });
-                              const data = await resp.json();
+                              const data = await safeParseJsonResponse<{
+                                clearAnswer?: string;
+                                keyPoint?: string;
+                                practiceQuestion?: {
+                                  prompt: string;
+                                  options: string[];
+                                  correctAnswer: string;
+                                  explanation: string;
+                                };
+                                error?: string;
+                              }>(resp);
                               if (!resp.ok) throw new Error(data.error || 'تعذر تجهيز الرد.');
                               setReplyDrafts((prev) => ({
                                 ...prev,
-                                [sq.id]: `${data.clearAnswer}\n\nالقاعدة الذهبية: ${data.keyPoint}`,
+                                [sq.id]: `${data.clearAnswer || ''}\n\nالقاعدة الذهبية: ${data.keyPoint || ''}`,
                               }));
                               if (data.practiceQuestion) {
-                                setAiDraftMeta((prev) => ({ ...prev, [sq.id]: data.practiceQuestion }));
+                                setAiDraftMeta((prev) => ({ ...prev, [sq.id]: data.practiceQuestion! }));
                               }
                               notify('success', 'تم تجهيز رد ذكي + سؤال تدريبي جاهز للحفظ!');
                             } catch (err) {
-                              notify('error', err instanceof Error ? err.message : 'فشل التجهيز الذكي.');
+                              notify('error', formatUserError(err, 'فشل التجهيز الذكي.'));
                             } finally {
                               setBusyQId(null);
                             }
@@ -630,6 +680,66 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({
                             تحويل لبنك الأسئلة
                           </button>
                         )}
+
+                        {settings && (() => {
+                          const existingFaqs: PinnedLessonFaq[] = settings.pinnedLessonFaqs || [];
+                          const isPinned = existingFaqs.some((f) => f.id === `faq_${sq.id}`);
+                          return (
+                            <button
+                              type="button"
+                              disabled={busyQId === sq.id}
+                              onClick={async () => {
+                                const answerText = replyVal.trim() || sq.teacherAnswer?.trim() || '';
+                                if (!isPinned && !answerText) {
+                                  notify('error', 'اكتب أو جهز الرد أولاً قبل التثبيت كسؤال شائع للدرس.');
+                                  return;
+                                }
+                                setBusyQId(sq.id);
+                                try {
+                                  const nextFaqs = isPinned
+                                    ? existingFaqs.filter((f) => f.id !== `faq_${sq.id}`)
+                                    : [
+                                        {
+                                          id: `faq_${sq.id}`,
+                                          sourceQuestionId: sq.id,
+                                          lessonTitle: sq.lesson || 'عام',
+                                          subject: sq.subject,
+                                          grade: sq.grade,
+                                          questionText: sq.questionText,
+                                          answerText: answerText,
+                                          studentName: sq.studentName,
+                                          pinnedAt: new Date().toISOString(),
+                                        },
+                                        ...existingFaqs,
+                                      ];
+                                  if (!isPinned && sq.status === 'open') {
+                                    await answerStudentQuestion(sq, answerText);
+                                  }
+                                  await savePinnedLessonFaqsToSettings(nextFaqs);
+                                  notify(
+                                    isPinned ? 'info' : 'success',
+                                    isPinned
+                                      ? 'تم إلغاء تثبيت السؤال من ركن الأسئلة الشائعة.'
+                                      : 'تم تثبيت السؤال وإجابته في ركن الأسئلة الشائعة لجميع طلاب الدرس!'
+                                  );
+                                  await onRefresh();
+                                } catch (err) {
+                                  notify('error', formatUserError(err, 'تعذر تحديث الأسئلة الشائعة للدرس.'));
+                                } finally {
+                                  setBusyQId(null);
+                                }
+                              }}
+                              className={`px-3.5 py-2 rounded-xl border text-xs font-black flex items-center gap-1.5 whitespace-nowrap ${
+                                isPinned
+                                  ? 'border-emerald-500 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
+                                  : 'border-[#C89B3C]/60 bg-[#C89B3C]/10 text-[#0A192F] dark:text-[#D4AF37]'
+                              }`}
+                            >
+                              {isPinned ? <PinOff className="w-3.5 h-3.5" /> : <Pin className="w-3.5 h-3.5" />}
+                              <span>{isPinned ? 'مثبت بالأسئلة الشائعة ✓ (إلغاء)' : 'تثبيت كسؤال شائع للدرس'}</span>
+                            </button>
+                          );
+                        })()}
                       </div>
                     </div>
                   );
@@ -758,6 +868,33 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({
               </select>
             </div>
           </div>
+          {approvedCurriculumEntries.length > 0 && (
+            <div className="text-xs">
+              <select
+                value={selectedCurriculumId}
+                onChange={(e) => {
+                  const id = e.target.value;
+                  setSelectedCurriculumId(id);
+                  const entry = approvedCurriculumEntries.find((c) => c.id === id);
+                  if (entry) {
+                    setExtractSubject(entry.subject);
+                    setExtractGrade(entry.grade);
+                    if (!extractRawText.trim() && entry.extractedText) {
+                      setExtractRawText(entry.extractedText.slice(0, 6000));
+                    }
+                  }
+                }}
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2"
+              >
+                <option value="">ربط الأسئلة المستخرجة بدرس من مركز المناهج (اختياري)</option>
+                {approvedCurriculumEntries.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.academicYear} · {c.educationSystem} · {c.grade} · {c.lesson}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
           <textarea
             rows={4}
             required
@@ -917,6 +1054,31 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({
               <option value="hard">متقدم / صعب</option>
             </select>
           </div>
+
+          {approvedCurriculumEntries.length > 0 && (
+            <select
+              value={selectedCurriculumId}
+              onChange={(e) => {
+                const id = e.target.value;
+                setSelectedCurriculumId(id);
+                const entry = approvedCurriculumEntries.find((c) => c.id === id);
+                if (entry) {
+                  setQbSubject(entry.subject);
+                  setQbGrade(entry.grade);
+                  setQbUnit(entry.unit);
+                  setQbLesson(entry.lesson);
+                }
+              }}
+              className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs"
+            >
+              <option value="">ربط السؤال بدرس معتمد من مركز المناهج (اختياري)</option>
+              {approvedCurriculumEntries.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.academicYear} · {c.educationSystem} · {c.grade} · {c.lesson}
+                </option>
+              ))}
+            </select>
+          )}
 
           <textarea
             required
@@ -1104,6 +1266,11 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({
                         )}
                         {q.clarityFlag === 'needs_review' && (
                           <span className="text-amber-600 font-semibold">يحتاج مراجعة صياغة</span>
+                        )}
+                        {q.curriculumId && (
+                          <span className="px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 font-bold">
+                            منهج معتمد{q.curriculumVersionId ? ` v${q.curriculumVersionId}` : ''}
+                          </span>
                         )}
                       </div>
                     </div>

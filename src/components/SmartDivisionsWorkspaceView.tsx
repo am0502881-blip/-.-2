@@ -11,6 +11,7 @@ import {
   CreditCard,
   FileSpreadsheet,
   GraduationCap,
+  Image as ImageIcon,
   Layers,
   Megaphone,
   MessageCircle,
@@ -44,6 +45,8 @@ import {
   type StudentAchievementState,
   type VideoLesson,
 } from '../types';
+import type { CurriculumEntry } from '../types/curriculum';
+import type { PublishedPosterDeck } from '../types/poster';
 import type { NavSection } from './DashboardView';
 import {
   cloneExamToTarget,
@@ -58,6 +61,8 @@ interface SmartDivisionsWorkspaceViewProps {
   students: Student[];
   groups: Group[];
   libraryItems: LibraryItem[];
+  curriculumEntries?: CurriculumEntry[];
+  publishedPosterDecks?: PublishedPosterDeck[];
   exams: Exam[];
   attempts: ExamAttempt[];
   questionBank: QuestionBankItem[];
@@ -96,6 +101,8 @@ export const SmartDivisionsWorkspaceView: React.FC<SmartDivisionsWorkspaceViewPr
   students,
   groups,
   libraryItems,
+  curriculumEntries = [],
+  publishedPosterDecks = [],
   exams,
   attempts,
   questionBank,
@@ -208,6 +215,34 @@ export const SmartDivisionsWorkspaceView: React.FC<SmartDivisionsWorkspaceViewPr
     [libraryItems, activeDiv]
   );
 
+  const divCurriculum = useMemo(
+    () =>
+      curriculumEntries.filter((entry) => {
+        if (!activeDiv || !entry.approvedForOutputs) return false;
+        if (activeDiv.stageFilter && entry.stage && entry.stage !== activeDiv.stageFilter) return false;
+        if (activeDiv.gradeFilter && entry.grade !== activeDiv.gradeFilter) return false;
+        if (activeDiv.subjectFilter && entry.subject !== activeDiv.subjectFilter) return false;
+        return true;
+      }),
+    [curriculumEntries, activeDiv]
+  );
+
+  const divPosters = useMemo(
+    () =>
+      publishedPosterDecks.filter((deck) => {
+        if (!activeDiv) return false;
+        if (activeDiv.stageFilter && deck.stage && deck.stage !== 'الكل' && deck.stage !== activeDiv.stageFilter) {
+          return false;
+        }
+        if (activeDiv.gradeFilter && deck.grade && deck.grade !== 'الكل' && deck.grade !== activeDiv.gradeFilter) {
+          return false;
+        }
+        if (activeDiv.subjectFilter && deck.subject !== activeDiv.subjectFilter) return false;
+        return true;
+      }),
+    [publishedPosterDecks, activeDiv]
+  );
+
   const divExams = useMemo(
     () =>
       exams.filter((ex) => {
@@ -303,7 +338,12 @@ export const SmartDivisionsWorkspaceView: React.FC<SmartDivisionsWorkspaceViewPr
   }> = [
     { id: 'overview', label: 'نظرة عامة والقسم', icon: Layers },
     { id: 'students', label: `الطلاب والمجموعات (${divStudents.length})`, icon: Users },
-    { id: 'library', label: `المكتبة (${divLibrary.length})`, feature: 'library', icon: BookOpen },
+    {
+      id: 'library',
+      label: `المكتبة والمناهج (${divLibrary.length + divCurriculum.length + divPosters.length})`,
+      feature: 'library',
+      icon: BookOpen,
+    },
     { id: 'videos', label: `الحصص المسجلة (${divVideos.length})`, feature: 'video_lessons', icon: Video },
     { id: 'whiteboard', label: `السبورة الذكية (${divWhiteboards.length})`, feature: 'whiteboard', icon: PenTool },
     { id: 'exams', label: `الامتحانات (${divExams.length})`, feature: 'exams', icon: FileSpreadsheet },
@@ -536,6 +576,16 @@ export const SmartDivisionsWorkspaceView: React.FC<SmartDivisionsWorkspaceViewPr
                 <Copy className="w-3.5 h-3.5 text-[#D4AF37]" />
                 <span>نسخ رابط تسجيل طلاب القسم</span>
               </button>
+              {checkFeature('poster_studio') && (
+                <button
+                  type="button"
+                  onClick={() => onNavigate('poster_studio')}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#C89B3C] text-[#0A192F] px-4 py-2 font-bold"
+                >
+                  <ImageIcon className="w-3.5 h-3.5" />
+                  <span>فتح استوديو البوسترات المصوّرة لهذا القسم</span>
+                </button>
+              )}
               <a
                 href={`https://wa.me/?text=${encodeURIComponent(
                   `مرحباً بكم في ${activeDiv.name} — منصة ${settings.teacherName}:\nيمكنكم التسجيل مباشرة عبر الرابط:\n${joinUrl}`
@@ -693,10 +743,60 @@ export const SmartDivisionsWorkspaceView: React.FC<SmartDivisionsWorkspaceViewPr
                 </p>
               </div>
             ))}
-            {divLibrary.length === 0 && (
+            {divLibrary.length === 0 && divCurriculum.length === 0 && divPosters.length === 0 && (
               <p className="text-slate-400 col-span-2 py-4 text-center">لا توجد مصادر مضافة لهذا القسم بعد.</p>
             )}
           </div>
+
+          {divCurriculum.length > 0 && (
+            <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <h4 className="font-bold text-slate-800 dark:text-slate-200">
+                  دروس مركز المناهج المعتمدة لهذا القسم ({divCurriculum.length})
+                </h4>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('curriculum_hub')}
+                  className="text-[11px] font-bold text-[#C89B3C] hover:underline"
+                >
+                  فتح في مركز المناهج ←
+                </button>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                {divCurriculum.map((ce) => (
+                  <div key={ce.id} className="rounded-xl border border-emerald-200 dark:border-emerald-900/50 bg-emerald-50/40 dark:bg-emerald-950/20 p-3 space-y-1">
+                    <p className="font-bold text-slate-900 dark:text-white">{ce.lesson}</p>
+                    <p className="text-[11px] text-slate-500">{ce.educationSystem} · {ce.grade} · {ce.subject}</p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {divPosters.length > 0 && (
+            <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <h4 className="font-bold text-slate-800 dark:text-slate-200">
+                  البوسترات والملخصات المصورة للقسم ({divPosters.length})
+                </h4>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('poster_studio')}
+                  className="text-[11px] font-bold text-[#C89B3C] hover:underline"
+                >
+                  فتح استوديو البوسترات ←
+                </button>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                {divPosters.map((dk) => (
+                  <div key={dk.id} className="rounded-xl border border-[#C89B3C]/40 bg-amber-50/30 dark:bg-amber-950/15 p-3 space-y-1">
+                    <p className="font-bold text-slate-900 dark:text-white">{dk.title}</p>
+                    <p className="text-[11px] text-slate-500">{dk.grade} · {dk.subject} · {dk.pageCount} صفحات</p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       )}
 

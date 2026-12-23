@@ -1,21 +1,29 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
+  BellRing,
   BookOpen,
   CheckCircle2,
   CreditCard,
+  Download,
   Eye,
   MessageCircle,
+  Package,
   Plus,
   Printer,
+  QrCode,
   Receipt,
   Search,
   Smartphone,
+  Tag,
   Trash2,
   Wallet,
   X,
   XCircle,
 } from 'lucide-react';
+import { toPng } from 'html-to-image';
+import { QrCodeSvg } from './QrCodeSvg';
+import { getShareableAppOrigin } from '../lib/clipboard';
 import {
   ALL_GRADES,
   SUBJECTS,
@@ -27,7 +35,9 @@ import {
   type PaymentTransferRequest,
   type PlatformExpense,
   type PlatformSettings,
+  type PromoCoupon,
   type Student,
+  type SubscriptionPackage,
 } from '../types';
 import {
   approvePaymentTransferRequest,
@@ -40,6 +50,7 @@ import {
   saveBookletItem,
   saveExpense,
   savePayment,
+  savePlatformSettings,
 } from '../services/platformService';
 import {
   buildPaymentReminderWhatsAppMessage,
@@ -48,6 +59,7 @@ import {
 } from '../lib/whatsapp';
 import { formatUserError } from '../lib/clipboard';
 import { ConfirmModal } from './TeacherBrand';
+import { SubscriptionRenewalReminderModal } from './SubscriptionRenewalReminderModal';
 
 interface PaymentsViewProps {
   students: Student[];
@@ -115,6 +127,10 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
   const [deleteTarget, setDeleteTarget] = useState<Payment | null>(null);
   const [statementStudent, setStatementStudent] = useState<Student | null>(null);
   const [receiptPayment, setReceiptPayment] = useState<Payment | null>(null);
+  const [receiptBookletDist, setReceiptBookletDist] = useState<BookletDistribution | null>(null);
+  const [renewalModalOpen, setRenewalModalOpen] = useState(false);
+  const [downloadingReceipt, setDownloadingReceipt] = useState(false);
+  const receiptCanvasRef = React.useRef<HTMLDivElement | null>(null);
 
   const [studentId, setStudentId] = useState('');
   const [monthKey, setMonthKey] = useState(new Date().toISOString().slice(0, 7));
@@ -132,6 +148,23 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
   const [expDate, setExpDate] = useState(new Date().toISOString().slice(0, 10));
   const [expNotes, setExpNotes] = useState('');
   const [deleteExpenseTarget, setDeleteExpenseTarget] = useState<PlatformExpense | null>(null);
+
+  // Promo Coupons Manager State
+  const [couponPanelOpen, setCouponPanelOpen] = useState(false);
+  const [newCouponCode, setNewCouponCode] = useState('');
+  const [newCouponDiscount, setNewCouponDiscount] = useState<number>(20);
+  const [newCouponTitle, setNewCouponTitle] = useState('');
+  const [savingCoupon, setSavingCoupon] = useState(false);
+
+  // Subscription Packages Manager State
+  const [packagePanelOpen, setPackagePanelOpen] = useState(false);
+  const [pkgTitle, setPkgTitle] = useState('');
+  const [pkgMonths, setPkgMonths] = useState<number>(3);
+  const [pkgPrice, setPkgPrice] = useState<number>(650);
+  const [pkgOriginalPrice, setPkgOriginalPrice] = useState<number>(750);
+  const [pkgGrade, setPkgGrade] = useState('');
+  const [pkgFeatures, setPkgFeatures] = useState('');
+  const [savingPkg, setSavingPkg] = useState(false);
 
   const openNewPayment = (prefillStudent?: Student, prefillMonth?: string) => {
     setEditingPayment(null);
@@ -243,6 +276,161 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
     }
   };
 
+  const escapeCsvCell = (val: unknown): string => {
+    const str = String(val ?? '').replace(/\r?\n/g, ' ');
+    return `"${str.replace(/"/g, '""')}"`;
+  };
+
+  const downloadCsvUtf8Bom = (filename: string, headers: string[], rows: unknown[][]) => {
+    const csvBody = [
+      headers.map(escapeCsvCell).join(','),
+      ...rows.map((r) => r.map(escapeCsvCell).join(',')),
+    ].join('\n');
+    const blob = new Blob([`\uFEFF${csvBody}`], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const promoCoupons: PromoCoupon[] = settings?.promoCoupons || [];
+
+  const handleAddPromoCoupon = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!settings) {
+      notify('error', 'إعدادات المنصة غير متاحة حالياً.');
+      return;
+    }
+    if (readOnlyDemo) {
+      notify('info', 'وضع الاطلاع التجريبي — للعرض فقط.');
+      return;
+    }
+    const cleanCode = newCouponCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+    const pct = Math.min(100, Math.max(1, Math.round(Number(newCouponDiscount) || 0)));
+    if (!cleanCode || cleanCode.length < 3) {
+      notify('error', 'أدخل كود خصم من 3 أحرف/أرقام إنجليزية على الأقل.');
+      return;
+    }
+    if (promoCoupons.some((c) => c.code.toUpperCase() === cleanCode)) {
+      notify('error', 'هذا الكود موجود بالفعل.');
+      return;
+    }
+    setSavingCoupon(true);
+    try {
+      const nextCoupon: PromoCoupon = {
+        id: makeId('cpn'),
+        code: cleanCode,
+        discountPercent: pct,
+        title: newCouponTitle.trim() || `خصم ${pct}%`,
+        active: true,
+        createdAt: new Date().toISOString(),
+      };
+      await savePlatformSettings({
+        ...settings,
+        promoCoupons: [nextCoupon, ...promoCoupons],
+      });
+      setNewCouponCode('');
+      setNewCouponTitle('');
+      notify('success', `تم إضافة كود الخصم "${cleanCode}" بنسبة ${pct}%.`);
+      await onRefresh();
+    } catch (err) {
+      notify('error', formatUserError(err, 'تعذر حفظ كوبون الخصم.'));
+    } finally {
+      setSavingCoupon(false);
+    }
+  };
+
+  const handleTogglePromoCoupon = async (couponId: string) => {
+    if (!settings || readOnlyDemo) return;
+    try {
+      const next = promoCoupons.map((c) =>
+        c.id === couponId ? { ...c, active: !c.active } : c
+      );
+      await savePlatformSettings({ ...settings, promoCoupons: next });
+      await onRefresh();
+    } catch (err) {
+      notify('error', formatUserError(err, 'تعذر تحديث حالة الكوبون.'));
+    }
+  };
+
+  const subscriptionPackages: SubscriptionPackage[] = settings?.subscriptionPackages || [];
+
+  const handleAddSubscriptionPackage = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!settings) {
+      notify('error', 'إعدادات المنصة غير متاحة حالياً.');
+      return;
+    }
+    if (readOnlyDemo) {
+      notify('info', 'وضع الاطلاع التجريبي — للعرض فقط.');
+      return;
+    }
+    if (!pkgTitle.trim() || Number(pkgPrice) <= 0) {
+      notify('error', 'أدخل اسم الباقة والسعر بشكل صحيح.');
+      return;
+    }
+    setSavingPkg(true);
+    try {
+      const monthsVal = Math.max(1, Math.round(Number(pkgMonths) || 1));
+      const nextPkg: SubscriptionPackage = {
+        id: makeId('pkg'),
+        title: pkgTitle.trim(),
+        durationMonths: monthsVal,
+        monthsCount: monthsVal,
+        price: Math.max(1, Math.round(Number(pkgPrice) || 1)),
+        originalPrice: Number(pkgOriginalPrice) > Number(pkgPrice) ? Math.round(Number(pkgOriginalPrice)) : undefined,
+        grade: pkgGrade || undefined,
+        features: pkgFeatures
+          .split('،')
+          .map((s) => s.trim())
+          .filter(Boolean),
+        active: true,
+        createdAt: new Date().toISOString(),
+      };
+      await savePlatformSettings({
+        ...settings,
+        subscriptionPackages: [nextPkg, ...subscriptionPackages],
+      });
+      setPkgTitle('');
+      setPkgFeatures('');
+      notify('success', `تمت إضافة باقة الاشتراك "${nextPkg.title}".`);
+      await onRefresh();
+    } catch (err) {
+      notify('error', formatUserError(err, 'تعذر حفظ الباقة.'));
+    } finally {
+      setSavingPkg(false);
+    }
+  };
+
+  const handleToggleSubscriptionPackage = async (pkgId: string) => {
+    if (!settings || readOnlyDemo) return;
+    const next = subscriptionPackages.map((p) => (p.id === pkgId ? { ...p, active: !p.active } : p));
+    await savePlatformSettings({ ...settings, subscriptionPackages: next });
+    await onRefresh();
+  };
+
+  const handleDeleteSubscriptionPackage = async (pkgId: string) => {
+    if (!settings || readOnlyDemo) return;
+    const next = subscriptionPackages.filter((p) => p.id !== pkgId);
+    await savePlatformSettings({ ...settings, subscriptionPackages: next });
+    notify('info', 'تم حذف الباقة.');
+    await onRefresh();
+  };
+
+  const handleDeletePromoCoupon = async (couponId: string) => {
+    if (!settings || readOnlyDemo) return;
+    try {
+      const next = promoCoupons.filter((c) => c.id !== couponId);
+      await savePlatformSettings({ ...settings, promoCoupons: next });
+      notify('info', 'تم حذف كوبون الخصم.');
+      await onRefresh();
+    } catch (err) {
+      notify('error', formatUserError(err, 'تعذر حذف الكوبون.'));
+    }
+  };
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return payments
@@ -299,6 +487,47 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
   const totalExpensesAmt = filteredExpenses.reduce((acc, ex) => acc + ex.amount, 0);
   const netProfit = totalPaid - totalExpensesAmt;
 
+  const expenseByCategory = useMemo(() => {
+    const map = new Map<PlatformExpense['category'], number>();
+    for (const cat of EXPENSE_CATEGORIES) map.set(cat, 0);
+    for (const ex of filteredExpenses) {
+      map.set(ex.category, (map.get(ex.category) || 0) + ex.amount);
+    }
+    return EXPENSE_CATEGORIES.map((cat) => {
+      const amount = map.get(cat) || 0;
+      const pct = totalExpensesAmt > 0 ? Math.round((amount / totalExpensesAmt) * 100) : 0;
+      return { category: cat, amount, pct };
+    }).sort((a, b) => b.amount - a.amount);
+  }, [filteredExpenses, totalExpensesAmt]);
+
+  const groupNetBreakdown = useMemo(() => {
+    const activeGroups = groups.filter((g) => g.status === 'active');
+    const monthScopedPayments = monthFilter
+      ? payments.filter((p) => p.monthKey === monthFilter)
+      : payments;
+    const totalActiveStudents = Math.max(
+      1,
+      students.filter((s) => !s.isArchived).length
+    );
+
+    return activeGroups.map((g) => {
+      const gStudents = students.filter((s) => !s.isArchived && s.groupIds.includes(g.id));
+      const gStuIds = new Set(gStudents.map((s) => s.id));
+      const collected = monthScopedPayments
+        .filter((p) => gStuIds.has(p.studentId))
+        .reduce((acc, p) => acc + p.paidAmount, 0);
+      const expenseShare = Math.round((gStudents.length / totalActiveStudents) * totalExpensesAmt);
+      const net = collected - expenseShare;
+      return {
+        group: g,
+        studentCount: gStudents.length,
+        collected,
+        expenseShare,
+        net,
+      };
+    }).sort((a, b) => b.net - a.net);
+  }, [groups, students, payments, monthFilter, totalExpensesAmt]);
+
   return (
     <div className="space-y-6">
       {/* Financial KPI Summary */}
@@ -331,6 +560,44 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
             {netProfit.toLocaleString('ar-EG')} ج.م
           </p>
         </div>
+      </div>
+
+      {/* Executive Net Profit Visual Breakdown */}
+      <div className="rounded-2xl border border-[#C89B3C]/40 bg-[#0A192F] text-white p-4 flex flex-wrap items-center justify-between gap-4 no-print">
+        <div className="space-y-1 min-w-[200px] flex-1">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-bold text-[#FDE68A]">
+              ملخص صافي الربح الشهري (المحصّل − المصروفات ورواتب المساعدين)
+            </span>
+            <span className="tabular-nums font-black text-emerald-300">
+              {totalPaid > 0 ? `هامش الربح: ${Math.max(0, Math.round((netProfit / totalPaid) * 100))}%` : 'لا توجد تحصيلات مسجلة بعد'}
+            </span>
+          </div>
+          <div className="h-2.5 rounded-full bg-white/15 overflow-hidden flex">
+            <div
+              className="h-full bg-emerald-500 transition-all duration-500"
+              style={{
+                width: `${totalPaid + totalExpensesAmt > 0 ? Math.round((totalPaid / (totalPaid + totalExpensesAmt)) * 100) : 0}%`,
+              }}
+              title="المحصّل"
+            />
+            <div
+              className="h-full bg-rose-500 transition-all duration-500"
+              style={{
+                width: `${totalPaid + totalExpensesAmt > 0 ? Math.round((totalExpensesAmt / (totalPaid + totalExpensesAmt)) * 100) : 0}%`,
+              }}
+              title="المصروفات"
+            />
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={() => setRenewalModalOpen(true)}
+          className="inline-flex items-center gap-1.5 rounded-xl bg-[#D4AF37] text-[#0A192F] px-4 py-2 text-xs font-black whitespace-nowrap hover:brightness-105"
+        >
+          <BellRing className="w-4 h-4" />
+          <span>تذكير تجديد الاشتراك (قبل ٣ أيام)</span>
+        </button>
       </div>
 
       {/* Sub-Tabs */}
@@ -398,7 +665,35 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
           </button>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {settings && (
+            <>
+              <button
+                type="button"
+                onClick={() => setPackagePanelOpen((v) => !v)}
+                className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-semibold whitespace-nowrap ${
+                  packagePanelOpen
+                    ? 'border-[#C89B3C] bg-[#0A192F] text-[#D4AF37]'
+                    : 'border-slate-300 dark:border-slate-700'
+                }`}
+              >
+                <Package className="w-3.5 h-3.5 text-[#C89B3C]" />
+                <span>باقات الاشتراك ({subscriptionPackages.filter((p) => p.active).length})</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setCouponPanelOpen((v) => !v)}
+                className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-semibold whitespace-nowrap ${
+                  couponPanelOpen
+                    ? 'border-[#C89B3C] bg-[#0A192F] text-[#D4AF37]'
+                    : 'border-slate-300 dark:border-slate-700'
+                }`}
+              >
+                <Tag className="w-3.5 h-3.5 text-[#C89B3C]" />
+                <span>كوبونات الخصم ({promoCoupons.filter((c) => c.active).length})</span>
+              </button>
+            </>
+          )}
           <button
             type="button"
             onClick={() => window.print()}
@@ -428,6 +723,240 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
           )}
         </div>
       </div>
+
+      {/* Collapsible Promo Coupons Manager */}
+      {couponPanelOpen && settings && (
+        <div className="rounded-2xl border border-[#C89B3C]/60 bg-white dark:bg-[#0D1B30] p-5 space-y-4 no-print text-xs">
+          <div className="flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-display font-bold flex items-center gap-2">
+                <Tag className="w-4 h-4 text-[#C89B3C]" />
+                <span>إدارة كوبونات الخصم والعروض الترويجية للطلاب</span>
+              </h3>
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                يستطيع الطالب إدخال الكود داخل نموذج التحويل الإلكتروني في بوابتِه ليُحتسَب الخصم تلقائياً
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setCouponPanelOpen(false)}
+              className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <form onSubmit={handleAddPromoCoupon} className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
+            <input
+              type="text"
+              dir="ltr"
+              value={newCouponCode}
+              onChange={(e) => setNewCouponCode(e.target.value.toUpperCase())}
+              placeholder="كود مثل TOP20"
+              className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono font-bold"
+            />
+            <input
+              type="number"
+              min={1}
+              max={100}
+              value={newCouponDiscount}
+              onChange={(e) => setNewCouponDiscount(Number(e.target.value))}
+              placeholder="نسبة الخصم %"
+              className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 tabular-nums"
+            />
+            <input
+              type="text"
+              value={newCouponTitle}
+              onChange={(e) => setNewCouponTitle(e.target.value)}
+              placeholder="وصف العرض (مثلاً خصم المتفوقين)"
+              className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2"
+            />
+            <button
+              type="submit"
+              disabled={savingCoupon}
+              className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#0A192F] text-[#D4AF37] px-4 py-2 font-bold disabled:opacity-50"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>{savingCoupon ? 'جاري الإضافة...' : 'إضافة الكوبون'}</span>
+            </button>
+          </form>
+
+          {promoCoupons.length === 0 ? (
+            <p className="text-slate-400 text-center py-2">لا توجد كوبونات خصم مضافة بعد.</p>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+              {promoCoupons.map((cpn) => (
+                <div
+                  key={cpn.id}
+                  className={`rounded-xl border p-3 flex items-center justify-between gap-2 ${
+                    cpn.active
+                      ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50/40 dark:bg-emerald-950/20'
+                      : 'border-slate-200 dark:border-slate-800 opacity-65'
+                  }`}
+                >
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono font-black text-sm text-[#0A192F] dark:text-[#D4AF37]" dir="ltr">
+                        {cpn.code}
+                      </span>
+                      <span className="font-bold text-emerald-700 dark:text-emerald-300 tabular-nums">
+                        {cpn.discountPercent}% خصم
+                      </span>
+                    </div>
+                    {cpn.title && <p className="text-[11px] text-slate-500 mt-0.5">{cpn.title}</p>}
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void handleTogglePromoCoupon(cpn.id)}
+                      className="px-2 py-1 rounded-lg border border-slate-300 dark:border-slate-700 font-bold"
+                    >
+                      {cpn.active ? 'إيقاف' : 'تفعيل'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDeletePromoCoupon(cpn.id)}
+                      className="p-1.5 rounded-lg text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+                      title="حذف الكوبون"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Collapsible Subscription Packages Manager */}
+      {packagePanelOpen && settings && (
+        <div className="rounded-2xl border border-[#C89B3C]/60 bg-white dark:bg-[#0D1B30] p-5 space-y-4 no-print text-xs">
+          <div className="flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-display font-bold flex items-center gap-2">
+                <Package className="w-4 h-4 text-[#C89B3C]" />
+                <span>إدارة باقات الاشتراك المخفضة للطلاب</span>
+              </h3>
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                تظهر الباقات المفعلة داخل نموذج التحويل الإلكتروني ببوابة الطالب لاختيار الباقة بضغطة واحدة
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setPackagePanelOpen(false)}
+              className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <form onSubmit={handleAddSubscriptionPackage} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5">
+            <input
+              type="text"
+              value={pkgTitle}
+              onChange={(e) => setPkgTitle(e.target.value)}
+              placeholder="اسم الباقة (مثال: باقة 3 شهور)"
+              className="lg:col-span-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2"
+            />
+            <input
+              type="number"
+              min={1}
+              max={12}
+              value={pkgMonths}
+              onChange={(e) => setPkgMonths(Number(e.target.value))}
+              placeholder="عدد الشهور"
+              className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 tabular-nums"
+            />
+            <input
+              type="number"
+              min={1}
+              value={pkgPrice}
+              onChange={(e) => setPkgPrice(Number(e.target.value))}
+              placeholder="سعر الباقة (ج.م)"
+              className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 tabular-nums"
+            />
+            <input
+              type="number"
+              min={0}
+              value={pkgOriginalPrice}
+              onChange={(e) => setPkgOriginalPrice(Number(e.target.value))}
+              placeholder="قبل الخصم (اختياري)"
+              className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 tabular-nums"
+            />
+            <select
+              value={pkgGrade}
+              onChange={(e) => setPkgGrade(e.target.value)}
+              className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2"
+            >
+              <option value="">كل الصفوف</option>
+              {ALL_GRADES.map((g) => (
+                <option key={g} value={g}>{g}</option>
+              ))}
+            </select>
+            <input
+              type="text"
+              value={pkgFeatures}
+              onChange={(e) => setPkgFeatures(e.target.value)}
+              placeholder="المزايا مفصولة بفاصلة (مثال: مذكرة مجانية، مراجعة شاملة)"
+              className="sm:col-span-2 lg:col-span-5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2"
+            />
+            <button
+              type="submit"
+              disabled={savingPkg}
+              className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#0A192F] text-[#D4AF37] px-4 py-2 font-bold disabled:opacity-50"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>{savingPkg ? 'جاري الحفظ...' : 'إضافة الباقة'}</span>
+            </button>
+          </form>
+
+          {subscriptionPackages.length === 0 ? (
+            <p className="text-slate-400 text-center py-2">لا توجد باقات اشتراك مضافة بعد.</p>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+              {subscriptionPackages.map((pkg) => (
+                <div
+                  key={pkg.id}
+                  className={`rounded-xl border p-3 flex items-start justify-between gap-2 ${
+                    pkg.active
+                      ? 'border-[#C89B3C]/60 bg-amber-50/40 dark:bg-amber-950/15'
+                      : 'border-slate-200 dark:border-slate-800 opacity-65'
+                  }`}
+                >
+                  <div className="space-y-1">
+                    <p className="font-bold text-slate-900 dark:text-white">{pkg.title}</p>
+                    <p className="text-[11px] font-bold text-emerald-700 dark:text-emerald-300 tabular-nums">
+                      {pkg.price} ج.م{' '}
+                      {pkg.originalPrice && pkg.originalPrice > pkg.price ? (
+                        <span className="line-through text-slate-400 mr-1">{pkg.originalPrice} ج.م</span>
+                      ) : null}{' '}
+                      · {pkg.monthsCount} شهر
+                    </p>
+                    {pkg.grade && <p className="text-[11px] text-slate-500">{pkg.grade}</p>}
+                  </div>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => void handleToggleSubscriptionPackage(pkg.id)}
+                      className="px-2 py-1 rounded-lg border border-slate-300 dark:border-slate-700 font-bold"
+                    >
+                      {pkg.active ? 'إيقاف' : 'تفعيل'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteSubscriptionPackage(pkg.id)}
+                      className="p-1.5 rounded-lg text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* TAB 1: PAYMENTS TABLE */}
       {subTab === 'payments' && (
@@ -459,6 +988,32 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
               <option value="partial">سداد جزئي</option>
               <option value="unpaid">لم يتم السداد</option>
             </select>
+            <button
+              type="button"
+              disabled={filtered.length === 0}
+              onClick={() => {
+                downloadCsvUtf8Bom(
+                  `payments_${monthFilter || 'all'}.csv`,
+                  ['الطالب', 'الشهر', 'المطلوب', 'المدفوع', 'المتبقي', 'الحالة', 'التاريخ', 'الوسيلة', 'ملاحظات'],
+                  filtered.map((p) => [
+                    p.studentName,
+                    p.monthKey,
+                    p.requiredAmount,
+                    p.paidAmount,
+                    p.remainingAmount,
+                    p.status === 'paid' ? 'تم السداد' : p.status === 'partial' ? 'سداد جزئي' : 'لم يسدد',
+                    p.paymentDate,
+                    p.method,
+                    p.notes || '',
+                  ])
+                );
+                notify('success', `تم تصدير ${filtered.length} عملية مالية بصيغة CSV.`);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300 px-3 py-2 text-xs font-bold disabled:opacity-50"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>تصدير CSV ({filtered.length})</span>
+            </button>
           </div>
 
           <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1B30] overflow-hidden">
@@ -781,12 +1336,38 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
                 يتم مقارنة جميع الطلاب النشطين بسجل مدفوعات الشهر المحدد مع رابط تذكير واتساب فوري
               </p>
             </div>
-            <input
-              type="month"
-              value={defaulterMonth}
-              onChange={(e) => setDefaulterMonth(e.target.value)}
-              className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-mono"
-            />
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="month"
+                value={defaulterMonth}
+                onChange={(e) => setDefaulterMonth(e.target.value)}
+                className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-mono"
+              />
+              <button
+                type="button"
+                disabled={defaultersList.length === 0}
+                onClick={() => {
+                  downloadCsvUtf8Bom(
+                    `defaulters_${defaulterMonth}.csv`,
+                    ['الطالب', 'الصف', 'هاتف ولي الأمر', 'المقرر', 'المدفوع', 'المتبقي', 'الحالة'],
+                    defaultersList.map((d) => [
+                      d.student.fullName,
+                      d.student.grade,
+                      d.student.parentPhone || '',
+                      d.expected,
+                      d.paid,
+                      d.balanceDue,
+                      d.statusLabel,
+                    ])
+                  );
+                  notify('success', `تم تصدير قائمة المتأخرين لشهر ${defaulterMonth} (${defaultersList.length} طالب).`);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50/70 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200 px-3 py-2 text-xs font-bold disabled:opacity-50"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>تصدير CSV ({defaultersList.length})</span>
+              </button>
+            </div>
           </div>
 
           {defaultersList.length === 0 ? (
@@ -882,6 +1463,70 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
               onChange={(e) => setMonthFilter(e.target.value)}
               className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-mono no-print"
             />
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {/* Expense Categories Distribution */}
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-3 bg-slate-50/60 dark:bg-slate-900/40">
+              <div className="flex items-center justify-between text-xs">
+                <h4 className="font-black text-[#0A192F] dark:text-white">توزيع المصروفات حسب الفئة</h4>
+                <span className="font-bold text-red-600 tabular-nums">{totalExpensesAmt.toLocaleString('ar-EG')} ج.م</span>
+              </div>
+              <div className="space-y-2">
+                {expenseByCategory.map((row) => (
+                  <div key={row.category} className="space-y-1 text-xs">
+                    <div className="flex items-center justify-between">
+                      <span className="font-bold text-slate-700 dark:text-slate-300">{row.category}</span>
+                      <span className="tabular-nums font-bold text-slate-600 dark:text-slate-400">
+                        {row.amount.toLocaleString('ar-EG')} ج.م ({row.pct}%)
+                      </span>
+                    </div>
+                    <div className="h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                      <div
+                        className="h-full bg-[#C89B3C] transition-all"
+                        style={{ width: `${row.pct}%` }}
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* Per-Group Revenue & Net Income Contribution */}
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-3 bg-slate-50/60 dark:bg-slate-900/40">
+              <div className="flex items-center justify-between text-xs">
+                <h4 className="font-black text-[#0A192F] dark:text-white">صافي الدخل التقديري لكل مجموعة</h4>
+                <span className={`font-black tabular-nums ${netProfit >= 0 ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-600'}`}>
+                  الصافي الكلي: {netProfit.toLocaleString('ar-EG')} ج.م
+                </span>
+              </div>
+              {groupNetBreakdown.length === 0 ? (
+                <p className="text-xs text-slate-400 py-4 text-center">لا توجد مجموعات نشطة لعرض مساهمتها.</p>
+              ) : (
+                <div className="space-y-2 max-h-52 overflow-y-auto">
+                  {groupNetBreakdown.map((item) => (
+                    <div
+                      key={item.group.id}
+                      className="p-2.5 rounded-xl bg-white dark:bg-[#0D1B30] border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <p className="font-black text-[#0A192F] dark:text-white truncate">{item.group.name}</p>
+                        <p className="text-[11px] text-slate-500">
+                          {item.studentCount} طالب · تحصيل {item.collected.toLocaleString('ar-EG')} ج.م · نصيب مصروفات {item.expenseShare.toLocaleString('ar-EG')} ج.م
+                        </p>
+                      </div>
+                      <span
+                        className={`shrink-0 font-black tabular-nums ${
+                          item.net >= 0 ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-600'
+                        }`}
+                      >
+                        {item.net >= 0 ? '+' : ''}{item.net.toLocaleString('ar-EG')} ج.م
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
 
           {filteredExpenses.length === 0 ? (
@@ -1077,6 +1722,7 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
                           <th className="py-2.5 px-3">الصف</th>
                           <th className="py-2.5 px-3">استلام المذكرة</th>
                           <th className="py-2.5 px-3">سداد الثمن ({activeBooklet.unitPrice} ج.م)</th>
+                          <th className="py-2.5 px-3">إيصال QR</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -1142,6 +1788,20 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
                                 >
                                   {existing?.paid ? 'مدفوعة ✓' : 'غير مدفوعة'}
                                 </button>
+                              </td>
+                              <td className="py-2.5 px-3">
+                                {existing && (existing.delivered || existing.paid) ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => setReceiptBookletDist(existing)}
+                                    className="inline-flex items-center gap-1 rounded-lg border border-[#C89B3C]/60 bg-amber-50/60 dark:bg-amber-950/20 px-2.5 py-1 font-bold text-[#0A192F] dark:text-[#FDE68A] whitespace-nowrap"
+                                  >
+                                    <QrCode className="w-3.5 h-3.5" />
+                                    <span>إيصال</span>
+                                  </button>
+                                ) : (
+                                  <span className="text-slate-400">—</span>
+                                )}
                               </td>
                             </tr>
                           );
@@ -1376,73 +2036,239 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
         </div>
       )}
 
-      {/* Official Printable Receipt Modal */}
-      {receiptPayment && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-sm p-4">
-          <div className="w-full max-w-md rounded-2xl border-2 border-[#0A192F] bg-white text-slate-900 p-6 space-y-4">
-            <div className="flex items-center justify-between border-b-2 border-[#C89B3C] pb-3">
-              <div>
-                <p className="text-xs font-bold text-[#C89B3C]">إيصال سداد رسمي</p>
-                <h3 className="text-base font-display font-bold text-[#0A192F]">
-                  منصة الأستاذ 𝓜𝓡. 𝒜𝒽𝓂𝑒𝒹 𝒜𝒷𝑜𝑜
-                </h3>
-              </div>
-              <span className="text-xs font-mono text-slate-500">{receiptPayment.id.slice(0, 10)}</span>
-            </div>
-
-            <div className="space-y-2 text-xs">
-              <div className="flex justify-between">
-                <span className="text-slate-500">اسم الطالب:</span>
-                <span className="font-bold">{receiptPayment.studentName}</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-slate-500">الشهر المستحق:</span>
-                <span className="font-mono font-bold">{receiptPayment.monthKey}</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-slate-500">تاريخ التحصيل:</span>
-                <span className="font-mono">{receiptPayment.paymentDate}</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-slate-500">طريقة السداد:</span>
-                <span>{receiptPayment.method}</span>
-              </div>
-              {receiptPayment.receiptCode && (
-                <div className="flex justify-between">
-                  <span className="text-slate-500">رقم الإيصال المرجعي:</span>
-                  <span className="font-mono font-bold text-[#0A192F]">{receiptPayment.receiptCode}</span>
+      {/* Official Printable & QR-Verified Receipt Modal */}
+      {receiptPayment && (() => {
+        const payStu = students.find((s) => s.id === receiptPayment.studentId);
+        const recCode = receiptPayment.receiptCode || `PAY-${receiptPayment.id.slice(-8).toUpperCase()}`;
+        const qrPayload = `${getShareableAppOrigin()}/?receipt=${encodeURIComponent(recCode)}&amt=${receiptPayment.paidAmount}`;
+        const waMsg = `إيصال سداد رسمي من منصة الأستاذ ${currentUserName}\nرقم الإيصال: ${recCode}\nالطالب: ${receiptPayment.studentName}\nالشهر: ${receiptPayment.monthKey}\nالمدفوع: ${receiptPayment.paidAmount} ج.م\nالمتبقي: ${receiptPayment.remainingAmount} ج.م\nالطريقة: ${receiptPayment.method}\nالتاريخ: ${receiptPayment.paymentDate}`;
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 backdrop-blur-sm p-4 overflow-y-auto">
+            <div className="w-full max-w-md rounded-2xl bg-white dark:bg-[#0D1B30] border border-slate-200 dark:border-slate-800 p-4 space-y-3 shadow-2xl">
+              <div
+                ref={receiptCanvasRef}
+                dir="rtl"
+                className="rounded-2xl border-2 border-[#0A192F] bg-white text-slate-900 p-5 space-y-4"
+              >
+                <div className="flex items-center justify-between border-b-2 border-[#C89B3C] pb-3">
+                  <div>
+                    <p className="text-[11px] font-bold text-[#C89B3C]">إيصال سداد رسمي موثق</p>
+                    <h3 className="text-base font-display font-bold text-[#0A192F]">
+                      منصة الأستاذ {currentUserName}
+                    </h3>
+                  </div>
+                  <div className="text-left">
+                    <span className="block text-[10px] text-slate-400">كود التحقق</span>
+                    <span className="text-xs font-mono font-bold text-[#0A192F]">{recCode}</span>
+                  </div>
                 </div>
-              )}
-              <div className="pt-2 border-t border-slate-200 flex justify-between text-sm font-bold">
-                <span>المبلغ المدفوع:</span>
-                <span className="text-emerald-700 tabular-nums">{receiptPayment.paidAmount} ج.م</span>
-              </div>
-              <div className="flex justify-between text-xs">
-                <span>المتبقي:</span>
-                <span className="font-bold tabular-nums">{receiptPayment.remainingAmount} ج.م</span>
-              </div>
-            </div>
 
-            <div className="pt-3 border-t border-slate-200 flex items-center justify-between gap-2 no-print">
-              <button
-                type="button"
-                onClick={() => window.print()}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-[#0A192F] text-white px-4 py-2 text-xs font-bold"
-              >
-                <Printer className="w-4 h-4 text-[#D4AF37]" />
-                <span>طباعة الإيصال</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setReceiptPayment(null)}
-                className="rounded-xl border border-slate-300 px-4 py-2 text-xs font-semibold"
-              >
-                إغلاق
-              </button>
+                <div className="space-y-2 text-xs">
+                  <div className="flex justify-between">
+                    <span className="text-slate-500">اسم الطالب:</span>
+                    <span className="font-bold">{receiptPayment.studentName}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-500">الشهر المستحق:</span>
+                    <span className="font-mono font-bold">{receiptPayment.monthKey}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-500">تاريخ التحصيل:</span>
+                    <span className="font-mono">{receiptPayment.paymentDate}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-500">طريقة السداد:</span>
+                    <span>{receiptPayment.method}</span>
+                  </div>
+                  <div className="pt-2 border-t border-slate-200 flex justify-between text-sm font-bold">
+                    <span>المبلغ المدفوع:</span>
+                    <span className="text-emerald-700 tabular-nums">{receiptPayment.paidAmount} ج.م</span>
+                  </div>
+                  <div className="flex justify-between text-xs">
+                    <span>المتبقي:</span>
+                    <span className="font-bold tabular-nums">{receiptPayment.remainingAmount} ج.م</span>
+                  </div>
+                </div>
+
+                <div className="pt-3 border-t border-dashed border-slate-300 flex items-center justify-between gap-3">
+                  <div className="space-y-1 text-[11px] text-slate-600">
+                    <p className="font-bold text-[#0A192F]">ختم التوثيق الإلكتروني</p>
+                    <p>امسح الرمز للتحقق من صحة الإيصال</p>
+                    <p className="text-emerald-700 font-bold">✓ مسجل ومعتمد بالمنصة</p>
+                  </div>
+                  <div className="p-1.5 rounded-xl border border-slate-200 bg-white shrink-0">
+                    <QrCodeSvg value={qrPayload} size={74} />
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 no-print">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={downloadingReceipt}
+                    onClick={async () => {
+                      if (!receiptCanvasRef.current) return;
+                      setDownloadingReceipt(true);
+                      try {
+                        const url = await toPng(receiptCanvasRef.current, { pixelRatio: 2, cacheBust: true });
+                        const a = document.createElement('a');
+                        a.href = url;
+                        a.download = `إيصال_${recCode}.png`;
+                        a.click();
+                        notify('success', 'تم تحميل صورة الإيصال الموثق!');
+                      } catch {
+                        notify('error', 'تعذر تنزيل الصورة.');
+                      } finally {
+                        setDownloadingReceipt(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 text-white px-3 py-2 text-xs font-bold whitespace-nowrap"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>{downloadingReceipt ? 'جارٍ...' : 'PNG'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => window.print()}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#0A192F] text-[#D4AF37] px-3 py-2 text-xs font-bold whitespace-nowrap"
+                  >
+                    <Printer className="w-3.5 h-3.5" />
+                    <span>طباعة</span>
+                  </button>
+                  {payStu?.parentPhone && (
+                    <a
+                      href={buildWhatsAppUrl(payStu.parentPhone, waMsg)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-600 text-emerald-700 dark:text-emerald-300 px-3 py-2 text-xs font-bold whitespace-nowrap"
+                    >
+                      <MessageCircle className="w-3.5 h-3.5" />
+                      <span>واتساب</span>
+                    </a>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setReceiptPayment(null)}
+                  className="rounded-xl border border-slate-300 dark:border-slate-700 px-3 py-2 text-xs font-semibold"
+                >
+                  إغلاق
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
+
+      {/* Official QR-Verified Booklet Delivery Receipt Modal */}
+      {receiptBookletDist && (() => {
+        const bkStu = students.find((s) => s.id === receiptBookletDist.studentId);
+        const recCode = `BKL-${receiptBookletDist.id.slice(-8).toUpperCase()}`;
+        const qrPayload = `${getShareableAppOrigin()}/?booklet=${encodeURIComponent(recCode)}&stu=${encodeURIComponent(receiptBookletDist.studentId)}`;
+        const waMsg = `إيصال تسليم مذكرة موثق من منصة الأستاذ ${currentUserName}\nرقم الإيصال: ${recCode}\nالطالب: ${receiptBookletDist.studentName}\nالمذكرة: ${receiptBookletDist.bookletTitle}\nالحالة: ${receiptBookletDist.paid ? 'مدفوعة' : 'مستلمة (آجل)'}\nالتاريخ: ${receiptBookletDist.deliveredAt || receiptBookletDist.createdAt.slice(0, 10)}`;
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 backdrop-blur-sm p-4 overflow-y-auto">
+            <div className="w-full max-w-md rounded-2xl bg-white dark:bg-[#0D1B30] border border-slate-200 dark:border-slate-800 p-4 space-y-3 shadow-2xl">
+              <div
+                ref={receiptCanvasRef}
+                dir="rtl"
+                className="rounded-2xl border-2 border-[#0A192F] bg-white text-slate-900 p-5 space-y-4"
+              >
+                <div className="flex items-center justify-between border-b-2 border-[#C89B3C] pb-3">
+                  <div>
+                    <p className="text-[11px] font-bold text-[#C89B3C]">إيصال استلام مذكرة موثق بـ QR</p>
+                    <h3 className="text-base font-display font-bold text-[#0A192F]">
+                      منصة الأستاذ {currentUserName}
+                    </h3>
+                  </div>
+                  <span className="text-xs font-mono font-bold text-[#0A192F]">{recCode}</span>
+                </div>
+                <div className="space-y-2 text-xs">
+                  <div className="flex justify-between">
+                    <span className="text-slate-500">اسم الطالب:</span>
+                    <span className="font-bold">{receiptBookletDist.studentName}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-500">اسم المذكرة:</span>
+                    <span className="font-bold">{receiptBookletDist.bookletTitle}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-500">تاريخ التسليم:</span>
+                    <span className="font-mono">{receiptBookletDist.deliveredAt || receiptBookletDist.createdAt.slice(0, 10)}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-500">حالة الدفع:</span>
+                    <span className={receiptBookletDist.paid ? 'font-bold text-emerald-700' : 'font-bold text-amber-700'}>
+                      {receiptBookletDist.paid ? `مدفوعة (${receiptBookletDist.price || 0} ج.م)` : 'غير مدفوعة بعد'}
+                    </span>
+                  </div>
+                </div>
+                <div className="pt-3 border-t border-dashed border-slate-300 flex items-center justify-between gap-3">
+                  <div className="space-y-1 text-[11px] text-slate-600">
+                    <p className="font-bold text-[#0A192F] flex items-center gap-1">
+                      <QrCode className="w-3.5 h-3.5 text-[#C89B3C]" />
+                      <span>إثبات استلام رسمي</span>
+                    </p>
+                    <p>يمنع تكرار الصرف إلا بمراجعة الكود</p>
+                  </div>
+                  <div className="p-1.5 rounded-xl border border-slate-200 bg-white shrink-0">
+                    <QrCodeSvg value={qrPayload} size={74} />
+                  </div>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 no-print">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={downloadingReceipt}
+                    onClick={async () => {
+                      if (!receiptCanvasRef.current) return;
+                      setDownloadingReceipt(true);
+                      try {
+                        const url = await toPng(receiptCanvasRef.current, { pixelRatio: 2, cacheBust: true });
+                        const a = document.createElement('a');
+                        a.href = url;
+                        a.download = `إيصال_مذكرة_${recCode}.png`;
+                        a.click();
+                      } finally {
+                        setDownloadingReceipt(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 text-white px-3 py-2 text-xs font-bold"
+                  >
+                    <Download className="w-3.5 h-3.5" /> PNG
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => window.print()}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#0A192F] text-[#D4AF37] px-3 py-2 text-xs font-bold"
+                  >
+                    <Printer className="w-3.5 h-3.5" /> طباعة
+                  </button>
+                  {bkStu?.parentPhone && (
+                    <a
+                      href={buildWhatsAppUrl(bkStu.parentPhone, waMsg)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-600 text-emerald-700 px-3 py-2 text-xs font-bold"
+                    >
+                      <MessageCircle className="w-3.5 h-3.5" /> واتساب
+                    </a>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setReceiptBookletDist(null)}
+                  className="rounded-xl border border-slate-300 dark:border-slate-700 px-3 py-2 text-xs font-semibold"
+                >
+                  إغلاق
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Per-student Account Statement Modal */}
       {statementStudent && (
@@ -1606,6 +2432,15 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
           </div>
         </div>
       )}
+
+      <SubscriptionRenewalReminderModal
+        open={renewalModalOpen}
+        onClose={() => setRenewalModalOpen(false)}
+        students={students}
+        payments={payments}
+        teacherName={settings?.teacherName}
+        notify={notify}
+      />
     </div>
   );
 };

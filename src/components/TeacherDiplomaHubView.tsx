@@ -7,6 +7,7 @@ import {
   GraduationCap,
   HelpCircle,
   Home,
+  Image as ImageIcon,
   Layers,
   Library,
   MessageCircle,
@@ -77,6 +78,8 @@ import { DiplomaDirectorAdminView } from './diploma/DiplomaDirectorAdminView';
 import { ProtectedVideoPlayer, VideoStudioView } from './VideoStudioView';
 import { LiveWhiteboardViewer, SmartWhiteboardView } from './SmartWhiteboardView';
 import { PlatformUserGuideView } from './PlatformUserGuideView';
+import { PosterStudioView } from './PosterStudioView';
+import type { PosterLaunchPrefill } from '../types/poster';
 import { DEFAULT_PLATFORM_SETTINGS } from '../services/platformService';
 
 interface TeacherDiplomaHubViewProps {
@@ -201,6 +204,7 @@ export const TeacherDiplomaHubView: React.FC<TeacherDiplomaHubViewProps> = ({
   const [mediaSubMode, setMediaSubMode] = useState<'videos' | 'whiteboard'>('videos');
   const [activeWatchVideo, setActiveWatchVideo] = useState<VideoLesson | null>(null);
   const [activeViewBoard, setActiveViewBoard] = useState<SmartWhiteboard | null>(null);
+  const [posterPrefill, setPosterPrefill] = useState<PosterLaunchPrefill | null>(null);
   const [previewAdminMemberId, setPreviewAdminMemberId] = useState<string>(
     () => initialPreviewMemberId || ''
   );
@@ -221,6 +225,7 @@ export const TeacherDiplomaHubView: React.FC<TeacherDiplomaHubViewProps> = ({
       course_workspace: 'course_workspace',
       libraries: 'libraries',
       videos_whiteboard: 'videos_whiteboard',
+      poster_studio: 'poster_studio',
       exams: 'exams',
       tasks: 'tasks',
       community: 'community',
@@ -365,6 +370,11 @@ export const TeacherDiplomaHubView: React.FC<TeacherDiplomaHubViewProps> = ({
     setSection('exams');
   };
 
+  const openInPosterStudio = (prefill: PosterLaunchPrefill) => {
+    setPosterPrefill(prefill);
+    setSection('poster_studio');
+  };
+
   const ctx: DiplomaSharedContext = {
     tracks: effectiveTracks,
     cohorts: effectiveCohorts,
@@ -421,6 +431,7 @@ export const TeacherDiplomaHubView: React.FC<TeacherDiplomaHubViewProps> = ({
     openCourseWorkspace,
     navigateHubSection: setSection,
     launchScopedExam,
+    openInPosterStudio,
   };
 
   const activeDeptId = hasFullDiplomaControl
@@ -474,6 +485,13 @@ export const TeacherDiplomaHubView: React.FC<TeacherDiplomaHubViewProps> = ({
           hasDiplomaPerm(ctx, 'exams') ||
           hasDiplomaPerm(ctx, 'practicum')
         );
+      case 'poster_studio':
+        return (
+          hasDiplomaPerm(ctx, 'sources') ||
+          hasDiplomaPerm(ctx, 'exams') ||
+          hasDiplomaPerm(ctx, 'content_approval') ||
+          hasDiplomaPerm(ctx, 'videos_whiteboard')
+        );
       case 'exams':
         return hasDiplomaPerm(ctx, 'exams');
       case 'tasks':
@@ -525,6 +543,7 @@ export const TeacherDiplomaHubView: React.FC<TeacherDiplomaHubViewProps> = ({
     { id: 'shared_courses', label: 'المقررات والدروس', icon: BookOpen },
     { id: 'course_workspace', label: 'استوديو المقرر', icon: GraduationCap },
     { id: 'videos_whiteboard', label: 'الفيديو والسبورة', icon: Video, feature: 'video_lessons' },
+    { id: 'poster_studio', label: 'استوديو البوسترات', icon: ImageIcon, feature: 'poster_studio' },
     { id: 'tracks_depts', label: 'المسارات والتخصصات', icon: Layers },
     { id: 'competitions', label: 'المسابقات والأوائل', icon: Trophy, feature: 'competitions' },
     { id: 'community', label: 'المجتمع والعملية', icon: MessageCircle, feature: 'community' },
@@ -885,6 +904,23 @@ export const TeacherDiplomaHubView: React.FC<TeacherDiplomaHubViewProps> = ({
           </div>
         );
       })()}
+      {section === 'poster_studio' && (
+        <PosterStudioView
+          libraryItems={[]}
+          exams={[]}
+          diplomaSources={ctx.sources}
+          diplomaExams={ctx.exams}
+          diplomaDepartments={effectiveDepartments}
+          diplomaCourses={effectiveCourses}
+          lockedDepartmentId={activeDeptId}
+          defaultAudience="diploma"
+          settings={platformSettings || DEFAULT_PLATFORM_SETTINGS}
+          prefill={posterPrefill}
+          onClearPrefill={() => setPosterPrefill(null)}
+          onRefresh={onRefresh}
+          notify={notify}
+        />
+      )}
       {section === 'exams' && <DiplomaExamsEngineView ctx={ctx} />}
       {section === 'tasks' && <DiplomaTasksCenterView ctx={ctx} />}
       {section === 'competitions' && <DiplomaCompetitionsView ctx={ctx} />}

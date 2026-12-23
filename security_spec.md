@@ -28,3 +28,12 @@
 
 ## 3. Verification Requirement
 Notice how `LoginScreen.tsx` checks `joinRequests`: let's verify before finalizing rules whether `LoginScreen.tsx` submits `joinRequests` as unauthenticated user or signs in first!
+
+## 4. Smart Educational Library & Content Production Center Collections
+| Collection | Read (`get` / `list`) | Create / Update | Delete |
+|---|---|---|---|
+| `/curriculumNotebooks/{notebookId}` | `isTeacher()` or `isDiplomaMember()` or (`hasUserLink()` && `status == 'approved'`) | `hasAnyTeacherPerm(['library', 'exams', 'settings'])` + `isValidCurriculumNotebook(incoming())` | `isOwnerEmail()` or `hasTeacherPermission('library')` |
+| `/generatedProducts/{productId}` | `isTeacher()` or `isDiplomaMember()` or (`hasUserLink()` && `status == 'approved'` && `sharedWithStudents == true`) | `hasAnyTeacherPerm(['library', 'exams', 'settings'])` + `isValidGeneratedProduct(incoming())` | `isOwnerEmail()` or `hasAnyTeacherPerm(['library', 'exams'])` |
+| `/productionJobs/{jobId}` | `hasAnyTeacherPerm(['library', 'exams', 'settings'])` | `hasAnyTeacherPerm(['library', 'exams', 'settings'])` + `isValidProductionJob(incoming())` | `hasAnyTeacherPerm(['library', 'exams', 'settings'])` |
+| `/classificationPreferences/{prefId}` | `hasAnyTeacherPerm(['library', 'exams', 'settings'])` | `hasAnyTeacherPerm(['library', 'exams', 'settings'])` + `isValidClassificationPreference(incoming())` | `isOwnerEmail()` or `hasTeacherPermission('library')` |
+

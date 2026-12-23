@@ -1,24 +1,36 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   Award,
   CheckCircle2,
   Clock,
   Crown,
+  Download,
+  FileArchive,
   Flame,
   Gift,
+  MessageCircle,
   Plus,
+  Printer,
+  QrCode,
   RefreshCw,
   RotateCcw,
   Search,
+  ShieldCheck,
   ShoppingBag,
   Sparkles,
   Trash2,
   Trophy,
   Users,
+  X,
   XCircle,
 } from 'lucide-react';
+import JSZip from 'jszip';
+import { toPng } from 'html-to-image';
 import { collection, getDocs } from 'firebase/firestore';
 import { db } from '../lib/firebase';
+import { getShareableAppOrigin } from '../lib/clipboard';
+import { buildWhatsAppUrl } from '../lib/whatsapp';
+import { QrCodeSvg } from './QrCodeSvg';
 import type {
   Group,
   GroupLeaderboardEntry,
@@ -40,6 +52,7 @@ import {
   resolveRewardRedemption,
   revokePointReward,
   saveRewardStoreItem,
+  saveVerifiedCertificate,
   syncAllGroupLeaderboards,
 } from '../services/platformService';
 
@@ -109,6 +122,56 @@ const REASON_LABELS: Record<PointRewardReason, string> = {
   custom: 'مكافأة خاصة',
 };
 
+const CERT_PREFIX = 'شهادة تقدير موثقة';
+
+const CERT_TEMPLATES: Array<{ title: string; detail: string; points: number }> = [
+  {
+    title: 'شهادة تفوق علمي وتميز',
+    detail: 'لتفوقه العلمي الملحوظ وحصوله على أعلى الدرجات في الاختبارات',
+    points: 30,
+  },
+  {
+    title: 'وسام الانضباط والالتزام',
+    detail: 'لانتظامه في الحضور المبكر والتزامه بأداء كافة الواجبات',
+    points: 20,
+  },
+  {
+    title: 'بطل التحسن السريع',
+    detail: 'لتقدمه المستمر وإتقانه المهارات العلاجية والتدريبات الذكية',
+    points: 25,
+  },
+  {
+    title: 'نجم الشهر المثالي',
+    detail: 'تقديراً لأخلاقه الرفيعة وتفاعله الإيجابي المتميز داخل الحصص',
+    points: 35,
+  },
+];
+
+interface ParsedCertificate {
+  id: string;
+  studentId: string;
+  studentName: string;
+  grade: string;
+  parentPhone?: string;
+  title: string;
+  detail: string;
+  points: number;
+  issuedAt: string;
+  verifyCode: string;
+}
+
+function parseCertificateFromRewardLabel(label: string): { isCert: boolean; title: string; detail: string } {
+  if (!label || !label.startsWith(CERT_PREFIX)) {
+    return { isCert: false, title: '', detail: '' };
+  }
+  const parts = label.split('|').map((s) => s.trim());
+  return {
+    isCert: true,
+    title: parts[1] || 'شهادة تقدير وتميز',
+    detail: parts[2] || 'تقديراً للتفوق العلمي والالتزام المتميز',
+  };
+}
+
 export const ExcellenceLeaderboardPanel: React.FC<ExcellenceLeaderboardPanelProps> = ({
   mode,
   groups,
@@ -157,7 +220,29 @@ export const ExcellenceLeaderboardPanel: React.FC<ExcellenceLeaderboardPanelProp
   const [quickBusyId, setQuickBusyId] = useState<string | null>(null);
   const [revokingId, setRevokingId] = useState<string | null>(null);
 
+  // Digital QR Certificates & Honor Wall State
+  const [certStudentId, setCertStudentId] = useState<string>('');
+  const [certTitle, setCertTitle] = useState<string>(CERT_TEMPLATES[0].title);
+  const [certDetail, setCertDetail] = useState<string>(CERT_TEMPLATES[0].detail);
+  const [certPoints, setCertPoints] = useState<number>(CERT_TEMPLATES[0].points);
+  const [issuingCert, setIssuingCert] = useState(false);
+  const [previewCert, setPreviewCert] = useState<ParsedCertificate | null>(null);
+  const [downloadingCertPng, setDownloadingCertPng] = useState(false);
+  const certCanvasRef = useRef<HTMLDivElement | null>(null);
+
+  // Batch Top-Students ZIP Export State
+  const [batchGroupId, setBatchGroupId] = useState<string>('all');
+  const [batchTopCount, setBatchTopCount] = useState<3 | 5 | 10>(5);
+  const [batchCertTitle, setBatchCertTitle] = useState<string>('شهادة تفوق وتميز — أوائل المنصة');
+  const [exportingZip, setExportingZip] = useState(false);
+  const [zipProgress, setZipProgress] = useState<{ current: number; total: number } | null>(null);
+  const [batchRenderCert, setBatchRenderCert] = useState<
+    (ParsedCertificate & { rank: number; groupLabel: string }) | null
+  >(null);
+  const batchCertCanvasRef = useRef<HTMLDivElement | null>(null);
+
   const effectiveStudentId = selectedStudentId || activeStudents[0]?.id || '';
+  const effectiveCertStudentId = certStudentId || activeStudents[0]?.id || '';
   const effectiveGroupId = selectedGroupId || activeGroups[0]?.id || '';
 
   const pointsByStudent = useMemo(() => {
@@ -232,6 +317,33 @@ export const ExcellenceLeaderboardPanel: React.FC<ExcellenceLeaderboardPanelProp
       .slice(0, 10);
   }, [mode, activeStudents, pointsByStudent, groups]);
 
+  const batchTopWinners = useMemo(() => {
+    if (mode !== 'teacher') return [];
+    const pool =
+      batchGroupId === 'all'
+        ? activeStudents
+        : activeStudents.filter((s) => s.groupIds.includes(batchGroupId));
+    const selectedGroupName =
+      batchGroupId === 'all'
+        ? 'جميع المجموعات'
+        : groups.find((g) => g.id === batchGroupId)?.name || 'المجموعة';
+    return pool
+      .map((s) => ({
+        student: s,
+        points: pointsByStudent.get(s.id) || 0,
+        groupLabel:
+          batchGroupId === 'all'
+            ? groups
+                .filter((g) => s.groupIds.includes(g.id))
+                .map((g) => g.name)
+                .join(' · ') || s.grade
+            : selectedGroupName,
+      }))
+      .sort((a, b) => b.points - a.points)
+      .slice(0, batchTopCount)
+      .map((row, idx) => ({ ...row, rank: idx + 1 }));
+  }, [mode, activeStudents, batchGroupId, batchTopCount, groups, pointsByStudent]);
+
   const filteredStudentsForSelect = useMemo(() => {
     const q = studentFilter.trim().toLowerCase();
     if (!q) return activeStudents;
@@ -244,6 +356,47 @@ export const ExcellenceLeaderboardPanel: React.FC<ExcellenceLeaderboardPanelProp
     () => [...pointRewards].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 25),
     [pointRewards]
   );
+
+  const issuedCertificates = useMemo<ParsedCertificate[]>(() => {
+    if (mode === 'teacher') {
+      return pointRewards
+        .filter((r) => r.reasonLabel?.startsWith(CERT_PREFIX))
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        .map((r) => {
+          const parsed = parseCertificateFromRewardLabel(r.reasonLabel);
+          const stu = students.find((s) => s.id === r.studentId);
+          return {
+            id: r.id,
+            studentId: r.studentId,
+            studentName: r.studentName || stu?.fullName || 'طالب متميز',
+            grade: stu?.grade || r.groupName || '',
+            parentPhone: stu?.parentPhone,
+            title: parsed.title,
+            detail: parsed.detail,
+            points: r.points,
+            issuedAt: r.createdAt.slice(0, 10),
+            verifyCode: r.id.slice(-8).toUpperCase(),
+          };
+        });
+    }
+    return studentRecentRewards
+      .filter((r) => r.reasonLabel?.startsWith(CERT_PREFIX))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .map((r) => {
+        const parsed = parseCertificateFromRewardLabel(r.reasonLabel);
+        return {
+          id: r.id,
+          studentId,
+          studentName: studentName || 'طالب متميز',
+          grade: '',
+          title: parsed.title,
+          detail: parsed.detail,
+          points: r.points,
+          issuedAt: r.createdAt.slice(0, 10),
+          verifyCode: r.id.slice(-8).toUpperCase(),
+        };
+      });
+  }, [mode, pointRewards, students, studentRecentRewards, studentId, studentName]);
 
   const runFreshLeaderboardSync = async () => {
     const [achSnap, rewSnap] = await Promise.all([
@@ -373,6 +526,172 @@ export const ExcellenceLeaderboardPanel: React.FC<ExcellenceLeaderboardPanelProp
       notify?.('error', 'تعذر سحب المكافأة.');
     } finally {
       setRevokingId(null);
+    }
+  };
+
+  const handleIssueCertificate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const stu = activeStudents.find((s) => s.id === effectiveCertStudentId);
+    if (!stu) {
+      notify?.('error', 'يرجى اختيار الطالب المراد تكريمه.');
+      return;
+    }
+    if (!certTitle.trim()) {
+      notify?.('error', 'يرجى إدخال عنوان الشهادة.');
+      return;
+    }
+    setIssuingCert(true);
+    try {
+      const primaryGroup = groups.find((g) => stu.groupIds.includes(g.id));
+      const cleanTitle = certTitle.trim().replace(/\|/g, '—');
+      const cleanDetail = (certDetail.trim() || 'تقديراً لتفوقه العلمي والتزامه').replace(/\|/g, '—');
+      const composedLabel = `${CERT_PREFIX} | ${cleanTitle} | ${cleanDetail}`;
+      const res = await grantExcellencePoints({
+        studentId: stu.id,
+        studentName: stu.fullName,
+        groupId: primaryGroup?.id,
+        groupName: primaryGroup?.name,
+        points: Math.max(5, Number(certPoints) || 25),
+        reason: 'custom',
+        reasonLabel: composedLabel,
+        sourceId: `cert_${makeId('qr')}`,
+        notes: 'شهادة تقدير رقمية موثقة برمز QR',
+      });
+      await runFreshLeaderboardSync();
+      void saveVerifiedCertificate({
+        certCode: res.reward.id,
+        studentName: stu.fullName,
+        category: 'center',
+        title: cleanTitle,
+        departmentOrGrade: stu.grade,
+        scoreSummary: `+${res.reward.points} نقطة تميز`,
+        issuedDate: res.reward.createdAt.slice(0, 10),
+        issuedBy: '𝓜𝓡. 𝒜𝒽𝓂𝑒𝒹 𝒜𝒷𝑜𝑜',
+        createdAt: res.reward.createdAt,
+      }).catch(() => {});
+      setPreviewCert({
+        id: res.reward.id,
+        studentId: stu.id,
+        studentName: stu.fullName,
+        grade: stu.grade,
+        parentPhone: stu.parentPhone,
+        title: cleanTitle,
+        detail: cleanDetail,
+        points: res.reward.points,
+        issuedAt: res.reward.createdAt.slice(0, 10),
+        verifyCode: res.reward.id,
+      });
+      notify?.('success', `تم إصدار شهادة "${cleanTitle}" للطالب ${stu.fullName} وحفظها بحائط الشرف.`);
+      await onRefresh?.();
+    } catch {
+      notify?.('error', 'تعذر إصدار الشهادة الرقمية.');
+    } finally {
+      setIssuingCert(false);
+    }
+  };
+
+  const handleDownloadCertificatePng = async () => {
+    if (!certCanvasRef.current || !previewCert) return;
+    setDownloadingCertPng(true);
+    try {
+      const dataUrl = await toPng(certCanvasRef.current, { pixelRatio: 2, cacheBust: true });
+      const a = document.createElement('a');
+      a.href = dataUrl;
+      a.download = `شهادة_${previewCert.studentName.replace(/\s+/g, '_')}.png`;
+      a.click();
+      notify?.('success', 'تم تحميل الشهادة بصيغة صورة عالية الجودة!');
+    } catch {
+      notify?.('error', 'تعذر تحميل صورة الشهادة.');
+    } finally {
+      setDownloadingCertPng(false);
+    }
+  };
+
+  const handleExportBatchCertificatesZip = async () => {
+    if (batchTopWinners.length === 0) {
+      notify?.('error', 'لا يوجد طلاب في النطاق المختار لإصدار الشهادات.');
+      return;
+    }
+    setExportingZip(true);
+    setZipProgress({ current: 0, total: batchTopWinners.length });
+    try {
+      const zip = new JSZip();
+      const issuedDate = new Date().toISOString().slice(0, 10);
+      const createdAt = new Date().toISOString();
+      const titleText = batchCertTitle.trim() || 'شهادة تفوق وتميز — أوائل المنصة';
+
+      for (let i = 0; i < batchTopWinners.length; i++) {
+        const winner = batchTopWinners[i];
+        setZipProgress({ current: i + 1, total: batchTopWinners.length });
+        const certCode = makeId('cert');
+        const certPayload: ParsedCertificate & { rank: number; groupLabel: string } = {
+          id: certCode,
+          studentId: winner.student.id,
+          studentName: winner.student.fullName,
+          grade: winner.student.grade,
+          parentPhone: winner.student.parentPhone,
+          title: titleText,
+          detail: `لحصوله على المركز #${winner.rank} بين الأوائل (${winner.groupLabel}) برصيد ${winner.points} نقطة تميز`,
+          points: winner.points,
+          issuedAt: issuedDate,
+          verifyCode: certCode.slice(-8).toUpperCase(),
+          rank: winner.rank,
+          groupLabel: winner.groupLabel,
+        };
+
+        void saveVerifiedCertificate({
+          certCode,
+          studentName: winner.student.fullName,
+          category: 'center',
+          title: titleText,
+          departmentOrGrade: `${winner.student.grade} — المركز #${winner.rank}`,
+          scoreSummary: `${winner.points} نقطة تميز`,
+          issuedDate,
+          issuedBy: '𝓜𝓡. 𝒜𝒽𝓂𝑒𝒹 𝒜𝒷𝑜𝑜',
+          createdAt,
+        }).catch(() => {});
+
+        setBatchRenderCert(certPayload);
+        await new Promise((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 75)))
+        );
+
+        if (batchCertCanvasRef.current) {
+          const dataUrl = await toPng(batchCertCanvasRef.current, { pixelRatio: 2, cacheBust: true });
+          const base64 = dataUrl.split(',')[1];
+          if (base64) {
+            const safeName = winner.student.fullName.replace(/[\\/:*?"<>|\s]+/g, '_');
+            zip.file(`${String(winner.rank).padStart(2, '0')}_${safeName}.png`, base64, {
+              base64: true,
+            });
+          }
+        }
+      }
+
+      const groupSlug =
+        batchGroupId === 'all'
+          ? 'جميع_المجموعات'
+          : (groups.find((g) => g.id === batchGroupId)?.name || 'المجموعة').replace(
+              /[\\/:*?"<>|\s]+/g,
+              '_'
+            );
+      const blob = await zip.generateAsync({ type: 'blob' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `شهادات_الأوائل_${groupSlug}_Top${batchTopWinners.length}.zip`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 3000);
+      notify?.(
+        'success',
+        `تم تجهيز وتنزيل ملف ZIP يضم ${batchTopWinners.length} شهادة موثقة بـ QR بنجاح!`
+      );
+    } catch {
+      notify?.('error', 'حدث خطأ أثناء تصدير حزمة الشهادات المضغوطة.');
+    } finally {
+      setBatchRenderCert(null);
+      setZipProgress(null);
+      setExportingZip(false);
     }
   };
 
@@ -634,35 +953,75 @@ export const ExcellenceLeaderboardPanel: React.FC<ExcellenceLeaderboardPanelProp
         )}
       </div>
 
-      {/* Student Mode: Personal Teacher-Granted Rewards History */}
+      {/* Student Mode: Personal Teacher-Granted Rewards History + Verified QR Certificates */}
       {mode === 'student' && (
-        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1B30] p-6 space-y-4">
-          <h3 className="text-base font-display font-bold flex items-center gap-2">
-            <Gift className="w-4 h-4 text-[#C89B3C]" />
-            <span>سجل مكافآت نقاط التميز من الأستاذ ({studentRecentRewards.length})</span>
-          </h3>
-          {studentRecentRewards.length === 0 ? (
-            <p className="text-xs text-slate-400">
-              احرص على الحضور المبكر للحصص وتحقيق الدرجات الكاملة في الامتحانات والواجبات لتحصل على نقاط تميز إضافية ترفع ترتيب مجموعتك!
-            </p>
-          ) : (
-            <div className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
-              {studentRecentRewards.map((rw) => (
-                <div key={rw.id} className="py-3 flex items-center justify-between gap-3">
-                  <div>
-                    <p className="font-bold text-slate-900 dark:text-white">{rw.reasonLabel}</p>
-                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                      {REASON_LABELS[rw.reason] || 'مكافأة'} ·{' '}
-                      <span className="font-mono">{rw.createdAt.slice(0, 10)}</span>
-                    </p>
+        <div className="space-y-6">
+          {issuedCertificates.length > 0 && (
+            <div className="rounded-2xl border border-[#C89B3C]/50 bg-gradient-to-br from-[#0A192F]/[0.03] to-[#C89B3C]/[0.08] dark:from-[#0D1B30] dark:to-[#13294B]/80 p-6 space-y-4">
+              <h3 className="text-base font-display font-bold flex items-center gap-2 text-[#0A192F] dark:text-[#D4AF37]">
+                <ShieldCheck className="w-5 h-5 text-[#C89B3C]" />
+                <span>شهادات التقدير الموثقة بـ QR ({issuedCertificates.length})</span>
+              </h3>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {issuedCertificates.map((cert) => (
+                  <div
+                    key={cert.id}
+                    className="p-4 rounded-xl border border-[#C89B3C]/40 bg-white dark:bg-[#0D1B30] flex items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0">
+                      <p className="font-black text-sm text-[#0A192F] dark:text-white truncate">{cert.title}</p>
+                      <p className="text-[11px] text-slate-500 mt-0.5 line-clamp-1">{cert.detail}</p>
+                      <p className="text-[10px] font-mono text-[#C89B3C] mt-1">
+                        كود التحقق: {cert.verifyCode} · {cert.issuedAt}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setPreviewCert(cert)}
+                      className="shrink-0 px-3 py-2 rounded-xl bg-[#0A192F] text-[#D4AF37] text-xs font-black inline-flex items-center gap-1.5"
+                    >
+                      <QrCode className="w-3.5 h-3.5" />
+                      <span>عرض وتحميل</span>
+                    </button>
                   </div>
-                  <span className="font-display font-bold text-sm text-emerald-700 dark:text-emerald-400 tabular-nums shrink-0">
-                    +{rw.points} نقطة
-                  </span>
-                </div>
-              ))}
+                ))}
+              </div>
             </div>
           )}
+
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1B30] p-6 space-y-4">
+            <h3 className="text-base font-display font-bold flex items-center gap-2">
+              <Gift className="w-4 h-4 text-[#C89B3C]" />
+              <span>سجل مكافآت نقاط التميز من الأستاذ ({studentRecentRewards.length})</span>
+            </h3>
+            {studentRecentRewards.length === 0 ? (
+              <p className="text-xs text-slate-400">
+                احرص على الحضور المبكر للحصص وتحقيق الدرجات الكاملة في الامتحانات والواجبات لتحصل على نقاط تميز إضافية ترفع ترتيب مجموعتك!
+              </p>
+            ) : (
+              <div className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
+                {studentRecentRewards.map((rw) => {
+                  const certParsed = parseCertificateFromRewardLabel(rw.reasonLabel);
+                  return (
+                    <div key={rw.id} className="py-3 flex items-center justify-between gap-3">
+                      <div>
+                        <p className="font-bold text-slate-900 dark:text-white">
+                          {certParsed.isCert ? `${certParsed.title} — ${certParsed.detail}` : rw.reasonLabel}
+                        </p>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                          {certParsed.isCert ? 'شهادة تقدير موثقة' : REASON_LABELS[rw.reason] || 'مكافأة'} ·{' '}
+                          <span className="font-mono">{rw.createdAt.slice(0, 10)}</span>
+                        </p>
+                      </div>
+                      <span className="font-display font-bold text-sm text-emerald-700 dark:text-emerald-400 tabular-nums shrink-0">
+                        +{rw.points} نقطة
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -1259,6 +1618,445 @@ export const ExcellenceLeaderboardPanel: React.FC<ExcellenceLeaderboardPanelProp
           </div>
         )}
       </div>
+
+      {/* Digital QR Certificates Studio & Honor Wall (Teacher Mode) */}
+      {mode === 'teacher' && (
+        <div className="rounded-2xl border border-[#C89B3C]/50 bg-white dark:bg-[#0D1B30] p-6 space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="text-base font-display font-bold flex items-center gap-2 text-[#0A192F] dark:text-white">
+                <ShieldCheck className="w-5 h-5 text-[#C89B3C]" />
+                <span>منصة شهادات التقدير الرقمية الموثقة بـ QR وحائط الشرف</span>
+              </h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                أصدر شهادات تقدير رسمية بكود تحقق QR تُحفظ في ملف الطالب وتظهر في بوابته، مع إمكانية تنزيلها PNG أو إرسالها لولي الأمر
+              </p>
+            </div>
+            <span className="px-3 py-1.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-[#C89B3C]/40 text-xs font-black text-[#C89B3C] tabular-nums">
+              الشهادات الصادرة: {issuedCertificates.length}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            <form
+              onSubmit={handleIssueCertificate}
+              className="lg:col-span-5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-900/40 p-4 space-y-3 text-xs"
+            >
+              <h4 className="font-black text-[#0A192F] dark:text-[#D4AF37]">إصدار شهادة تقدير جديدة</h4>
+
+              <div>
+                <label className="block font-bold mb-1">اختر الطالب المكرم</label>
+                <select
+                  value={effectiveCertStudentId}
+                  onChange={(e) => setCertStudentId(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold"
+                >
+                  {activeStudents.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.fullName} — {s.grade}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block font-bold mb-1.5">قوالب سريعة</label>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {CERT_TEMPLATES.map((tpl) => (
+                    <button
+                      key={tpl.title}
+                      type="button"
+                      onClick={() => {
+                        setCertTitle(tpl.title);
+                        setCertDetail(tpl.detail);
+                        setCertPoints(tpl.points);
+                      }}
+                      className={`px-2.5 py-2 rounded-lg border text-right font-bold transition-colors ${
+                        certTitle === tpl.title
+                          ? 'border-[#C89B3C] bg-amber-50 dark:bg-amber-950/30 text-[#0A192F] dark:text-[#D4AF37]'
+                          : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900'
+                      }`}
+                    >
+                      <span className="block truncate">{tpl.title}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-bold mb-1">عنوان الشهادة *</label>
+                <input
+                  type="text"
+                  required
+                  value={certTitle}
+                  onChange={(e) => setCertTitle(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold"
+                />
+              </div>
+
+              <div>
+                <label className="block font-bold mb-1">سبب التكريم ونص الشهادة</label>
+                <textarea
+                  rows={2}
+                  value={certDetail}
+                  onChange={(e) => setCertDetail(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                />
+              </div>
+
+              <div>
+                <label className="block font-bold mb-1">نقاط التميز المرفقة بالشهادة</label>
+                <input
+                  type="number"
+                  min={5}
+                  max={200}
+                  value={certPoints}
+                  onChange={(e) => setCertPoints(Number(e.target.value))}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold tabular-nums"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={issuingCert || !effectiveCertStudentId}
+                className="w-full py-2.5 rounded-xl bg-[#0A192F] text-[#D4AF37] font-black inline-flex items-center justify-center gap-2 disabled:opacity-50"
+              >
+                <QrCode className="w-4 h-4" />
+                <span>{issuingCert ? 'جارٍ إصدار الشهادة...' : 'إصدار وحفظ الشهادة الموثقة'}</span>
+              </button>
+            </form>
+
+            {/* Honor Wall List */}
+            <div className="lg:col-span-7 space-y-3">
+              <h4 className="text-xs font-black text-[#0A192F] dark:text-white flex items-center gap-1.5">
+                <Crown className="w-4 h-4 text-[#C89B3C]" />
+                <span>حائط الشرف والشهادات الموثقة الصادرة</span>
+              </h4>
+              {issuedCertificates.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-slate-200 dark:border-slate-700 p-8 text-center text-xs text-slate-400">
+                  لم تصدر شهادات QR موثقة بعد — اختر طالباً متميزاً وأصدر له شهادته الأولى لتظهر هنا وفي بوابته!
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 max-h-80 overflow-y-auto">
+                  {issuedCertificates.map((cert) => (
+                    <div
+                      key={cert.id}
+                      className="p-3.5 rounded-xl border border-[#C89B3C]/35 bg-gradient-to-br from-amber-50/40 to-white dark:from-slate-900 dark:to-[#0D1B30] flex flex-col justify-between gap-2.5 text-xs"
+                    >
+                      <div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-black text-[#0A192F] dark:text-white truncate">{cert.studentName}</span>
+                          <span className="text-[10px] font-black text-emerald-700 dark:text-emerald-400 tabular-nums shrink-0">
+                            +{cert.points} نقطة
+                          </span>
+                        </div>
+                        <p className="font-bold text-[#C89B3C] mt-0.5 truncate">{cert.title}</p>
+                        <p className="text-[11px] text-slate-500 mt-0.5 line-clamp-2">{cert.detail}</p>
+                        <p className="text-[10px] font-mono text-slate-400 mt-1">
+                          QR: {cert.verifyCode} · {cert.issuedAt}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setPreviewCert(cert)}
+                        className="w-full py-1.5 rounded-lg bg-[#0A192F] text-[#D4AF37] font-black text-[11px] inline-flex items-center justify-center gap-1.5"
+                      >
+                        <QrCode className="w-3.5 h-3.5" />
+                        <span>معاينة وتحميل الشهادة</span>
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Batch Top-Students ZIP Export Box */}
+          <div className="pt-5 border-t border-slate-200 dark:border-slate-800 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h4 className="text-sm font-display font-bold text-[#0A192F] dark:text-[#D4AF37] flex items-center gap-2">
+                  <FileArchive className="w-4 h-4 text-[#C89B3C]" />
+                  <span>تصدير شهادات الأوائل الجماعية (ZIP)</span>
+                </h4>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  اختر المجموعة وعدد الأوائل لتوليد وتنزيل حزمة شهادات تقدير PNG عالية الجودة موثقة برمز QR بضغطة واحدة
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={exportingZip || batchTopWinners.length === 0}
+                onClick={handleExportBatchCertificatesZip}
+                className="px-4 py-2 rounded-xl bg-[#0A192F] text-[#D4AF37] text-xs font-black inline-flex items-center gap-2 whitespace-nowrap disabled:opacity-50"
+              >
+                <Download className="w-4 h-4" />
+                <span>
+                  {exportingZip && zipProgress
+                    ? `جارٍ تجهيز الشهادة ${zipProgress.current} من ${zipProgress.total}...`
+                    : `تصدير جميع الشهادات (${batchTopWinners.length}) ZIP`}
+                </span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+              <div>
+                <label className="block font-bold mb-1">نطاق الطلاب</label>
+                <select
+                  value={batchGroupId}
+                  onChange={(e) => setBatchGroupId(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold"
+                >
+                  <option value="all">جميع المجموعات ({activeStudents.length} طالب)</option>
+                  {activeGroups.map((g) => (
+                    <option key={g.id} value={g.id}>
+                      {g.name} ({activeStudents.filter((s) => s.groupIds.includes(g.id)).length} طالب)
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block font-bold mb-1">عدد الأوائل</label>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {([3, 5, 10] as const).map((cnt) => (
+                    <button
+                      key={cnt}
+                      type="button"
+                      onClick={() => setBatchTopCount(cnt)}
+                      className={`py-2 rounded-xl border font-black tabular-nums transition-colors ${
+                        batchTopCount === cnt
+                          ? 'border-[#C89B3C] bg-[#0A192F] text-[#D4AF37]'
+                          : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      أوائل {cnt}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-bold mb-1">عنوان الشهادات الجماعية</label>
+                <input
+                  type="text"
+                  value={batchCertTitle}
+                  onChange={(e) => setBatchCertTitle(e.target.value)}
+                  placeholder="شهادة تفوق وتميز — أوائل المنصة"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold"
+                />
+              </div>
+            </div>
+
+            {batchTopWinners.length > 0 && (
+              <div className="flex flex-wrap gap-2">
+                {batchTopWinners.map((w) => (
+                  <div
+                    key={w.student.id}
+                    className="px-3 py-1.5 rounded-xl border border-[#C89B3C]/35 bg-amber-50/40 dark:bg-slate-900/60 text-xs flex items-center gap-2"
+                  >
+                    <span className="font-black text-[#C89B3C] tabular-nums">#{w.rank}</span>
+                    <span className="font-bold text-[#0A192F] dark:text-white">{w.student.fullName}</span>
+                    <span className="text-[11px] text-slate-500 tabular-nums">({w.points} نقطة)</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Offscreen Batch Certificate Canvas for High-Res PNG ZIP Generation */}
+      {batchRenderCert && (
+        <div
+          style={{ position: 'fixed', left: '-9999px', top: 0, width: '900px', pointerEvents: 'none' }}
+          aria-hidden="true"
+        >
+          <div
+            ref={batchCertCanvasRef}
+            dir="rtl"
+            className="rounded-2xl bg-[#0A192F] text-white p-6"
+          >
+            <div className="rounded-xl border-2 border-[#D4AF37] p-8 bg-gradient-to-br from-[#0A192F] via-[#0F2442] to-[#0A192F]">
+              <div className="border border-[#D4AF37]/40 rounded-lg p-7 space-y-6 text-center">
+                <div className="flex items-center justify-between text-xs text-[#D4AF37]/90">
+                  <span className="font-bold">منصة الأستاذ 𝓜𝓡. 𝒜𝒽𝓂𝑒𝒹 𝒜𝒷𝑜𝑜</span>
+                  <span className="font-mono">كود التوثيق: {batchRenderCert.verifyCode}</span>
+                </div>
+
+                <div className="space-y-2">
+                  <div className="inline-flex items-center gap-2 px-4 py-1 rounded-full border border-[#D4AF37]/60 bg-[#D4AF37]/10 text-[#D4AF37] text-xs font-black">
+                    <Crown className="w-4 h-4" />
+                    <span>المركز #{batchRenderCert.rank} — قائمة الأوائل المعتمدة</span>
+                  </div>
+                  <h2 className="text-3xl font-display font-black text-[#D4AF37]">
+                    {batchRenderCert.title}
+                  </h2>
+                </div>
+
+                <div className="space-y-2 py-2">
+                  <p className="text-sm text-slate-300">
+                    تتشرف إدارة المنصة بمنح هذه الشهادة للطالب / الطالبة المتفوق/ة:
+                  </p>
+                  <p className="text-3xl font-display font-black text-white underline decoration-[#D4AF37]/60 underline-offset-8">
+                    {batchRenderCert.studentName}
+                  </p>
+                  {batchRenderCert.grade && (
+                    <p className="text-xs text-[#D4AF37] font-bold pt-1">
+                      {batchRenderCert.grade} · {batchRenderCert.groupLabel}
+                    </p>
+                  )}
+                  <p className="text-sm text-slate-200 max-w-xl mx-auto leading-relaxed pt-2">
+                    {batchRenderCert.detail}
+                  </p>
+                </div>
+
+                <div className="pt-4 border-t border-[#D4AF37]/30 flex items-center justify-between gap-4 text-right">
+                  <div className="space-y-1 text-xs">
+                    <div className="text-slate-400">تاريخ الإصدار</div>
+                    <div className="font-mono font-bold text-white">{batchRenderCert.issuedAt}</div>
+                    <div className="text-[#D4AF37] font-black">{batchRenderCert.points} نقطة تميز</div>
+                  </div>
+
+                  <div className="flex flex-col items-center">
+                    <div className="p-1.5 rounded-xl bg-white">
+                      <QrCodeSvg
+                        value={`${getShareableAppOrigin()}/?cert=${encodeURIComponent(batchRenderCert.id)}&stu=${encodeURIComponent(batchRenderCert.studentId)}`}
+                        size={78}
+                      />
+                    </div>
+                    <span className="text-[10px] text-slate-300 mt-1">امسح للتحقق الرسمي</span>
+                  </div>
+
+                  <div className="space-y-1 text-xs text-left">
+                    <div className="text-slate-400">توقيع مشرف المنصة</div>
+                    <div className="font-display font-black text-base text-[#D4AF37]">𝓜𝓡. 𝒜𝒽𝓂𝑒𝒹 𝒜𝒷𝑜𝑜</div>
+                    <div className="text-[10px] text-emerald-300 font-bold">✓ موثق إلكترونياً</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Official Royal Navy & Gold QR Certificate Modal */}
+      {previewCert && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white dark:bg-[#0D1B30] rounded-2xl max-w-3xl w-full p-5 space-y-4 shadow-2xl border border-slate-200 dark:border-slate-800">
+            <div className="flex flex-wrap items-center justify-between gap-2 no-print">
+              <h4 className="text-sm font-black text-[#0A192F] dark:text-white flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-[#C89B3C]" />
+                <span>معاينة شهادة التقدير الرقمية الموثقة</span>
+              </h4>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={downloadingCertPng}
+                  onClick={handleDownloadCertificatePng}
+                  className="px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-xs font-black inline-flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>{downloadingCertPng ? 'جارٍ التحضير...' : 'تحميل PNG'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="px-3 py-1.5 rounded-xl bg-[#0A192F] text-[#D4AF37] text-xs font-black inline-flex items-center gap-1.5"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>طباعة</span>
+                </button>
+                {previewCert.parentPhone && (
+                  <a
+                    href={buildWhatsAppUrl(
+                      previewCert.parentPhone,
+                      `تهنئة من منصة الأستاذ 𝓜𝓡. 𝒜𝒽𝓂𝑒𝒹 𝒜𝒷𝑜𝑜! تم إصدار "${previewCert.title}" للطالب/ة المتميز/ة: ${previewCert.studentName} (${previewCert.detail}). كود التوثيق: ${previewCert.verifyCode}.`
+                    )}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-3 py-1.5 rounded-xl border border-emerald-600 text-emerald-700 dark:text-emerald-300 text-xs font-black inline-flex items-center gap-1.5"
+                  >
+                    <MessageCircle className="w-3.5 h-3.5" />
+                    <span>إرسال لولي الأمر</span>
+                  </a>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setPreviewCert(null)}
+                  className="p-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-500"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            {/* Printable / Exportable Royal Navy & Gold Certificate Canvas */}
+            <div
+              ref={certCanvasRef}
+              dir="rtl"
+              className="rounded-2xl bg-[#0A192F] text-white p-4 sm:p-6 shadow-inner"
+            >
+              <div className="rounded-xl border-2 border-[#D4AF37] p-5 sm:p-8 relative bg-gradient-to-br from-[#0A192F] via-[#0F2442] to-[#0A192F]">
+                <div className="border border-[#D4AF37]/40 rounded-lg p-5 sm:p-7 space-y-6 text-center">
+                  <div className="flex items-center justify-between text-xs text-[#D4AF37]/90">
+                    <span className="font-bold">منصة الأستاذ 𝓜𝓡. 𝒜𝒽𝓂𝑒𝒹 𝒜𝒷𝑜𝑜</span>
+                    <span className="font-mono">كود التوثيق: {previewCert.verifyCode}</span>
+                  </div>
+
+                  <div className="space-y-2">
+                    <div className="inline-flex items-center gap-2 px-4 py-1 rounded-full border border-[#D4AF37]/60 bg-[#D4AF37]/10 text-[#D4AF37] text-xs font-black">
+                      <Crown className="w-4 h-4" />
+                      <span>شهادة شكر وتقدير موثقة</span>
+                    </div>
+                    <h2 className="text-2xl sm:text-3xl font-display font-black text-[#D4AF37]">
+                      {previewCert.title}
+                    </h2>
+                  </div>
+
+                  <div className="space-y-2 py-2">
+                    <p className="text-xs sm:text-sm text-slate-300">
+                      تتشرف إدارة المنصة بمنح هذه الشهادة للطالب / الطالبة المتميز/ة:
+                    </p>
+                    <p className="text-2xl sm:text-3xl font-display font-black text-white underline decoration-[#D4AF37]/60 underline-offset-8">
+                      {previewCert.studentName}
+                    </p>
+                    {previewCert.grade && (
+                      <p className="text-xs text-[#D4AF37] font-bold pt-1">{previewCert.grade}</p>
+                    )}
+                    <p className="text-xs sm:text-sm text-slate-200 max-w-xl mx-auto leading-relaxed pt-2">
+                      {previewCert.detail}
+                    </p>
+                  </div>
+
+                  <div className="pt-4 border-t border-[#D4AF37]/30 flex flex-wrap items-center justify-between gap-4 text-right">
+                    <div className="space-y-1 text-xs">
+                      <div className="text-slate-400">تاريخ الإصدار</div>
+                      <div className="font-mono font-bold text-white">{previewCert.issuedAt}</div>
+                      <div className="text-[#D4AF37] font-black">+{previewCert.points} نقطة تميز</div>
+                    </div>
+
+                    <div className="flex flex-col items-center">
+                      <div className="p-1.5 rounded-xl bg-white">
+                        <QrCodeSvg
+                          value={`${getShareableAppOrigin()}/?cert=${encodeURIComponent(previewCert.id)}&stu=${encodeURIComponent(previewCert.studentId)}`}
+                          size={76}
+                        />
+                      </div>
+                      <span className="text-[10px] text-slate-300 mt-1">امسح للتحقق الرسمي</span>
+                    </div>
+
+                    <div className="space-y-1 text-xs text-left">
+                      <div className="text-slate-400">توقيع مشرف المنصة</div>
+                      <div className="font-display font-black text-base text-[#D4AF37]">𝓜𝓡. 𝒜𝒽𝓂𝑒𝒹 𝒜𝒷𝑜𝑜</div>
+                      <div className="text-[10px] text-emerald-300 font-bold">✓ موثق إلكترونياً</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

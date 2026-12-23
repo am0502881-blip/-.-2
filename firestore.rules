@@ -24,11 +24,18 @@ service cloud.firestore {
       return resource.data;
     }
 
+    function optStr(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
     function isOwnerEmail() {
-      return isSignedIn()
+      return isVerified()
         && request.auth.token.email is string
-        && request.auth.token.email.lower() == 'am0502881@gmail.com'
-        && request.auth.token.email_verified == true;
+        && request.auth.token.email.lower() == 'am0502881@gmail.com';
     }
 
     function teacherData() {
@@ -36,8 +43,7 @@ service cloud.firestore {
     }
 
     function isActiveAssistantDoc() {
-      return isSignedIn()
-        && request.auth.token.email_verified == true
+      return isVerified()
         && exists(/databases/$(database)/documents/teachers/$(request.auth.uid))
         && teacherData().active == true;
     }
@@ -69,8 +75,7 @@ service cloud.firestore {
     }
 
     function isActiveDiplomaMemberDoc() {
-      return isSignedIn()
-        && request.auth.token.email_verified == true
+      return isVerified()
         && exists(/databases/$(database)/documents/diplomaMembers/$(request.auth.uid))
         && diplomaMemberData().active == true;
     }
@@ -172,7 +177,7 @@ service cloud.firestore {
     }
 
     function hasUserLink() {
-      return isSignedIn() && exists(/databases/$(database)/documents/userLinks/$(request.auth.uid));
+      return isVerified() && exists(/databases/$(database)/documents/userLinks/$(request.auth.uid));
     }
 
     function userLinkData() {
@@ -189,6 +194,10 @@ service cloud.firestore {
       return hasUserLink()
         && userLinkData().role == 'parent'
         && (userLinkData().studentId == studentId || studentId in userLinkData().studentIds);
+    }
+
+    function isStaffOrPortal() {
+      return isTeacher() || hasUserLink();
     }
 
     // Validation Helpers
@@ -217,6 +226,7 @@ service cloud.firestore {
         && data.uid is string && data.uid == request.auth.uid && data.uid.size() <= 128
         && data.role in ['student', 'parent']
         && data.studentId is string && data.studentId.size() >= 1 && data.studentId.size() <= 128
+        && (!('studentIds' in data) || (data.studentIds is list && data.studentIds.size() <= 15))
         && data.inviteHash is string && data.inviteHash.size() >= 32 && data.inviteHash.size() <= 128
         && data.createdAt is string && data.createdAt.size() <= 40;
     }
@@ -342,7 +352,8 @@ service cloud.firestore {
           'targetStudentIds', 'startAt', 'endAt', 'maxAttempts', 'showResultsAfterSubmit',
           'showAnswersToStudents', 'published', 'sealedKey', 'instructions', 'createdAt', 'updatedAt',
           'variantLabel', 'blueprint', 'paperDesign', 'versions', 'shuffleQuestions', 'antiCheat',
-          'unlockRule', 'linkedVideoId', 'linkedWhiteboardId', 'versionNumber', 'revisionHistory'
+          'unlockRule', 'linkedVideoId', 'linkedWhiteboardId', 'versionNumber', 'revisionHistory',
+          'academicYear', 'curriculumId', 'curriculumVersionId', 'curriculumSourceIds', 'designTemplateId'
         ])
         && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 220
@@ -351,10 +362,11 @@ service cloud.firestore {
         && data.questions is list && data.questions.size() <= 250
         && data.published is bool
         && (!('unlockRule' in data) || data.unlockRule is map)
-        && (!('linkedVideoId' in data) || (data.linkedVideoId is string && data.linkedVideoId.size() <= 128))
-        && (!('linkedWhiteboardId' in data) || (data.linkedWhiteboardId is string && data.linkedWhiteboardId.size() <= 128))
-        && (!('versionNumber' in data) || (data.versionNumber is number && data.versionNumber >= 1 && data.versionNumber <= 5000))
+        && (!('linkedVideoId' in data) || data.linkedVideoId is string)
+        && (!('linkedWhiteboardId' in data) || data.linkedWhiteboardId is string)
+        && (!('versionNumber' in data) || data.versionNumber is number)
         && (!('revisionHistory' in data) || (data.revisionHistory is list && data.revisionHistory.size() <= 15))
+        && (!('curriculumSourceIds' in data) || (data.curriculumSourceIds is list && data.curriculumSourceIds.size() <= 30))
         && data.createdAt is string && data.createdAt.size() <= 40;
     }
 
@@ -415,18 +427,34 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'id', 'uid', 'studentName', 'studentPhone', 'parentName', 'parentPhone',
           'stage', 'grade', 'system', 'subject', 'subjects', 'preferredGroupId',
-          'diplomaDepartmentId', 'diplomaDepartmentName', 'notes', 'status', 'createdAt'
+          'diplomaDepartmentId', 'diplomaDepartmentName',
+          'academicAffiliationType', 'universityName', 'facultyName', 'azharCampus',
+          'referredByCode', 'notes', 'status', 'createdAt'
         ])
         && data.uid == request.auth.uid
         && data.status == 'pending'
         && data.studentName is string && data.studentName.size() >= 2 && data.studentName.size() <= 160
-        && (!('studentPhone' in data) || (data.studentPhone is string && data.studentPhone.size() <= 30))
-        && (!('subjects' in data) || (data.subjects is list && data.subjects.size() <= 15))
-        && (!('diplomaDepartmentId' in data) || (data.diplomaDepartmentId is string && data.diplomaDepartmentId.size() <= 128))
-        && (!('diplomaDepartmentName' in data) || (data.diplomaDepartmentName is string && data.diplomaDepartmentName.size() <= 140))
         && data.parentName is string && data.parentName.size() >= 2 && data.parentName.size() <= 160
         && data.parentPhone is string && data.parentPhone.size() >= 6 && data.parentPhone.size() <= 30
-        && data.createdAt is string && data.createdAt.size() <= 40;
+        && data.grade is string && data.grade.size() >= 1 && data.grade.size() <= 80
+        && data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 80
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && optStr(data, 'studentPhone', 30)
+        && optStr(data, 'stage', 80)
+        && optStr(data, 'system', 80)
+        && optStr(data, 'preferredGroupId', 128)
+        && optStr(data, 'diplomaDepartmentId', 128)
+        && optStr(data, 'diplomaDepartmentName', 140)
+        && optStr(data, 'universityName', 160)
+        && optStr(data, 'facultyName', 160)
+        && optStr(data, 'azharCampus', 120)
+        && optStr(data, 'referredByCode', 40)
+        && optStr(data, 'notes', 1000)
+        && (!('subjects' in data) || (data.subjects is list && data.subjects.size() <= 15))
+        && (!('academicAffiliationType' in data) || data.academicAffiliationType in [
+          'al_azhar_university', 'public_university', 'national_university', 'private_university',
+          'higher_institute', 'azhar_pre_university', 'general_education', 'external_independent'
+        ]);
     }
 
     function isValidPracticeSessionCreate(data) {
@@ -534,35 +562,42 @@ service cloud.firestore {
         && data.createdAt is string && data.createdAt.size() <= 40;
     }
 
+    function isValidHallBookingCreate(data) {
+      return data.keys().hasAll(['id', 'sessionId', 'sessionTitle', 'hallName', 'sessionDate', 'studentId', 'studentName', 'studentUid', 'grade', 'seatNumber', 'ticketCode', 'status', 'createdAt'])
+        && data.keys().hasOnly([
+          'id', 'sessionId', 'sessionTitle', 'hallName', 'sessionDate', 'startTime',
+          'studentId', 'studentName', 'studentUid', 'grade', 'seatNumber',
+          'ticketCode', 'status', 'checkedInAt', 'createdAt'
+        ])
+        && data.studentUid == request.auth.uid
+        && isLinkedStudent(data.studentId)
+        && data.seatNumber is number && data.seatNumber >= 1 && data.seatNumber <= 2000
+        && data.status == 'reserved'
+        && data.createdAt is string && data.createdAt.size() <= 40;
+    }
+
+    function isValidHallSeatCountWrite(data) {
+      return data.keys().hasAll(['sessionId', 'bookedCount', 'updatedAt'])
+        && data.keys().hasOnly(['sessionId', 'bookedCount', 'updatedAt'])
+        && data.bookedCount is number && data.bookedCount >= 0 && data.bookedCount <= 2000
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
     function isValidDiplomaTrack(data) {
       return data.keys().hasAll(['id', 'name', 'code', 'sortOrder', 'active', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly(['id', 'name', 'code', 'description', 'icon', 'color', 'sortOrder', 'active', 'archived', 'createdAt', 'updatedAt'])
-        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
-        && data.name is string && data.name.size() >= 2 && data.name.size() <= 160
-        && data.code is string && data.code.size() >= 1 && data.code.size() <= 64
-        && (!('description' in data) || (data.description is string && data.description.size() <= 600))
-        && (!('icon' in data) || (data.icon is string && data.icon.size() <= 32))
-        && (!('color' in data) || (data.color is string && data.color.size() <= 32))
-        && data.sortOrder is number && data.sortOrder >= 0 && data.sortOrder <= 1000
-        && data.active is bool
-        && (!('archived' in data) || data.archived is bool)
-        && data.createdAt is string && data.createdAt.size() <= 40
-        && data.updatedAt is string && data.updatedAt.size() <= 40;
+        && data.id is string && data.name is string && data.code is string
+        && data.sortOrder is number && data.active is bool
+        && data.createdAt is string && data.updatedAt is string;
     }
 
     function isValidDiplomaCohort(data) {
       return data.keys().hasAll(['id', 'name', 'academicYear', 'trackIds', 'active', 'sortOrder', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly(['id', 'name', 'academicYear', 'description', 'trackIds', 'active', 'archived', 'sortOrder', 'createdAt', 'updatedAt'])
-        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
-        && data.name is string && data.name.size() >= 2 && data.name.size() <= 160
-        && data.academicYear is string && data.academicYear.size() >= 2 && data.academicYear.size() <= 60
-        && (!('description' in data) || (data.description is string && data.description.size() <= 500))
+        && data.id is string && data.name is string && data.academicYear is string
         && data.trackIds is list && data.trackIds.size() <= 50
-        && data.active is bool
-        && (!('archived' in data) || data.archived is bool)
-        && data.sortOrder is number && data.sortOrder >= 0 && data.sortOrder <= 1000
-        && data.createdAt is string && data.createdAt.size() <= 40
-        && data.updatedAt is string && data.updatedAt.size() <= 40;
+        && data.active is bool && data.sortOrder is number
+        && data.createdAt is string && data.updatedAt is string;
     }
 
     function isValidDiplomaDepartment(data) {
@@ -571,22 +606,10 @@ service cloud.firestore {
           'id', 'name', 'description', 'courses', 'color', 'icon', 'trackId', 'trackName',
           'cohortIds', 'adminUids', 'isShared', 'archived', 'active', 'sortOrder', 'createdAt', 'updatedAt'
         ])
-        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
-        && data.name is string && data.name.size() >= 2 && data.name.size() <= 140
-        && (!('description' in data) || (data.description is string && data.description.size() <= 500))
+        && data.id is string && data.name is string
         && data.courses is list && data.courses.size() <= 80 && (data.courses.size() == 0 || data.courses[0] is string)
-        && (!('color' in data) || (data.color is string && data.color.size() <= 32))
-        && (!('icon' in data) || (data.icon is string && data.icon.size() <= 32))
-        && (!('trackId' in data) || (data.trackId is string && data.trackId.size() <= 128))
-        && (!('trackName' in data) || (data.trackName is string && data.trackName.size() <= 160))
-        && (!('cohortIds' in data) || (data.cohortIds is list && data.cohortIds.size() <= 50))
-        && (!('adminUids' in data) || (data.adminUids is list && data.adminUids.size() <= 30))
-        && (!('isShared' in data) || data.isShared is bool)
-        && (!('archived' in data) || data.archived is bool)
-        && data.active is bool
-        && data.sortOrder is number && data.sortOrder >= 0 && data.sortOrder <= 1000
-        && data.createdAt is string && data.createdAt.size() <= 40
-        && data.updatedAt is string && data.updatedAt.size() <= 40;
+        && data.active is bool && data.sortOrder is number
+        && data.createdAt is string && data.updatedAt is string;
     }
 
     function isValidDiplomaCourse(data) {
@@ -596,26 +619,12 @@ service cloud.firestore {
           'trackIds', 'departmentIds', 'cohortIds', 'adminUid', 'adminName',
           'sortOrder', 'published', 'archived', 'librarySections', 'createdByUid', 'createdAt', 'updatedAt'
         ])
-        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
-        && data.name is string && data.name.size() >= 2 && data.name.size() <= 180
-        && (!('description' in data) || (data.description is string && data.description.size() <= 1000))
-        && (!('icon' in data) || (data.icon is string && data.icon.size() <= 32))
-        && (!('accentColor' in data) || (data.accentColor is string && data.accentColor.size() <= 32))
-        && (!('imageUrl' in data) || (data.imageUrl is string && data.imageUrl.size() <= 1000))
+        && data.id is string && data.name is string
         && data.courseType in ['shared_core', 'theoretical', 'practical', 'methodology', 'specialization_core']
         && data.isShared is bool
-        && data.trackIds is list && data.trackIds.size() <= 50
-        && data.departmentIds is list && data.departmentIds.size() <= 50
-        && data.cohortIds is list && data.cohortIds.size() <= 50
-        && (!('adminUid' in data) || (data.adminUid is string && data.adminUid.size() <= 128))
-        && (!('adminName' in data) || (data.adminName is string && data.adminName.size() <= 150))
-        && data.sortOrder is number && data.sortOrder >= 0 && data.sortOrder <= 1000
-        && data.published is bool
-        && (!('archived' in data) || data.archived is bool)
-        && (!('librarySections' in data) || (data.librarySections is list && data.librarySections.size() <= 40))
-        && (!('createdByUid' in data) || (data.createdByUid is string && data.createdByUid.size() <= 128))
-        && data.createdAt is string && data.createdAt.size() <= 40
-        && data.updatedAt is string && data.updatedAt.size() <= 40;
+        && data.trackIds is list && data.departmentIds is list && data.cohortIds is list
+        && data.sortOrder is number && data.published is bool
+        && data.createdAt is string && data.updatedAt is string;
     }
 
     function isValidDiplomaUnit(data) {
@@ -624,14 +633,9 @@ service cloud.firestore {
           'id', 'courseId', 'title', 'description', 'sortOrder', 'approvalStatus',
           'createdByUid', 'createdByName', 'approvedByUid', 'approvedByName', 'createdAt', 'updatedAt'
         ])
-        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
-        && data.courseId is string && data.courseId.size() >= 1 && data.courseId.size() <= 128
-        && data.title is string && data.title.size() >= 1 && data.title.size() <= 220
-        && (!('description' in data) || (data.description is string && data.description.size() <= 1000))
-        && data.sortOrder is number && data.sortOrder >= 0 && data.sortOrder <= 1000
-        && data.approvalStatus in ['draft', 'pending_review', 'approved', 'archived']
-        && data.createdAt is string && data.createdAt.size() <= 40
-        && data.updatedAt is string && data.updatedAt.size() <= 40;
+        && data.id is string && data.courseId is string && data.title is string
+        && data.sortOrder is number && data.approvalStatus in ['draft', 'pending_review', 'approved', 'archived']
+        && data.createdAt is string && data.updatedAt is string;
     }
 
     function isValidDiplomaLesson(data) {
@@ -642,22 +646,11 @@ service cloud.firestore {
           'linkedTaskIds', 'linkedExamIds', 'createdByUid', 'createdByName',
           'approvedByUid', 'approvedByName', 'createdAt', 'updatedAt'
         ])
-        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
-        && data.courseId is string && data.courseId.size() >= 1 && data.courseId.size() <= 128
-        && data.unitId is string && data.unitId.size() >= 1 && data.unitId.size() <= 128
-        && data.title is string && data.title.size() >= 1 && data.title.size() <= 220
-        && data.sortOrder is number && data.sortOrder >= 0 && data.sortOrder <= 1000
-        && data.approvalStatus in ['draft', 'pending_review', 'approved', 'archived']
+        && data.id is string && data.courseId is string && data.unitId is string && data.title is string
+        && data.sortOrder is number && data.approvalStatus in ['draft', 'pending_review', 'approved', 'archived']
         && data.explanation is string && data.explanation.size() <= 60000
-        && (!('summary' in data) || (data.summary is string && data.summary.size() <= 8000))
-        && (!('activitiesText' in data) || (data.activitiesText is string && data.activitiesText.size() <= 8000))
-        && (!('exercisesText' in data) || (data.exercisesText is string && data.exercisesText.size() <= 8000))
-        && data.videoLinks is list && data.videoLinks.size() <= 20
-        && data.attachments is list && data.attachments.size() <= 30
-        && data.linkedTaskIds is list && data.linkedTaskIds.size() <= 30
-        && data.linkedExamIds is list && data.linkedExamIds.size() <= 30
-        && data.createdAt is string && data.createdAt.size() <= 40
-        && data.updatedAt is string && data.updatedAt.size() <= 40;
+        && data.videoLinks is list && data.attachments is list && data.linkedTaskIds is list && data.linkedExamIds is list
+        && data.createdAt is string && data.updatedAt is string;
     }
 
     function isValidDiplomaSource(data) {
@@ -733,10 +726,6 @@ service cloud.firestore {
         ])
         && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 220
-        && (!('trackId' in data) || (data.trackId is string && data.trackId.size() <= 128))
-        && (!('departmentId' in data) || (data.departmentId is string && data.departmentId.size() <= 128))
-        && (!('departmentName' in data) || (data.departmentName is string && data.departmentName.size() <= 140))
-        && (!('courseId' in data) || (data.courseId is string && data.courseId.size() <= 128))
         && data.courseName is string && data.courseName.size() >= 1 && data.courseName.size() <= 140
         && data.durationMinutes is number && data.durationMinutes >= 1 && data.durationMinutes <= 300
         && data.questions is list && data.questions.size() <= 120
@@ -747,33 +736,12 @@ service cloud.firestore {
         && data.mode in ['standard', 'mistakes_drill', 'pre_diploma']
         && (!('examOrigin' in data) || data.examOrigin in ['official', 'student_self'])
         && (!('examKind' in data) || data.examKind in ['practice', 'official'])
-        && (!('totalMarks' in data) || (data.totalMarks is number && data.totalMarks >= 1 && data.totalMarks <= 1000))
-        && (!('passingScorePct' in data) || (data.passingScorePct is number && data.passingScorePct >= 0 && data.passingScorePct <= 100))
         && (!('answerRevealPolicy' in data) || data.answerRevealPolicy in ['immediate', 'after_close', 'never'])
-        && (!('isPrivate' in data) || data.isPrivate is bool)
         && (!('allowedCohortIds' in data) || (data.allowedCohortIds is list && data.allowedCohortIds.size() <= 50))
-        && (!('publishedToDept' in data) || data.publishedToDept is bool)
-        && (!('startAt' in data) || (data.startAt is string && data.startAt.size() <= 40))
-        && (!('openAt' in data) || (data.openAt is string && data.openAt.size() <= 40))
-        && (!('closeAt' in data) || (data.closeAt is string && data.closeAt.size() <= 40))
-        && (!('maxAttempts' in data) || (data.maxAttempts is number && data.maxAttempts >= 0 && data.maxAttempts <= 100))
-        && (!('allowPause' in data) || data.allowPause is bool)
-        && (!('shuffleQuestions' in data) || data.shuffleQuestions is bool)
-        && (!('shuffleOptions' in data) || data.shuffleOptions is bool)
-        && (!('randomSubsetCount' in data) || (data.randomSubsetCount is number && data.randomSubsetCount >= 1 && data.randomSubsetCount <= 120))
-        && (!('sourceFolderFilter' in data) || (data.sourceFolderFilter is string && data.sourceFolderFilter.size() <= 160))
-        && (!('isPastPaper' in data) || data.isPastPaper is bool)
-        && (!('examYear' in data) || (data.examYear is string && data.examYear.size() <= 20))
-        && (!('examTerm' in data) || (data.examTerm is string && data.examTerm.size() <= 40))
         && (!('questionStyle' in data) || data.questionStyle in ['mcq4', 'true_false', 'mixed'])
-        && (!('instructions' in data) || (data.instructions is string && data.instructions.size() <= 1500))
         && (!('createdByRole' in data) || data.createdByRole in ['owner', 'dept_admin', 'track_admin', 'course_admin', 'member'])
-        && (!('createdByUid' in data) || (data.createdByUid is string && data.createdByUid.size() <= 128))
-        && (!('createdByName' in data) || (data.createdByName is string && data.createdByName.size() <= 150))
         && (!('unlockRule' in data) || data.unlockRule is map)
-        && (!('linkedVideoId' in data) || (data.linkedVideoId is string && data.linkedVideoId.size() <= 128))
-        && data.createdAt is string && data.createdAt.size() <= 40
-        && data.updatedAt is string && data.updatedAt.size() <= 40;
+        && data.createdAt is string && data.updatedAt is string;
     }
 
     function isValidDiplomaAttempt(data) {
@@ -784,34 +752,18 @@ service cloud.firestore {
           'averageSecondsPerQuestion', 'answers', 'subjectiveAnswers', 'matchingAnswers', 'orderingAnswers', 'essayEvaluations',
           'flaggedIds', 'tabSwitchCount', 'speedBonusPoints', 'wrongQuestionIds', 'breakdown', 'ownerUid', 'ownerName', 'createdAt'
         ])
-        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
-        && data.examId is string && data.examId.size() >= 1 && data.examId.size() <= 128
-        && data.examTitle is string && data.examTitle.size() >= 1 && data.examTitle.size() <= 220
-        && (!('departmentId' in data) || (data.departmentId is string && data.departmentId.size() <= 128))
-        && (!('departmentName' in data) || (data.departmentName is string && data.departmentName.size() <= 140))
-        && (!('courseId' in data) || (data.courseId is string && data.courseId.size() <= 128))
-        && data.courseName is string && data.courseName.size() >= 1 && data.courseName.size() <= 140
+        && data.id is string && data.examId is string && data.examTitle is string && data.courseName is string
         && (!('examOrigin' in data) || data.examOrigin in ['official', 'student_self'])
         && data.totalQuestions is number && data.totalQuestions >= 1 && data.totalQuestions <= 120
         && data.correctCount is number && data.correctCount >= 0
         && data.wrongCount is number && data.wrongCount >= 0
         && data.scorePct is number && data.scorePct >= 0 && data.scorePct <= 100
-        && (!('passed' in data) || data.passed is bool)
         && data.durationUsedSeconds is number && data.durationUsedSeconds >= 0
-        && (!('averageSecondsPerQuestion' in data) || (data.averageSecondsPerQuestion is number && data.averageSecondsPerQuestion >= 0))
         && data.answers is map
-        && (!('subjectiveAnswers' in data) || data.subjectiveAnswers is map)
-        && (!('matchingAnswers' in data) || data.matchingAnswers is map)
-        && (!('orderingAnswers' in data) || data.orderingAnswers is map)
-        && (!('essayEvaluations' in data) || data.essayEvaluations is map)
         && (!('flaggedIds' in data) || (data.flaggedIds is list && data.flaggedIds.size() <= 120))
-        && (!('tabSwitchCount' in data) || (data.tabSwitchCount is number && data.tabSwitchCount >= 0 && data.tabSwitchCount <= 500))
-        && (!('speedBonusPoints' in data) || (data.speedBonusPoints is number && data.speedBonusPoints >= 0 && data.speedBonusPoints <= 500))
         && data.wrongQuestionIds is list && data.wrongQuestionIds.size() <= 120
         && data.breakdown is list && data.breakdown.size() <= 120
-        && (!('ownerUid' in data) || (data.ownerUid is string && data.ownerUid.size() <= 128))
-        && (!('ownerName' in data) || (data.ownerName is string && data.ownerName.size() <= 150))
-        && data.createdAt is string && data.createdAt.size() <= 40;
+        && data.createdAt is string;
     }
 
     function isValidDiplomaMistake(data) {
@@ -822,26 +774,15 @@ service cloud.firestore {
           'aiReinforcementNote', 'wrongCount', 'consecutiveCorrect', 'status', 'pinned',
           'ownerUid', 'ownerName', 'lastWrongAt', 'lastReviewedAt', 'createdAt', 'updatedAt'
         ])
-        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
-        && data.questionHash is string && data.questionHash.size() >= 4 && data.questionHash.size() <= 128
-        && (!('departmentId' in data) || (data.departmentId is string && data.departmentId.size() <= 128))
-        && (!('departmentName' in data) || (data.departmentName is string && data.departmentName.size() <= 140))
-        && data.courseName is string && data.courseName.size() >= 1 && data.courseName.size() <= 140
-        && data.prompt is string && data.prompt.size() >= 2 && data.prompt.size() <= 2000
+        && data.id is string && data.questionHash is string && data.courseName is string && data.prompt is string
         && data.options is list && data.options.size() >= 2 && data.options.size() <= 6
         && data.correctIndex is number && data.correctIndex >= 0 && data.correctIndex <= 5
-        && data.correctAnswer is string && data.correctAnswer.size() >= 1 && data.correctAnswer.size() <= 1000
-        && data.lastChosenAnswer is string && data.lastChosenAnswer.size() <= 1000
-        && data.explanation is string && data.explanation.size() <= 3000
-        && data.focusTip is string && data.focusTip.size() <= 1500
+        && data.correctAnswer is string && data.lastChosenAnswer is string
+        && data.explanation is string && data.focusTip is string
         && data.wrongCount is number && data.wrongCount >= 1
         && data.consecutiveCorrect is number && data.consecutiveCorrect >= 0
         && data.status in ['active_reminder', 'mastered']
-        && (!('ownerUid' in data) || (data.ownerUid is string && data.ownerUid.size() <= 128))
-        && (!('ownerName' in data) || (data.ownerName is string && data.ownerName.size() <= 150))
-        && data.lastWrongAt is string && data.lastWrongAt.size() <= 40
-        && data.createdAt is string && data.createdAt.size() <= 40
-        && data.updatedAt is string && data.updatedAt.size() <= 40;
+        && data.lastWrongAt is string && data.createdAt is string && data.updatedAt is string;
     }
 
     function isValidDiplomaInvite(data) {
@@ -993,16 +934,16 @@ service cloud.firestore {
           'courseName', 'attachmentType', 'attachmentId', 'attachmentTitle', 'createdAt'
         ])
         && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
-        && (!('departmentId' in data) || (data.departmentId is string && data.departmentId.size() <= 128))
-        && (!('departmentName' in data) || (data.departmentName is string && data.departmentName.size() <= 140))
+        && optStr(data, 'departmentId', 128)
+        && optStr(data, 'departmentName', 140)
         && data.senderUid is string && data.senderUid == request.auth.uid && data.senderUid.size() <= 128
         && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 150
         && data.senderRole in ['owner', 'dept_admin', 'track_admin', 'course_admin', 'member']
         && data.text is string && data.text.size() >= 1 && data.text.size() <= 4000
-        && (!('courseName' in data) || (data.courseName is string && data.courseName.size() <= 140))
+        && optStr(data, 'courseName', 140)
         && (!('attachmentType' in data) || data.attachmentType in ['source', 'exam'])
-        && (!('attachmentId' in data) || (data.attachmentId is string && data.attachmentId.size() <= 128))
-        && (!('attachmentTitle' in data) || (data.attachmentTitle is string && data.attachmentTitle.size() <= 220))
+        && optStr(data, 'attachmentId', 128)
+        && optStr(data, 'attachmentTitle', 220)
         && data.createdAt is string && data.createdAt.size() <= 40;
     }
 
@@ -1017,30 +958,30 @@ service cloud.firestore {
         ])
         && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
         && data.departmentId is string && data.departmentId.size() >= 1 && data.departmentId.size() <= 128
-        && (!('departmentName' in data) || (data.departmentName is string && data.departmentName.size() <= 140))
+        && optStr(data, 'departmentName', 140)
         && (!('scopeMode' in data) || data.scopeMode in ['shared', 'specialization', 'multi_dept'])
         && (!('targetTrackIds' in data) || (data.targetTrackIds is list && data.targetTrackIds.size() <= 30))
         && (!('targetDepartmentIds' in data) || (data.targetDepartmentIds is list && data.targetDepartmentIds.size() <= 30))
-        && (!('courseId' in data) || (data.courseId is string && data.courseId.size() <= 128))
+        && optStr(data, 'courseId', 128)
         && data.courseName is string && data.courseName.size() >= 1 && data.courseName.size() <= 140
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 220
-        && (!('description' in data) || (data.description is string && data.description.size() <= 4000))
+        && optStr(data, 'description', 4000)
         && data.taskType in ['assignment', 'sheet', 'project', 'reading']
-        && (!('dueDate' in data) || (data.dueDate is string && data.dueDate.size() <= 40))
+        && optStr(data, 'dueDate', 40)
         && (!('maxScore' in data) || (data.maxScore is number && data.maxScore >= 1 && data.maxScore <= 1000))
         && (!('allowLate' in data) || data.allowLate is bool)
         && (!('allowResubmit' in data) || data.allowResubmit is bool)
         && (!('workMode' in data) || data.workMode in ['individual', 'group'])
         && (!('submissionMode' in data) || data.submissionMode in ['file', 'link', 'text', 'any'])
         && (!('publishStatus' in data) || data.publishStatus in ['draft', 'published', 'archived'])
-        && (!('attachmentUrl' in data) || (data.attachmentUrl is string && data.attachmentUrl.size() <= 1000))
-        && (!('attachmentDataUrl' in data) || (data.attachmentDataUrl is string && data.attachmentDataUrl.size() <= 650000))
-        && (!('attachmentFileName' in data) || (data.attachmentFileName is string && data.attachmentFileName.size() <= 220))
-        && (!('attachmentFileMime' in data) || (data.attachmentFileMime is string && data.attachmentFileMime.size() <= 120))
+        && optStr(data, 'attachmentUrl', 1000)
+        && optStr(data, 'attachmentDataUrl', 650000)
+        && optStr(data, 'attachmentFileName', 220)
+        && optStr(data, 'attachmentFileMime', 120)
         && (!('linkedSourceIds' in data) || (data.linkedSourceIds is list && data.linkedSourceIds.size() <= 20))
         && (!('linkedSourceTitles' in data) || (data.linkedSourceTitles is list && data.linkedSourceTitles.size() <= 20))
         && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128
-        && (!('createdByName' in data) || (data.createdByName is string && data.createdByName.size() <= 150))
+        && optStr(data, 'createdByName', 150)
         && (!('versionNumber' in data) || (data.versionNumber is number && data.versionNumber >= 1 && data.versionNumber <= 5000))
         && (!('revisionHistory' in data) || (data.revisionHistory is list && data.revisionHistory.size() <= 15))
         && data.createdAt is string && data.createdAt.size() <= 40
@@ -1060,14 +1001,14 @@ service cloud.firestore {
         && data.departmentId is string && data.departmentId.size() >= 1 && data.departmentId.size() <= 128
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 150
         && data.status in ['not_started', 'in_progress', 'submitted', 'received', 'needs_revision', 'approved_completed', 'late', 'reviewed']
-        && (!('note' in data) || (data.note is string && data.note.size() <= 2000))
-        && (!('link' in data) || (data.link is string && data.link.size() <= 1000))
+        && optStr(data, 'note', 2000)
+        && optStr(data, 'link', 1000)
         && (!('score' in data) || (data.score is number && data.score >= 0 && data.score <= 1000))
         && (!('maxScore' in data) || (data.maxScore is number && data.maxScore >= 1 && data.maxScore <= 1000))
-        && (!('adminFeedback' in data) || (data.adminFeedback is string && data.adminFeedback.size() <= 2000))
-        && (!('revisionNotes' in data) || (data.revisionNotes is string && data.revisionNotes.size() <= 2000))
-        && (!('attachmentDataUrl' in data) || (data.attachmentDataUrl is string && data.attachmentDataUrl.size() <= 650000))
-        && (!('attachmentFileName' in data) || (data.attachmentFileName is string && data.attachmentFileName.size() <= 220))
+        && optStr(data, 'adminFeedback', 2000)
+        && optStr(data, 'revisionNotes', 2000)
+        && optStr(data, 'attachmentDataUrl', 650000)
+        && optStr(data, 'attachmentFileName', 220)
         && data.submittedAt is string && data.submittedAt.size() <= 40
         && data.updatedAt is string && data.updatedAt.size() <= 40;
     }
@@ -1081,20 +1022,20 @@ service cloud.firestore {
         ])
         && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
         && data.departmentId is string && data.departmentId.size() >= 1 && data.departmentId.size() <= 128
-        && (!('departmentName' in data) || (data.departmentName is string && data.departmentName.size() <= 140))
-        && (!('courseName' in data) || (data.courseName is string && data.courseName.size() <= 140))
+        && optStr(data, 'departmentName', 140)
+        && optStr(data, 'courseName', 140)
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 220
         && data.body is string && data.body.size() >= 1 && data.body.size() <= 4000
         && data.noticeType in ['urgent_alert', 'exam_schedule', 'lecture', 'section', 'general']
-        && (!('eventDate' in data) || (data.eventDate is string && data.eventDate.size() <= 40))
-        && (!('eventTime' in data) || (data.eventTime is string && data.eventTime.size() <= 40))
-        && (!('endTime' in data) || (data.endTime is string && data.endTime.size() <= 40))
-        && (!('dayOfWeek' in data) || (data.dayOfWeek is string && data.dayOfWeek.size() <= 30))
-        && (!('instructorName' in data) || (data.instructorName is string && data.instructorName.size() <= 150))
-        && (!('location' in data) || (data.location is string && data.location.size() <= 200))
+        && optStr(data, 'eventDate', 40)
+        && optStr(data, 'eventTime', 40)
+        && optStr(data, 'endTime', 40)
+        && optStr(data, 'dayOfWeek', 30)
+        && optStr(data, 'instructorName', 150)
+        && optStr(data, 'location', 200)
         && data.pinned is bool
         && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128
-        && (!('createdByName' in data) || (data.createdByName is string && data.createdByName.size() <= 150))
+        && optStr(data, 'createdByName', 150)
         && data.createdByRole in ['owner', 'dept_admin', 'track_admin', 'course_admin']
         && data.createdAt is string && data.createdAt.size() <= 40
         && data.updatedAt is string && data.updatedAt.size() <= 40;
@@ -1253,17 +1194,17 @@ service cloud.firestore {
           'action', 'targetType', 'targetId', 'targetTitle', 'beforeSummary', 'afterSummary', 'createdAt'
         ])
         && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
-        && (!('departmentId' in data) || (data.departmentId is string && data.departmentId.size() <= 128))
-        && (!('departmentName' in data) || (data.departmentName is string && data.departmentName.size() <= 140))
+        && optStr(data, 'departmentId', 128)
+        && optStr(data, 'departmentName', 140)
         && data.actorUid is string && data.actorUid.size() >= 1 && data.actorUid.size() <= 128
         && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 150
         && data.actorRole in ['owner', 'dept_admin', 'track_admin', 'course_admin', 'member']
         && data.action is string && data.action.size() >= 1 && data.action.size() <= 120
         && data.targetType is string && data.targetType.size() >= 1 && data.targetType.size() <= 60
-        && (!('targetId' in data) || (data.targetId is string && data.targetId.size() <= 128))
+        && optStr(data, 'targetId', 128)
         && data.targetTitle is string && data.targetTitle.size() >= 1 && data.targetTitle.size() <= 240
-        && (!('beforeSummary' in data) || (data.beforeSummary is string && data.beforeSummary.size() <= 1000))
-        && (!('afterSummary' in data) || (data.afterSummary is string && data.afterSummary.size() <= 1000))
+        && optStr(data, 'beforeSummary', 1000)
+        && optStr(data, 'afterSummary', 1000)
         && data.createdAt is string && data.createdAt.size() <= 40;
     }
 
@@ -1471,6 +1412,150 @@ service cloud.firestore {
         && data.updatedAt is string && data.updatedAt.size() <= 40;
     }
 
+    function isValidPublishedPosterDeck(data) {
+      return data.keys().hasAll(['id', 'title', 'subject', 'stage', 'grade', 'audience', 'sharedWithStudents', 'sharedWithDiploma', 'blueprint', 'pageCount', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'title', 'subject', 'stage', 'grade', 'term', 'unit', 'lesson',
+          'audience', 'departmentId', 'courseId', 'groupIds',
+          'sharedWithStudents', 'sharedWithDiploma', 'blueprint', 'pageCount',
+          'createdByUid', 'createdByName',
+          'academicYear', 'system', 'curriculumId', 'curriculumVersionId', 'curriculumSourceIds', 'designTemplateId',
+          'createdAt', 'updatedAt'
+        ])
+        && data.title is string && data.title.size() <= 220
+        && data.subject is string && data.subject.size() <= 100
+        && data.audience in ['all', 'school', 'diploma', 'both']
+        && data.sharedWithStudents is bool
+        && data.sharedWithDiploma is bool
+        && data.blueprint is map
+        && data.pageCount is number && data.pageCount >= 1 && data.pageCount <= 40
+        && (!('curriculumSourceIds' in data) || (data.curriculumSourceIds is list && data.curriculumSourceIds.size() <= 30))
+        && data.createdAt is string
+        && data.updatedAt is string;
+    }
+
+    function isValidCurriculumEntry(data) {
+      return data.keys().hasAll(['id', 'academicYear', 'educationSystem', 'stage', 'grade', 'term', 'subject', 'unit', 'lesson', 'lessonOrder', 'sources', 'status', 'approvalStatus', 'approvedForOutputs', 'activeVersionNumber', 'versions', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'academicYear', 'educationSystem', 'branch', 'stage', 'grade', 'term', 'subject',
+          'unit', 'unitOrder', 'lesson', 'lessonOrder', 'summary', 'objectives', 'keyConcepts',
+          'extractedText', 'sources', 'status', 'approvalStatus', 'approvedForOutputs',
+          'pendingDraft', 'diffReport', 'activeVersionNumber', 'versions', 'reviewNotes',
+          'missingReason', 'lastCheckedAt', 'approvedAt', 'approvedByUid', 'approvedByName',
+          'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.academicYear is string && data.educationSystem is string
+        && data.stage is string && data.grade is string && data.term is string && data.subject is string
+        && data.unit is string && data.lesson is string && data.lessonOrder is number
+        && data.sources is list && data.sources.size() <= 30
+        && data.status in ['جديد', 'قيد البحث', 'تم العثور على مصدر', 'تم تحميل الملف', 'تم استخراج النص', 'يحتاج مراجعة', 'توجد اختلافات مع النسخة السابقة', 'معتمد', 'غير مكتمل', 'تعذر العثور على الملف', 'مؤرشف']
+        && data.approvalStatus in ['pending_review', 'approved', 'needs_revision', 'rejected', 'archived']
+        && data.approvedForOutputs is bool && data.activeVersionNumber is number
+        && data.versions is list && data.versions.size() <= 30
+        && data.createdAt is string && data.updatedAt is string;
+    }
+
+    function isValidCurriculumSyncRun(data) {
+      return data.keys().hasAll(['id', 'academicYear', 'educationSystem', 'foundCount', 'missingCount', 'diffCount', 'status', 'notes', 'sourcesChecked', 'createdAt'])
+        && data.keys().hasOnly(['id', 'academicYear', 'educationSystem', 'stage', 'grade', 'subject', 'foundCount', 'missingCount', 'diffCount', 'status', 'notes', 'sourcesChecked', 'createdByUid', 'createdAt'])
+        && data.id is string && data.academicYear is string && data.educationSystem is string
+        && data.foundCount is number && data.missingCount is number && data.diffCount is number
+        && data.status in ['completed', 'partial', 'failed']
+        && data.sourcesChecked is list && data.sourcesChecked.size() <= 50
+        && data.createdAt is string;
+    }
+
+    function canManageContentProd() {
+      return hasAnyTeacherPerm(['library', 'exams', 'settings']);
+    }
+
+    function isValidDesignCatalogTemplate(data) {
+      return data.keys().hasAll(['id', 'name', 'outputType', 'engineTarget', 'applicableStages', 'applicableSystems', 'applicableSubjects', 'promptInstructions', 'visualRules', 'enabled', 'isDefaultForType', 'isSystemPreset', 'versionNumber', 'versionHistory', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'name', 'description', 'outputType', 'engineTarget', 'posterMode',
+          'themeId', 'paperDesign', 'applicableStages', 'applicableSystems',
+          'applicableSubjects', 'applicableGrades', 'promptInstructions', 'visualRules',
+          'referenceImageDataUrl', 'referenceLayoutNotes', 'priorityWeight', 'extractedStyleTokens',
+          'enabled', 'isDefaultForType', 'isSystemPreset', 'versionNumber', 'versionHistory',
+          'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.name is string
+        && data.outputType in ['exam', 'final_revision', 'summary', 'infographic', 'mind_map', 'lesson_explanation', 'qa_cards', 'drill', 'worksheet', 'certificate', 'report', 'announcement', 'educational_design', 'master_notebook', 'unit_summary', 'comparison_table', 'content_index']
+        && data.engineTarget in ['poster_blueprint', 'paper_docx', 'mind_map', 'structured_card']
+        && data.applicableStages is list && data.applicableSystems is list && data.applicableSubjects is list
+        && (!('applicableGrades' in data) || data.applicableGrades is list)
+        && (!('referenceImageDataUrl' in data) || (data.referenceImageDataUrl is string && data.referenceImageDataUrl.size() <= 280000))
+        && (!('priorityWeight' in data) || (data.priorityWeight is number && data.priorityWeight >= 0 && data.priorityWeight <= 100))
+        && (!('extractedStyleTokens' in data) || data.extractedStyleTokens is map)
+        && data.visualRules is map && data.enabled is bool && data.isDefaultForType is bool
+        && data.isSystemPreset is bool && data.versionNumber is number && data.versionHistory is list && data.versionHistory.size() <= 30
+        && data.createdAt is string && data.updatedAt is string;
+    }
+
+    function isValidCurriculumNotebook(data) {
+      return data.keys().hasAll(['id', 'curriculumKey', 'title', 'academicYear', 'educationSystem', 'stage', 'grade', 'term', 'subject', 'chapters', 'activeVersionNumber', 'versions', 'completenessPct', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'curriculumKey', 'title', 'academicYear', 'educationSystem', 'branch',
+          'stage', 'grade', 'term', 'subject', 'tocItems', 'chapters',
+          'completenessPct', 'completenessReport', 'activeVersionNumber', 'versions',
+          'designTemplateId', 'status', 'approvedAt', 'approvedByUid',
+          'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.curriculumKey is string && data.title is string
+        && data.academicYear is string && data.educationSystem is string && data.stage is string
+        && data.grade is string && data.term is string && data.subject is string
+        && data.chapters is list && data.chapters.size() <= 120
+        && data.completenessPct is number && data.completenessPct >= 0 && data.completenessPct <= 100
+        && data.activeVersionNumber is number && data.versions is list && data.versions.size() <= 30
+        && data.status in ['draft', 'needs_update', 'reviewed', 'approved']
+        && data.createdAt is string && data.updatedAt is string;
+    }
+
+    function isValidGeneratedProduct(data) {
+      return data.keys().hasAll(['id', 'productType', 'title', 'academicYear', 'educationSystem', 'stage', 'grade', 'subject', 'status', 'sourceLessonIds', 'needsUpdate', 'activeVersionNumber', 'versions', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'productType', 'title', 'academicYear', 'educationSystem', 'branch',
+          'stage', 'grade', 'term', 'subject', 'unit', 'lesson', 'status',
+          'markdownBody', 'structuredPayload', 'designTemplateId',
+          'sourceLessonIds', 'sourceLibraryItemIds', 'sourceVersionMap',
+          'needsUpdate', 'impactReason', 'impactDetectedAt', 'sharedWithStudents',
+          'activeVersionNumber', 'versions', 'approvedAt', 'approvedByUid',
+          'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.title is string && data.subject is string
+        && data.productType in ['full_notebook', 'comprehensive_summary', 'unit_summary', 'lesson_summary', 'night_revision', 'question_bank', 'diverse_exam', 'answer_key', 'worksheet', 'homework_drill', 'mind_map', 'educational_infographic', 'comparison_table', 'flashcards', 'content_index']
+        && data.status in ['draft', 'reviewed', 'approved']
+        && (!('markdownBody' in data) || (data.markdownBody is string && data.markdownBody.size() <= 350000))
+        && data.sourceLessonIds is list && data.sourceLessonIds.size() <= 100
+        && data.needsUpdate is bool && data.activeVersionNumber is number && data.versions is list && data.versions.size() <= 30
+        && data.createdAt is string && data.updatedAt is string;
+    }
+
+    function isValidProductionJob(data) {
+      return data.keys().hasAll(['id', 'jobType', 'title', 'status', 'progressPct', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'jobType', 'title', 'stage', 'grade', 'subject', 'unit', 'lesson',
+          'status', 'progressPct', 'errorReason', 'resultEntityId', 'resultEntityType',
+          'payload', 'retryCount', 'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.jobType is string && data.title is string
+        && data.status in ['جديد', 'قيد التحليل', 'يحتاج مراجعة', 'قيد الإنتاج', 'مكتمل', 'معتمد', 'فشل']
+        && data.progressPct is number && data.progressPct >= 0 && data.progressPct <= 100
+        && data.createdAt is string && data.updatedAt is string;
+    }
+
+    function isValidClassificationPreference(data) {
+      return data.keys().hasAll(['id', 'keywordSignature', 'stage', 'grade', 'system', 'subject', 'usageCount', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'keywordSignature', 'stage', 'grade', 'system', 'subject',
+          'unit', 'lesson', 'contentType', 'usageCount', 'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.keywordSignature is string && data.stage is string
+        && data.grade is string && data.system is string && data.subject is string
+        && data.usageCount is number && data.usageCount >= 1
+        && data.createdAt is string && data.updatedAt is string;
+    }
+
     function isValidWhatsappDispatchLog(data) {
       return data.keys().hasAll(['id', 'recipientPhone', 'deliveryMode', 'status', 'messagePreview', 'sentByUid', 'createdAt'])
         && data.keys().hasOnly([
@@ -1575,16 +1660,19 @@ service cloud.firestore {
     }
 
     match /portalInvites/{inviteHash} {
-      allow get: if isSignedIn() && isValidId(inviteHash);
+      allow get: if isVerified() && isValidId(inviteHash);
       allow list: if hasTeacherPermission('students');
       allow create, update: if isValidId(inviteHash) && isValidPortalInvite(incoming()) && (
         hasTeacherPermission('students')
         || (
           request.method == 'update'
-          && isSignedIn()
+          && isVerified()
           && existing().used == false
           && incoming().used == true
           && incoming().claimedByUid == request.auth.uid
+          && incoming().inviteHash == existing().inviteHash
+          && incoming().role == existing().role
+          && incoming().studentId == existing().studentId
           && incoming().diff(existing()).affectedKeys().hasOnly(['used', 'claimedByUid'])
         )
       );
@@ -1594,37 +1682,46 @@ service cloud.firestore {
     match /userLinks/{uid} {
       allow get: if hasTeacherPermission('students') || (isSignedIn() && request.auth.uid == uid);
       allow list: if hasTeacherPermission('students');
-      allow create, update: if isValidId(uid) && (
-        (request.method == 'create' && isValidUserLink(incoming()) && (
-          hasTeacherPermission('students') || (
-            isSignedIn()
-            && request.auth.uid == uid
-            && exists(/databases/$(database)/documents/portalInvites/$(incoming().inviteHash))
-            && getAfter(/databases/$(database)/documents/portalInvites/$(incoming().inviteHash)).data.claimedByUid == request.auth.uid
-            && incoming().role == get(/databases/$(database)/documents/portalInvites/$(incoming().inviteHash)).data.role
-            && incoming().studentId == get(/databases/$(database)/documents/portalInvites/$(incoming().inviteHash)).data.studentId
-          )
-        ))
-        || (request.method == 'update' && (
-          hasTeacherPermission('students') || (
-            isSignedIn()
-            && request.auth.uid == uid
-            && incoming().uid == existing().uid
-            && incoming().role == existing().role
-            && incoming().studentId == existing().studentId
-            && incoming().diff(existing()).affectedKeys().hasOnly(['studentIds', 'inviteHash'])
-          )
-        ))
+      allow create, update: if isValidId(uid) && isValidUserLink(incoming()) && (
+        hasTeacherPermission('students') || (
+          request.method == 'create'
+          && isVerified()
+          && request.auth.uid == uid
+          && exists(/databases/$(database)/documents/portalInvites/$(incoming().inviteHash))
+          && getAfter(/databases/$(database)/documents/portalInvites/$(incoming().inviteHash)).data.claimedByUid == request.auth.uid
+          && incoming().role == get(/databases/$(database)/documents/portalInvites/$(incoming().inviteHash)).data.role
+          && incoming().studentId == get(/databases/$(database)/documents/portalInvites/$(incoming().inviteHash)).data.studentId
+        ) || (
+          request.method == 'update'
+          && isVerified()
+          && request.auth.uid == uid
+          && existing().role == 'parent'
+          && incoming().role == 'parent'
+          && incoming().uid == existing().uid
+          && incoming().studentId == existing().studentId
+          && incoming().createdAt == existing().createdAt
+          && exists(/databases/$(database)/documents/portalInvites/$(incoming().inviteHash))
+          && getAfter(/databases/$(database)/documents/portalInvites/$(incoming().inviteHash)).data.claimedByUid == request.auth.uid
+          && incoming().studentIds is list
+          && incoming().studentIds.hasAll(existing().studentIds)
+          && get(/databases/$(database)/documents/portalInvites/$(incoming().inviteHash)).data.studentId in incoming().studentIds
+          && incoming().diff(existing()).affectedKeys().hasOnly(['studentIds', 'inviteHash'])
+        )
       );
       allow delete: if hasTeacherPermission('students') && isValidId(uid);
     }
 
     match /settings/{settingId} {
-      allow get: if settingId == 'platform' || isSignedIn();
-      allow list: if isSignedIn();
+      allow get: if settingId == 'platform' || isStaffOrPortal() || isDiplomaMember();
+      allow list: if isStaffOrPortal() || isDiplomaMember();
       allow create, delete: if isOwnerEmail() && isValidId(settingId);
       allow update: if isValidId(settingId) && (
         isOwnerEmail()
+        || (
+          settingId == 'platform'
+          && hasAnyTeacherPerm(['exams', 'attendance'])
+          && incoming().diff(existing()).affectedKeys().hasOnly(['pinnedLessonFaqs', 'hallSessions', 'updatedAt'])
+        )
         || (
           settingId == 'platform'
           && isDiplomaMaster()
@@ -1641,7 +1738,7 @@ service cloud.firestore {
     }
 
     match /groups/{groupId} {
-      allow get, list: if isSignedIn();
+      allow get, list: if isStaffOrPortal();
       allow create, update: if hasAnyTeacherPerm(['students', 'attendance']) && isValidId(groupId) && isValidGroup(incoming());
       allow delete: if hasTeacherPermission('students') && isValidId(groupId);
     }
@@ -1689,7 +1786,7 @@ service cloud.firestore {
     }
 
     match /scheduleSlots/{slotId} {
-      allow get, list: if isSignedIn();
+      allow get, list: if isStaffOrPortal();
       allow create, update, delete: if hasTeacherPermission('attendance') && isValidId(slotId);
     }
 
@@ -1706,7 +1803,7 @@ service cloud.firestore {
     }
 
     match /libraryItems/{itemId} {
-      allow get, list: if hasTeacherPermission('library') || hasTeacherPermission('exams') || (isSignedIn() && resource.data.sharedWithStudents == true);
+      allow get, list: if hasAnyTeacherPerm(['library', 'exams']) || ((hasUserLink() || isDiplomaMember()) && resource.data.sharedWithStudents == true);
       allow create, update, delete: if hasTeacherPermission('library') && isValidId(itemId);
     }
 
@@ -1716,7 +1813,7 @@ service cloud.firestore {
     }
 
     match /exams/{examId} {
-      allow get, list: if hasTeacherPermission('exams') || (isSignedIn() && resource.data.published == true);
+      allow get, list: if hasTeacherPermission('exams') || ((hasUserLink() || isDiplomaMember()) && resource.data.published == true);
       allow create, update: if hasTeacherPermission('exams') && isValidId(examId) && isValidExam(incoming());
       allow delete: if hasTeacherPermission('exams') && isValidId(examId);
     }
@@ -1730,23 +1827,21 @@ service cloud.firestore {
     }
 
     match /examAttempts/{attemptId} {
-      allow get: if hasTeacherPermission('exams') || (
-        isSignedIn() && (
-          existing().studentUid == request.auth.uid
-          || isLinkedParentOf(existing().studentId)
-        )
-      );
-      allow list: if hasTeacherPermission('exams') || (isSignedIn() && resource.data.studentUid == request.auth.uid);
+      allow get: if hasTeacherPermission('exams')
+        || (isVerified() && existing().studentUid == request.auth.uid)
+        || isLinkedParentOf(existing().studentId);
+      allow list: if hasTeacherPermission('exams')
+        || (isVerified() && resource.data.studentUid == request.auth.uid)
+        || isLinkedParentOf(resource.data.studentId);
       allow create: if isValidId(attemptId) && (
         hasTeacherPermission('exams') || (
-          isSignedIn()
-          && isValidAttemptCreate(incoming())
+          isValidAttemptCreate(incoming())
           && isLinkedStudent(incoming().studentId)
         )
       );
       allow update: if isValidId(attemptId) && (
         hasTeacherPermission('exams') || (
-          isSignedIn()
+          isVerified()
           && existing().studentUid == request.auth.uid
           && isValidAttemptStudentUpdate(incoming())
           && incoming().diff(existing()).affectedKeys().hasOnly([
@@ -1758,14 +1853,11 @@ service cloud.firestore {
     }
 
     match /remedialAssignments/{assignmentId} {
-      allow get, list: if hasTeacherPermission('exams') || (
-        isSignedIn() && (isLinkedStudent(resource.data.studentId) || isLinkedParentOf(resource.data.studentId))
-      );
+      allow get, list: if hasTeacherPermission('exams') || isLinkedStudent(resource.data.studentId) || isLinkedParentOf(resource.data.studentId);
       allow create, delete: if hasTeacherPermission('exams') && isValidId(assignmentId);
       allow update: if isValidId(assignmentId) && (
         hasTeacherPermission('exams') || (
-          isSignedIn()
-          && isLinkedStudent(existing().studentId)
+          isLinkedStudent(existing().studentId)
           && incoming().studentId == existing().studentId
           && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'postScorePct', 'studentAnswers', 'completedAt'])
           && incoming().status in ['assigned', 'completed']
@@ -1774,11 +1866,9 @@ service cloud.firestore {
     }
 
     match /practiceSessions/{sessionId} {
-      allow get, list: if hasTeacherPermission('exams') || (
-        isSignedIn() && (resource.data.studentUid == request.auth.uid || isLinkedParentOf(resource.data.studentId))
-      );
+      allow get, list: if hasTeacherPermission('exams') || (isVerified() && resource.data.studentUid == request.auth.uid) || isLinkedParentOf(resource.data.studentId);
       allow create: if isValidId(sessionId) && (
-        hasTeacherPermission('exams') || (isSignedIn() && isValidPracticeSessionCreate(incoming()))
+        hasTeacherPermission('exams') || isValidPracticeSessionCreate(incoming())
       );
       allow update, delete: if hasTeacherPermission('exams') && isValidId(sessionId);
     }
@@ -1799,23 +1889,24 @@ service cloud.firestore {
     }
 
     match /groupLeaderboard/{groupId} {
-      allow get, list: if isSignedIn();
-      allow create, update: if (hasTeacherPermission('students') || hasTeacherPermission('attendance') || hasTeacherPermission('exams')) && isValidId(groupId) && isValidGroupLeaderboard(incoming());
+      allow get, list: if isStaffOrPortal();
+      allow create, update: if hasAnyTeacherPerm(['students', 'attendance', 'exams']) && isValidId(groupId) && isValidGroupLeaderboard(incoming());
       allow delete: if hasTeacherPermission('students') && isValidId(groupId);
     }
 
     match /interactiveActivities/{activityId} {
-      allow get, list: if hasTeacherPermission('library') || hasTeacherPermission('exams') || (isSignedIn() && resource.data.published == true);
+      allow get, list: if hasAnyTeacherPerm(['library', 'exams']) || ((hasUserLink() || isDiplomaMember()) && resource.data.published == true);
       allow create, update, delete: if hasTeacherPermission('library') && isValidId(activityId);
     }
 
     match /rewardStoreItems/{itemId} {
-      allow get, list: if isSignedIn();
+      allow get, list: if isStaffOrPortal();
       allow create, update: if isValidId(itemId) && (
         (hasTeacherPermission('students') && isValidRewardStoreItem(incoming()))
         || (
           request.method == 'update'
-          && isSignedIn()
+          && hasUserLink()
+          && userLinkData().role == 'student'
           && incoming().diff(existing()).affectedKeys().hasOnly(['stock'])
           && incoming().stock is number
           && existing().stock >= 1
@@ -1826,23 +1917,36 @@ service cloud.firestore {
     }
 
     match /rewardRedemptions/{redemptionId} {
-      allow get, list: if hasTeacherPermission('students') || (
-        isSignedIn() && (resource.data.studentUid == request.auth.uid || isLinkedParentOf(resource.data.studentId))
-      );
+      allow get, list: if hasTeacherPermission('students') || (isVerified() && resource.data.studentUid == request.auth.uid) || isLinkedParentOf(resource.data.studentId);
       allow create: if isValidId(redemptionId) && (
-        hasTeacherPermission('students') || (isSignedIn() && isValidRewardRedemptionCreate(incoming()))
+        hasTeacherPermission('students') || isValidRewardRedemptionCreate(incoming())
       );
       allow update, delete: if hasTeacherPermission('students') && isValidId(redemptionId);
     }
 
     match /makeupRequests/{requestId} {
-      allow get, list: if hasTeacherPermission('attendance') || (
-        isSignedIn() && (resource.data.studentUid == request.auth.uid || isLinkedParentOf(resource.data.studentId))
-      );
+      allow get, list: if hasTeacherPermission('attendance') || (isVerified() && resource.data.studentUid == request.auth.uid) || isLinkedParentOf(resource.data.studentId);
       allow create: if isValidId(requestId) && (
-        hasTeacherPermission('attendance') || (isSignedIn() && isValidMakeupRequestCreate(incoming()))
+        hasTeacherPermission('attendance') || isValidMakeupRequestCreate(incoming())
       );
       allow update, delete: if hasTeacherPermission('attendance') && isValidId(requestId);
+    }
+
+    match /hallBookings/{bookingId} {
+      allow get, list: if hasTeacherPermission('attendance') || (isVerified() && resource.data.studentUid == request.auth.uid) || isLinkedParentOf(resource.data.studentId);
+      allow create: if isValidId(bookingId) && (
+        hasTeacherPermission('attendance') || isValidHallBookingCreate(incoming())
+      );
+      allow update, delete: if hasTeacherPermission('attendance') && isValidId(bookingId);
+    }
+
+    match /hallSeatCounts/{sessionId} {
+      allow get, list: if isStaffOrPortal();
+      allow create, update: if isValidId(sessionId) && isValidHallSeatCountWrite(incoming()) && incoming().sessionId == sessionId && (
+        hasTeacherPermission('attendance')
+        || (hasUserLink() && (request.method == 'create' || incoming().bookedCount == existing().bookedCount + 1))
+      );
+      allow delete: if hasTeacherPermission('attendance') && isValidId(sessionId);
     }
 
     match /booklets/{bookletId} {
@@ -1856,17 +1960,15 @@ service cloud.firestore {
     }
 
     match /studentQuestions/{questionId} {
-      allow get, list: if hasTeacherPermission('exams') || (
-        isSignedIn() && (resource.data.studentUid == request.auth.uid || isLinkedParentOf(resource.data.studentId))
-      );
+      allow get, list: if hasTeacherPermission('exams') || (isVerified() && resource.data.studentUid == request.auth.uid) || isLinkedParentOf(resource.data.studentId);
       allow create: if isValidId(questionId) && (
-        hasTeacherPermission('exams') || (isSignedIn() && isValidStudentQuestionCreate(incoming()))
+        hasTeacherPermission('exams') || isValidStudentQuestionCreate(incoming())
       );
       allow update, delete: if hasTeacherPermission('exams') && isValidId(questionId);
     }
 
     match /liveQuizSessions/{sessionId} {
-      allow get, list: if isSignedIn();
+      allow get, list: if isStaffOrPortal() || isDiplomaMember();
       allow create, update, delete: if hasTeacherPermission('exams') && isValidId(sessionId);
     }
 
@@ -1877,24 +1979,36 @@ service cloud.firestore {
     }
 
     match /homeworkSubmissions/{submissionId} {
-      allow get, list: if hasTeacherPermission('exams') || (
-        isSignedIn() && (resource.data.studentUid == request.auth.uid || isLinkedParentOf(resource.data.studentId))
-      );
+      allow get, list: if hasTeacherPermission('exams') || (isVerified() && resource.data.studentUid == request.auth.uid) || isLinkedParentOf(resource.data.studentId);
       allow create: if isValidId(submissionId) && (
-        hasTeacherPermission('exams') || (isSignedIn() && isValidHomeworkCreate(incoming()))
+        hasTeacherPermission('exams') || isValidHomeworkCreate(incoming())
       );
       allow update, delete: if hasTeacherPermission('exams') && isValidId(submissionId);
     }
 
     match /joinRequests/{requestId} {
       allow get, list: if hasTeacherPermission('students') || (isSignedIn() && resource.data.uid == request.auth.uid);
-      allow create: if isSignedIn() && isValidId(requestId) && isValidJoinRequestCreate(incoming());
-      allow update: if hasTeacherPermission('students') && isValidId(requestId);
+      allow create, update: if isValidId(requestId) && (
+        hasTeacherPermission('students')
+        || (
+          isSignedIn()
+          && incoming().id == requestId
+          && isValidJoinRequestCreate(incoming())
+          && (
+            request.method == 'create'
+            || (
+              existing().uid == request.auth.uid
+              && existing().status == 'pending'
+              && incoming().createdAt == existing().createdAt
+            )
+          )
+        )
+      );
       allow delete: if hasTeacherPermission('students') && isValidId(requestId);
     }
 
     match /announcements/{announcementId} {
-      allow get, list: if isSignedIn();
+      allow get, list: if isStaffOrPortal();
       allow create, update, delete: if hasTeacherPermission('announcements') && isValidId(announcementId);
     }
 
@@ -1936,26 +2050,25 @@ service cloud.firestore {
 
     match /diplomaTracks/{trackId} {
       allow get, list: if isSignedIn();
-      allow create, update: if (isDiplomaMaster() || hasGlobalDiplomaPerm('curriculum_manage')) && isValidId(trackId) && isValidDiplomaTrack(incoming()) && incoming().id == trackId && (request.method == 'create' || incoming().createdAt == existing().createdAt);
-      allow delete: if (isDiplomaMaster() || hasGlobalDiplomaPerm('curriculum_manage')) && isValidId(trackId);
+      allow create, update: if hasGlobalDiplomaPerm('curriculum_manage') && isValidId(trackId) && isValidDiplomaTrack(incoming()) && incoming().id == trackId && (request.method == 'create' || incoming().createdAt == existing().createdAt);
+      allow delete: if hasGlobalDiplomaPerm('curriculum_manage') && isValidId(trackId);
     }
 
     match /diplomaCohorts/{cohortId} {
       allow get, list: if isSignedIn();
-      allow create, update: if (isDiplomaMaster() || hasGlobalDiplomaPerm('curriculum_manage')) && isValidId(cohortId) && isValidDiplomaCohort(incoming()) && incoming().id == cohortId && (request.method == 'create' || incoming().createdAt == existing().createdAt);
-      allow delete: if (isDiplomaMaster() || hasGlobalDiplomaPerm('curriculum_manage')) && isValidId(cohortId);
+      allow create, update: if hasGlobalDiplomaPerm('curriculum_manage') && isValidId(cohortId) && isValidDiplomaCohort(incoming()) && incoming().id == cohortId && (request.method == 'create' || incoming().createdAt == existing().createdAt);
+      allow delete: if hasGlobalDiplomaPerm('curriculum_manage') && isValidId(cohortId);
     }
 
     match /diplomaCourses/{courseId} {
       allow get, list: if isSignedIn();
       allow create, update: if isValidId(courseId) && isValidDiplomaCourse(incoming()) && incoming().id == courseId && (
-        isDiplomaMaster()
-        || hasGlobalDiplomaPerm('curriculum_manage')
+        hasGlobalDiplomaPerm('curriculum_manage')
         || (hasGlobalDiplomaPerm('sources') && (request.method == 'create' || incoming().createdAt == existing().createdAt))
         || (request.method == 'create' && isDiplomaDeptAdmin())
         || (request.method == 'update' && incoming().createdAt == existing().createdAt && hasDiplomaCourseAdminAnyPerm(courseId, ['sources', 'content_approval', 'curriculum_manage']))
       );
-      allow delete: if (isDiplomaMaster() || hasGlobalDiplomaPerm('curriculum_manage')) && isValidId(courseId);
+      allow delete: if hasGlobalDiplomaPerm('curriculum_manage') && isValidId(courseId);
     }
 
     match /diplomaUnits/{unitId} {
@@ -2002,8 +2115,7 @@ service cloud.firestore {
             )
             && incoming().diff(existing()).affectedKeys().hasOnly(['active', 'revokedAt', 'revokedByUid'])
           ) || (
-            isSignedIn()
-            && request.auth.token.email_verified == true
+            isVerified()
             && existing().active == true
             && (
               (
@@ -2025,8 +2137,7 @@ service cloud.firestore {
         ))
       );
       allow delete: if isValidId(inviteId) && (
-        isDiplomaMaster()
-        || (isDiplomaAnyAdmin() && (!('departmentId' in existing()) || hasDiplomaAdminPerm(existing().departmentId, 'students_manage')))
+        (isDiplomaAnyAdmin() && (!('departmentId' in existing()) || hasDiplomaAdminPerm(existing().departmentId, 'students_manage')))
         || (hasGlobalDiplomaPerm('admins_manage') && (!('adminAccessMode' in existing()) || existing().adminAccessMode == 'scoped'))
       );
     }
@@ -2143,12 +2254,12 @@ service cloud.firestore {
 
     match /diplomaDepartments/{deptId} {
       allow get, list: if isSignedIn();
-      allow create, update: if (isDiplomaMaster() || hasGlobalDiplomaPerm('curriculum_manage'))
+      allow create, update: if hasGlobalDiplomaPerm('curriculum_manage')
         && isValidId(deptId)
         && isValidDiplomaDepartment(incoming())
         && incoming().id == deptId
         && (request.method == 'create' || incoming().createdAt == existing().createdAt);
-      allow delete: if (isDiplomaMaster() || hasGlobalDiplomaPerm('curriculum_manage')) && isValidId(deptId);
+      allow delete: if hasGlobalDiplomaPerm('curriculum_manage') && isValidId(deptId);
     }
 
     match /diplomaSources/{sourceId} {
@@ -2335,8 +2446,7 @@ service cloud.firestore {
           && incoming().taskId == taskId
           && incoming().uid == subUid
           && (
-            isDiplomaMaster()
-            || hasDiplomaAdminPerm(taskDeptId(taskId), 'tasks')
+            hasDiplomaAdminPerm(taskDeptId(taskId), 'tasks')
             || (
               isDiplomaMember()
               && request.auth.uid == subUid
@@ -2351,8 +2461,7 @@ service cloud.firestore {
             )
           );
         allow delete: if isValidId(subUid) && (
-          isDiplomaMaster()
-          || hasDiplomaAdminPerm(taskDeptId(taskId), 'tasks')
+          hasDiplomaAdminPerm(taskDeptId(taskId), 'tasks')
           || (isDiplomaMember() && request.auth.uid == subUid)
         );
       }
@@ -2415,31 +2524,28 @@ service cloud.firestore {
         && (
           (request.method == 'create' && canAccessDiplomaDept(incoming().departmentId) && (isDiplomaMaster() || incoming().authorUid == request.auth.uid))
           || (request.method == 'update' && incoming().createdAt == existing().createdAt && incoming().departmentId == existing().departmentId && (
-            isDiplomaMaster()
-            || hasDiplomaAdminPerm(existing().departmentId, 'qna')
+            hasDiplomaAdminPerm(existing().departmentId, 'qna')
             || (canAccessDiplomaDept(existing().departmentId) && incoming().diff(existing()).affectedKeys().hasOnly(['repliesCount', 'updatedAt']))
             || (existing().authorUid == request.auth.uid && incoming().authorUid == existing().authorUid)
           ))
         );
       allow delete: if isValidId(questionId) && (
-        isDiplomaMaster()
-        || hasDiplomaAdminPerm(existing().departmentId, 'qna')
+        hasDiplomaAdminPerm(existing().departmentId, 'qna')
         || (isDiplomaMember() && existing().authorUid == request.auth.uid)
       );
 
       match /replies/{replyId} {
-        allow get, list: if isDiplomaMaster() || (isDiplomaMember() && canAccessDiplomaDept(qnaDeptId(questionId)));
+        allow get, list: if isDiplomaMember() && canAccessDiplomaDept(qnaDeptId(questionId));
         allow create, update: if isValidId(replyId)
           && isValidDiplomaQnaReply(incoming())
           && incoming().id == replyId
           && incoming().questionId == questionId
           && (
             (request.method == 'create' && isDiplomaMember() && incoming().departmentId == qnaDeptId(questionId) && canAccessDiplomaDept(incoming().departmentId) && (isDiplomaMaster() || incoming().authorUid == request.auth.uid))
-            || (request.method == 'update' && (isDiplomaMaster() || hasDiplomaAdminPerm(qnaDeptId(questionId), 'qna')))
+            || (request.method == 'update' && hasDiplomaAdminPerm(qnaDeptId(questionId), 'qna'))
           );
         allow delete: if isValidId(replyId) && (
-          isDiplomaMaster()
-          || hasDiplomaAdminPerm(qnaDeptId(questionId), 'qna')
+          hasDiplomaAdminPerm(qnaDeptId(questionId), 'qna')
           || (isDiplomaMember() && existing().authorUid == request.auth.uid)
         );
       }
@@ -2496,7 +2602,7 @@ service cloud.firestore {
     }
 
     match /diplomaNotifications/{notificationId} {
-      allow get, list: if isDiplomaMaster() || isDiplomaMember();
+      allow get, list: if isDiplomaMember();
       allow create, update: if isDiplomaMember() && isValidId(notificationId) && isValidDiplomaNotification(incoming()) && incoming().id == notificationId && (
         request.method == 'create'
         || isDiplomaMaster()
@@ -2524,15 +2630,13 @@ service cloud.firestore {
       allow create, update: if isDiplomaMember() && isValidId(competitionId) && isValidDiplomaCompetition(incoming()) && incoming().id == competitionId && (
         (request.method == 'create' && (isDiplomaMaster() || incoming().challengerUid == request.auth.uid))
         || (request.method == 'update' && incoming().createdAt == existing().createdAt && (
-          isDiplomaMaster()
-          || hasDiplomaAdminAnyPerm(existing().departmentId, ['exams', 'competitions_manage'])
+          hasDiplomaAdminAnyPerm(existing().departmentId, ['exams', 'competitions_manage'])
           || hasGlobalDiplomaPerm('competitions_manage')
           || incoming().diff(existing()).affectedKeys().hasOnly(['entries', 'status', 'winnerUid', 'winnerName', 'opponentUid', 'opponentName', 'updatedAt'])
         ))
       );
       allow delete: if isValidId(competitionId) && (
-        isDiplomaMaster()
-        || hasDiplomaAdminAnyPerm(existing().departmentId, ['exams', 'competitions_manage'])
+        hasDiplomaAdminAnyPerm(existing().departmentId, ['exams', 'competitions_manage'])
         || hasGlobalDiplomaPerm('competitions_manage')
         || (isDiplomaMember() && existing().challengerUid == request.auth.uid)
       );
@@ -2600,7 +2704,7 @@ service cloud.firestore {
     }
 
     match /videoLessons/{lessonId} {
-      allow get, list: if isTeacher() || isDiplomaMember() || (isSignedIn() && resource.data.published == true);
+      allow get, list: if isTeacher() || isDiplomaMember() || (hasUserLink() && resource.data.published == true);
       allow create, update: if isValidId(lessonId)
         && isValidVideoLesson(incoming())
         && incoming().id == lessonId
@@ -2611,18 +2715,16 @@ service cloud.firestore {
 
     match /videoProgress/{progressId} {
       allow get, list: if hasAnyTeacherPerm(['exams', 'students'])
-        || (isSignedIn() && (
-          resource.data.uid == request.auth.uid
-          || isLinkedStudent(resource.data.studentId)
-          || isLinkedParentOf(resource.data.studentId)
-        ));
+        || (isVerified() && resource.data.uid == request.auth.uid)
+        || isLinkedStudent(resource.data.studentId)
+        || isLinkedParentOf(resource.data.studentId);
       allow create, update: if isValidId(progressId)
         && isValidVideoProgress(incoming())
         && incoming().id == progressId
         && (
           hasTeacherPermission('exams')
           || (
-            isSignedIn()
+            isVerified()
             && incoming().uid == request.auth.uid
             && (isLinkedStudent(incoming().studentId) || isDiplomaMember())
           )
@@ -2631,7 +2733,7 @@ service cloud.firestore {
     }
 
     match /smartWhiteboards/{boardId} {
-      allow get, list: if isTeacher() || isDiplomaMember() || (isSignedIn() && resource.data.sharedWithStudents == true);
+      allow get, list: if isTeacher() || isDiplomaMember() || (hasUserLink() && resource.data.sharedWithStudents == true);
       allow create, update: if isValidId(boardId)
         && isValidSmartWhiteboard(incoming())
         && incoming().id == boardId
@@ -2640,30 +2742,38 @@ service cloud.firestore {
         && (hasAnyTeacherPerm(['library', 'exams']) || isDiplomaAnyAdmin());
     }
 
+    match /publishedPosters/{posterId} {
+      allow get, list: if isTeacher()
+        || (isDiplomaMember() && resource.data.sharedWithDiploma == true)
+        || (hasUserLink() && resource.data.sharedWithStudents == true);
+      allow create, update: if isValidId(posterId)
+        && isValidPublishedPosterDeck(incoming())
+        && incoming().id == posterId
+        && (hasAnyTeacherPerm(['library', 'exams']) || isDiplomaAnyAdmin());
+      allow delete: if isValidId(posterId)
+        && (hasAnyTeacherPerm(['library', 'exams']) || isDiplomaAnyAdmin());
+    }
+
     match /paymentTransferRequests/{requestId} {
       allow get, list: if hasTeacherPermission('payments')
-        || isOwnerEmail()
-        || (isSignedIn() && (
-          resource.data.studentUid == request.auth.uid
-          || isLinkedStudent(resource.data.studentId)
-          || isLinkedParentOf(resource.data.studentId)
-        ));
+        || (isVerified() && resource.data.studentUid == request.auth.uid)
+        || isLinkedStudent(resource.data.studentId)
+        || isLinkedParentOf(resource.data.studentId);
       allow create, update: if isValidId(requestId)
         && isValidPaymentTransferRequest(incoming())
         && incoming().id == requestId
         && (
           hasTeacherPermission('payments')
-          || isOwnerEmail()
           || (
             request.method == 'create'
-            && isSignedIn()
+            && isVerified()
             && incoming().studentUid == request.auth.uid
             && incoming().status == 'pending'
             && (isLinkedStudent(incoming().studentId) || isLinkedParentOf(incoming().studentId))
           )
         )
         && (request.method == 'create' || incoming().createdAt == existing().createdAt);
-      allow delete: if isValidId(requestId) && (hasTeacherPermission('payments') || isOwnerEmail());
+      allow delete: if isValidId(requestId) && hasTeacherPermission('payments');
     }
 
     match /deletedRecords/{recordId} {
@@ -2671,7 +2781,7 @@ service cloud.firestore {
       allow create: if isValidId(recordId)
         && isValidDeletedRecord(incoming())
         && incoming().id == recordId
-        && (isOwnerEmail() || isTeacher() || isDiplomaAnyAdmin())
+        && (isTeacher() || isDiplomaAnyAdmin())
         && incoming().deletedByUid == request.auth.uid;
       allow update, delete: if isValidId(recordId) && isOwnerEmail();
     }
@@ -2692,12 +2802,11 @@ service cloud.firestore {
 
     match /securityAlerts/{alertId} {
       allow get, list, update, delete: if isOwnerEmail();
-      allow create: if isSignedIn()
-        && isValidId(alertId)
+      allow create: if isValidId(alertId)
         && isValidSecurityAlert(incoming())
         && incoming().id == alertId
         && incoming().actorUid == request.auth.uid
-        && (isOwnerEmail() || isTeacher() || isDiplomaAnyAdmin());
+        && (isTeacher() || isDiplomaAnyAdmin());
     }
 
     match /backupSnapshots/{snapshotId} {
@@ -2711,13 +2820,55 @@ service cloud.firestore {
     }
 
     match /whatsappDispatchLogs/{logId} {
-      allow get, list: if isOwnerEmail() || isTeacher() || isDiplomaAnyAdmin();
+      allow get, list: if isTeacher() || isDiplomaAnyAdmin();
       allow create: if isValidId(logId)
-        && isSignedIn()
         && isValidWhatsappDispatchLog(incoming())
         && incoming().id == logId
         && (isOwnerEmail() || ((isTeacher() || isDiplomaAnyAdmin()) && incoming().sentByUid == request.auth.uid));
       allow update, delete: if false;
+    }
+
+    match /curriculumEntries/{entryId} {
+      allow get, list: if isTeacher() || isDiplomaMember() || (hasUserLink() && resource.data.approvedForOutputs == true);
+      allow create, update: if isValidId(entryId) && canManageContentProd() && isValidCurriculumEntry(incoming()) && incoming().id == entryId;
+      allow delete: if isValidId(entryId) && canManageContentProd();
+    }
+
+    match /curriculumSyncRuns/{runId} {
+      allow get, list: if canManageContentProd();
+      allow create: if isValidId(runId) && canManageContentProd() && isValidCurriculumSyncRun(incoming()) && incoming().id == runId;
+      allow update: if false;
+      allow delete: if isValidId(runId) && isOwnerEmail();
+    }
+
+    match /designCatalog/{templateId} {
+      allow get, list: if isTeacher() || isDiplomaMember() || hasUserLink();
+      allow create, update: if isValidId(templateId) && canManageContentProd() && isValidDesignCatalogTemplate(incoming()) && incoming().id == templateId;
+      allow delete: if isValidId(templateId) && isOwnerEmail();
+    }
+
+    match /curriculumNotebooks/{notebookId} {
+      allow get, list: if isTeacher() || isDiplomaMember() || (hasUserLink() && resource.data.status == 'approved');
+      allow create, update: if isValidId(notebookId) && canManageContentProd() && isValidCurriculumNotebook(incoming()) && incoming().id == notebookId;
+      allow delete: if isValidId(notebookId) && (isOwnerEmail() || hasTeacherPermission('library'));
+    }
+
+    match /generatedProducts/{productId} {
+      allow get, list: if isTeacher() || isDiplomaMember() || (hasUserLink() && resource.data.status == 'approved' && resource.data.sharedWithStudents == true);
+      allow create, update: if isValidId(productId) && canManageContentProd() && isValidGeneratedProduct(incoming()) && incoming().id == productId;
+      allow delete: if isValidId(productId) && (isOwnerEmail() || hasAnyTeacherPerm(['library', 'exams']));
+    }
+
+    match /productionJobs/{jobId} {
+      allow get, list: if canManageContentProd();
+      allow create, update: if isValidId(jobId) && canManageContentProd() && isValidProductionJob(incoming()) && incoming().id == jobId;
+      allow delete: if isValidId(jobId) && canManageContentProd();
+    }
+
+    match /classificationPreferences/{prefId} {
+      allow get, list: if canManageContentProd();
+      allow create, update: if isValidId(prefId) && canManageContentProd() && isValidClassificationPreference(incoming()) && incoming().id == prefId;
+      allow delete: if isValidId(prefId) && (isOwnerEmail() || hasTeacherPermission('library'));
     }
   }
 }

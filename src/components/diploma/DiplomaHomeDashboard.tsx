@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Bell,
   BookOpen,
@@ -15,9 +15,13 @@ import {
   Users,
 } from 'lucide-react';
 import {
+  fetchPublishedPosterDecks,
   markDiplomaNotificationRead,
   voteInDiplomaCustomBlock,
 } from '../../services/platformService';
+import { getStudiedItemIdsLocal } from '../../lib/posterStudyUtils';
+import type { PublishedPosterDeck } from '../../types/poster';
+import { SmartStudyProgressAndReportCard } from '../SmartStudyProgressAndReportCard';
 import {
   canAccessCourse,
   canAccessDepartment,
@@ -36,6 +40,19 @@ interface DiplomaHomeDashboardProps {
 export const DiplomaHomeDashboard: React.FC<DiplomaHomeDashboardProps> = ({ ctx }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const [diplomaPosters, setDiplomaPosters] = useState<PublishedPosterDeck[]>([]);
+
+  useEffect(() => {
+    let active = true;
+    fetchPublishedPosterDecks('diploma')
+      .then((list) => {
+        if (active) setDiplomaPosters(list);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const visibleCourses = useMemo(
     () => ctx.courses.filter((c) => !c.archived && canAccessCourse(ctx, c)),
@@ -530,6 +547,59 @@ export const DiplomaHomeDashboard: React.FC<DiplomaHomeDashboardProps> = ({ ctx 
           </button>
         )}
       </div>
+
+      {/* Universal Study Progress, Daily Alerts & Weekly Summary Card for Diploma Tārbawī */}
+      {(() => {
+        const studiedSet = new Set(getStudiedItemIdsLocal(ctx.currentUserUid || 'diploma_user'));
+        const visiblePosters = diplomaPosters.filter(
+          (p) => !p.departmentId || canAccessDepartment(ctx, p.departmentId)
+        );
+        const visibleExams = ctx.exams.filter(
+          (e) =>
+            (!e.isPrivate || e.createdByUid === ctx.currentUserUid) &&
+            canAccessDepartment(ctx, e.departmentId)
+        );
+        const myAttempts = ctx.attempts.filter((a) => a.ownerUid === ctx.currentUserUid);
+        const takenIds = new Set(myAttempts.map((a) => a.examId));
+        const pendingExams = visibleExams
+          .filter((e) => !takenIds.has(e.id))
+          .map((e) => ({ id: e.id, title: e.title, subject: e.courseName }));
+        const avgPct = myAttempts.length
+          ? Math.round(
+              myAttempts.reduce((sum, a) => sum + (a.scorePct || 0), 0) / myAttempts.length
+            )
+          : 0;
+        const weakMistakeCourses = Array.from(
+          new Set(
+            ctx.mistakes
+              .filter((m) => m.status === 'active_reminder')
+              .map((m) => m.courseName)
+              .filter(Boolean)
+          )
+        );
+
+        return (
+          <SmartStudyProgressAndReportCard
+            mode="diploma"
+            learnerName={ctx.currentUserName}
+            stageOrTrackLabel={myActiveDept?.name || myActiveTrack?.name || 'الدبلومة التربوية'}
+            postersCount={visiblePosters.length}
+            studiedPostersCount={visiblePosters.filter((p) => studiedSet.has(p.id)).length}
+            pendingPosters={visiblePosters
+              .filter((p) => !studiedSet.has(p.id))
+              .map((p) => ({ id: p.id, title: p.title, subject: p.subject }))}
+            pendingExams={pendingExams}
+            completedExamsCount={myAttempts.length}
+            examAveragePct={avgPct}
+            attendanceSummaryText={`النقاط المتراكمة: ${ctx.memberProfile?.points || 0} نقطة · السلسلة: ${ctx.memberProfile?.studyStreakDays || 0}`}
+            weakTopics={weakMistakeCourses}
+            strongTopics={sharedCourses.slice(0, 3).map((c) => c.name)}
+            onJumpToPosters={() => ctx.navigateHubSection('libraries')}
+            onJumpToExams={() => ctx.navigateHubSection('exams')}
+            notify={ctx.notify}
+          />
+        );
+      })()}
 
       {/* Competitions, Top #1 Honor Spotlight & Daily Streak Strip */}
       {canSeeCompetitions && (

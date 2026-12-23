@@ -10,6 +10,7 @@ import {
   FileImage,
   FileText,
   Folder,
+  Image as ImageIcon,
   LayoutGrid,
   Plus,
   RefreshCw,
@@ -25,13 +26,24 @@ import {
   X,
 } from 'lucide-react';
 import { getAuthHeader } from '../lib/firebase';
+import { formatUserError, safeParseJsonResponse } from '../lib/clipboard';
 import {
   type ActiveOcrController,
   type OcrLanguage,
   preprocessHandwrittenImage,
   recognizeHandwrittenNotesBatch,
 } from '../lib/ocrService';
-import type { Group, LibraryItem, StageType } from '../types';
+import type {
+  DeletedRecordEntry,
+  DiplomaCourse,
+  DiplomaDepartment,
+  DiplomaSource,
+  Group,
+  LibraryItem,
+  PlatformSettings,
+  StageType,
+} from '../types';
+import type { PosterDeckBlueprint, PosterLaunchPrefill, PublishedPosterDeck } from '../types/poster';
 import {
   ALL_GRADES,
   GRADES_BY_STAGE,
@@ -41,14 +53,44 @@ import {
   SYSTEMS,
 } from '../types';
 import {
+  approveCurriculumEntry,
   deleteLibraryItemById,
+  isStarterPlaceholderId,
+  loadDeletedRecordsAsOwner,
   makeId,
+  permanentlyDeleteTrashRecordAsOwner,
+  purgeStarterPlaceholderRecords,
+  restoreDeletedRecordAsOwner,
+  saveCurriculumEntry,
   saveLibraryItem,
+  savePublishedPosterDeck,
   saveQuestionBankItem,
 } from '../services/platformService';
+import {
+  CURRICULUM_EDUCATION_SYSTEMS,
+  CURRICULUM_STAGES_TREE,
+  CURRICULUM_SUBJECTS_CATALOG,
+  CURRICULUM_TERMS,
+  DEFAULT_ACADEMIC_YEARS,
+  type CurriculumEntry,
+} from '../types/curriculum';
+import type { DesignCatalogTemplate } from '../types/designCatalog';
+import type { NavSection } from './DashboardView';
 import { ConfirmModal } from './TeacherBrand';
 import { GoogleAiAuditPanel } from './GoogleAIAssistantBar';
 import { SmartLibraryIngestionModal } from './SmartLibraryIngestionModal';
+import {
+  LegacyLibraryScannerPanel,
+  SmartAutoClassifyModal,
+  SmartHierarchyExplorer,
+  UnifiedCrossLibrarySearch,
+} from './SmartLibraryEnhancements';
+import type {
+  ClassificationPreference,
+  CurriculumNotebook,
+  GeneratedContentProduct,
+} from '../types/productionCenter';
+import type { Exam, QuestionBankItem } from '../types';
 
 interface NoteImagePage {
   id: string;
@@ -65,12 +107,35 @@ interface LibraryViewProps {
   groups?: Group[];
   subjects?: string[];
   customFolders?: string[];
+  settings?: PlatformSettings;
+  curriculumEntries?: CurriculumEntry[];
+  curriculumNotebooks?: CurriculumNotebook[];
+  generatedProducts?: GeneratedContentProduct[];
+  classificationPreferences?: ClassificationPreference[];
+  questionBank?: QuestionBankItem[];
+  exams?: Exam[];
+  designCatalog?: DesignCatalogTemplate[];
+  publishedPosterDecks?: PublishedPosterDeck[];
+  diplomaSources?: DiplomaSource[];
+  diplomaDepartments?: DiplomaDepartment[];
+  diplomaCourses?: DiplomaCourse[];
+  isOwner?: boolean;
   initialAddOpen?: boolean;
   subAction?: string;
   subActionNonce?: number;
   onRefresh: () => Promise<void>;
+  onPatchLibraryAndCurriculum?: (patch: {
+    libraryItems?: LibraryItem[];
+    curriculumEntries?: CurriculumEntry[];
+    settings?: PlatformSettings;
+  }) => void;
+  onNavigateToSection?: (section: NavSection, subAction?: string) => void;
+  onOpenProductionCenter?: (prefill?: { stage?: string; grade?: string; subject?: string; system?: string }) => void;
+  onOpenPosterDeckInStudio?: (deck: PublishedPosterDeck) => void;
   onCreateExamFromItem: (item: LibraryItem) => void;
   onCreateExamFromItems?: (items: LibraryItem[]) => void;
+  onOpenItemInPosterStudio?: (item: LibraryItem) => void;
+  onOpenPosterPrefillInStudio?: (prefill: PosterLaunchPrefill) => void;
   notify: (type: 'success' | 'error' | 'info', text: string) => void;
 }
 
@@ -86,21 +151,58 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   groups = [],
   subjects,
   customFolders = [],
+  settings,
+  curriculumEntries = [],
+  curriculumNotebooks = [],
+  generatedProducts = [],
+  classificationPreferences = [],
+  questionBank = [],
+  exams = [],
+  designCatalog: _designCatalog = [],
+  publishedPosterDecks = [],
+  diplomaSources = [],
+  diplomaDepartments = [],
+  diplomaCourses = [],
+  isOwner = false,
   initialAddOpen = false,
   subAction,
   subActionNonce,
   onRefresh,
+  onPatchLibraryAndCurriculum,
+  onNavigateToSection,
+  onOpenProductionCenter,
+  onOpenPosterDeckInStudio,
   onCreateExamFromItem,
   onCreateExamFromItems,
+  onOpenItemInPosterStudio,
+  onOpenPosterPrefillInStudio,
   notify,
 }) => {
   const subjectOptions = subjects && subjects.length > 0 ? subjects : SUBJECTS;
+  const [unifiedScope, setUnifiedScope] = useState<
+    'library' | 'hierarchy' | 'unified_search' | 'legacy_audit' | 'curriculum' | 'posters' | 'diploma'
+  >('library');
   const [librarySection, setLibrarySection] = useState<'all' | 'sources' | 'created' | 'summaries' | 'trash'>('all');
   const [viewMode, setViewMode] = useState<'grid' | 'atomic'>('grid');
+  const [autoMergeModalOpen, setAutoMergeModalOpen] = useState(false);
   const [smartIngestOpen, setSmartIngestOpen] = useState(
     Boolean(initialAddOpen && subAction !== 'upload')
   );
   const [smartIngestMode, setSmartIngestMode] = useState<'paste_only' | 'chat_atoms'>('paste_only');
+  const [autoFillOpen, setAutoFillOpen] = useState(false);
+  const [autoFillSystem, setAutoFillSystem] = useState<string>('التعليم العام');
+  const [autoFillStage, setAutoFillStage] = useState<string>('المرحلة الإعدادية');
+  const [autoFillGrade, setAutoFillGrade] = useState<string>('الصف الثاني الإعدادي');
+  const [autoFillTerm, setAutoFillTerm] = useState<string>('الترم الأول');
+  const [autoFillSubject, setAutoFillSubject] = useState<string>('الدراسات الاجتماعية');
+  const [autoFillYear, setAutoFillYear] = useState<string>(
+    settings?.academicYears?.[0] || DEFAULT_ACADEMIC_YEARS[0]
+  );
+  const [autoFillCount, setAutoFillCount] = useState<number>(4);
+  const [autoFillFocus, setAutoFillFocus] = useState<string>('');
+  const [autoFillBusy, setAutoFillBusy] = useState(false);
+  const [starterBusy, setStarterBusy] = useState(false);
+  const [oneClickPackId, setOneClickPackId] = useState<string | null>(null);
   const [trashItems, setTrashItems] = useState<TrashedLibraryEntry[]>(() => {
     try {
       const raw = localStorage.getItem(LIBRARY_TRASH_KEY);
@@ -109,6 +211,9 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       return [];
     }
   });
+  const [cloudTrashRecords, setCloudTrashRecords] = useState<DeletedRecordEntry[]>([]);
+  const [cloudTrashLoading, setCloudTrashLoading] = useState(false);
+  const [auditingCurriculumId, setAuditingCurriculumId] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const [filterGrade, setFilterGrade] = useState('');
   const [filterSubject, setFilterSubject] = useState('');
@@ -140,6 +245,12 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   const [fileMime, setFileMime] = useState('');
   const [sharedWithStudents, setSharedWithStudents] = useState(false);
   const [targetGroupIds, setTargetGroupIds] = useState<string[]>([]);
+  const [academicYear, setAcademicYear] = useState(
+    settings?.academicYears?.[0] || DEFAULT_ACADEMIC_YEARS[0]
+  );
+  const [curriculumId, setCurriculumId] = useState('');
+  const [curriculumVersionId, setCurriculumVersionId] = useState<number | undefined>(undefined);
+  const [curriculumSourceIds, setCurriculumSourceIds] = useState<string[]>([]);
   const [extracting, setExtracting] = useState(false);
   const [saving, setSaving] = useState(false);
 
@@ -269,6 +380,10 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     setFileMime('');
     setSharedWithStudents(false);
     setTargetGroupIds([]);
+    setAcademicYear(settings?.academicYears?.[0] || DEFAULT_ACADEMIC_YEARS[0]);
+    setCurriculumId('');
+    setCurriculumVersionId(undefined);
+    setCurriculumSourceIds([]);
     setHandwritingStudioFocused(focusHandwriting);
     setModalOpen(true);
   };
@@ -281,9 +396,33 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     }
   }, [trashItems]);
 
+  const refreshCloudTrash = async () => {
+    if (!isOwner) return;
+    setCloudTrashLoading(true);
+    try {
+      const records = await loadDeletedRecordsAsOwner();
+      setCloudTrashRecords(records);
+    } catch {
+      // ignore offline read errors
+    } finally {
+      setCloudTrashLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (isOwner && librarySection === 'trash') {
+      void refreshCloudTrash();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOwner, librarySection]);
+
   useEffect(() => {
     if (!subAction) return;
-    if (subAction === 'sources') {
+    setUnifiedScope('library');
+    if (subAction === 'all') {
+      setLibrarySection('all');
+      setFilterType('');
+    } else if (subAction === 'sources') {
       setLibrarySection('sources');
       setFilterType('');
     } else if (subAction === 'created') {
@@ -334,6 +473,10 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     setFileMime(item.fileMime || '');
     setSharedWithStudents(Boolean(item.sharedWithStudents));
     setTargetGroupIds(item.targetGroupIds || []);
+    setAcademicYear(item.academicYear || settings?.academicYears?.[0] || DEFAULT_ACADEMIC_YEARS[0]);
+    setCurriculumId(item.curriculumId || '');
+    setCurriculumVersionId(item.curriculumVersionId);
+    setCurriculumSourceIds(item.curriculumSourceIds || []);
     setHandwritingStudioFocused(false);
     setModalOpen(true);
   };
@@ -508,6 +651,12 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       return;
     }
 
+    if (firstFile.size > 50 * 1024 * 1024) {
+      notify('error', 'حجم الملف يتجاوز الحد المسموح (50 ميجابايت).');
+      e.target.value = '';
+      return;
+    }
+
     setExtracting(true);
     try {
       const formData = new FormData();
@@ -518,20 +667,30 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         headers,
         body: formData,
       });
-      const data = (await resp.json()) as {
+      const rawBody = await resp.text();
+      let data: {
         extractedText?: string;
         extractionMethod?: string;
         warning?: string;
         error?: string;
         fileName?: string;
         fileMime?: string;
-      };
+      } = {};
+      try {
+        data = JSON.parse(rawBody) as typeof data;
+      } catch {
+        data = { error: !resp.ok ? `تعذر قراءة الملف (HTTP ${resp.status}).` : undefined };
+      }
       if (!resp.ok) {
         notify('error', data.error || 'تعذر قراءة الملف.');
         return;
       }
       setFileName(data.fileName || firstFile.name);
-      setFileMime(data.fileMime || firstFile.type);
+      setFileMime(
+        data.fileMime ||
+          firstFile.type ||
+          (firstFile.name.toLowerCase().endsWith('.pdf') ? 'application/pdf' : '')
+      );
       if (!title.trim()) {
         setTitle(firstFile.name.replace(/\.[^/.]+$/, ''));
       }
@@ -540,7 +699,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         notify(
           'success',
           data.extractionMethod === 'ocr'
-            ? 'تم استخراج النص من المستند الممسوح بنجاح.'
+            ? 'تم استخراج النص من مستند الـ PDF الممسوح بنجاح.'
             : 'تم استخراج نص الملف بنجاح.'
         );
       } else if (data.warning) {
@@ -567,13 +726,13 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         headers,
         body: formData,
       });
-      const data = (await resp.json()) as {
+      const data = await safeParseJsonResponse<{
         extractedText?: string;
         error?: string;
         warning?: string;
-      };
+      }>(resp);
       if (!resp.ok) {
-        notify('error', data.error || 'تعذر التحليل بالذكاء الاصطناعي.');
+        notify('error', formatUserError(data.error, 'تعذر التحليل بالذكاء الاصطناعي.'));
         return;
       }
       const aiText = (data.extractedText || '').trim();
@@ -649,6 +808,11 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       fileMime,
       sharedWithStudents,
       targetGroupIds: sharedWithStudents ? targetGroupIds : [],
+      ...(academicYear ? { academicYear } : {}),
+      ...(curriculumId ? { curriculumId } : {}),
+      ...(curriculumVersionId ? { curriculumVersionId } : {}),
+      ...(curriculumSourceIds.length > 0 ? { curriculumSourceIds } : {}),
+      ...(editingItem?.designTemplateId ? { designTemplateId: editingItem.designTemplateId } : {}),
       createdAt: editingItem?.createdAt || new Date().toISOString(),
     };
 
@@ -688,7 +852,216 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     URL.revokeObjectURL(url);
   };
 
+  const legacyStarterCount = useMemo(
+    () =>
+      items.filter((i) => isStarterPlaceholderId(i.id)).length +
+      curriculumEntries.filter((c) => isStarterPlaceholderId(c.id)).length,
+    [items, curriculumEntries]
+  );
+
+  const handlePurgeStarterPlaceholders = async () => {
+    setStarterBusy(true);
+    try {
+      const res = await purgeStarterPlaceholderRecords({
+        existingCurriculum: curriculumEntries,
+        existingLibrary: items,
+      });
+      onPatchLibraryAndCurriculum?.({
+        curriculumEntries: res.curriculumEntries,
+        libraryItems: res.libraryItems,
+      });
+      await onRefresh();
+      if (res.removedCount > 0) {
+        notify(
+          'success',
+          `تم تنظيف وحذف ${res.removedCount} عنصر تجريبي قديم. يمكنك الآن الجلب المباشر عبر بحث Google الرسمي أو رفع ملفات PDF.`
+        );
+      } else {
+        notify('info', 'المكتبة نظيفة بالفعل ولا تحتوي على بيانات تجريبية قديمة.');
+      }
+    } catch {
+      notify('error', 'تعذر تنظيف البيانات التجريبية القديمة.');
+    } finally {
+      setStarterBusy(false);
+    }
+  };
+
+  const handleRunAiAutoPopulate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAutoFillBusy(true);
+    try {
+      const authHeader = await getAuthHeader();
+      const resp = await fetch('/api/curriculum/auto-populate-stage', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeader },
+        body: JSON.stringify({
+          academicYear: autoFillYear,
+          educationSystem: autoFillSystem,
+          stage: autoFillStage,
+          grade: autoFillGrade,
+          term: autoFillTerm,
+          subject: autoFillSubject,
+          lessonCount: autoFillCount,
+          customFocus: autoFillFocus.trim(),
+        }),
+      });
+      const rawBody = await resp.text();
+      let data: {
+        lessons?: Array<{
+          unit: string;
+          unitOrder?: number;
+          lesson: string;
+          lessonOrder?: number;
+          summary: string;
+          objectives?: string[];
+          keyConcepts?: string[];
+          extractedText: string;
+          sources?: Array<{
+            id: string;
+            title: string;
+            url: string;
+            domain: string;
+            tier: 'official_moe' | 'official_azhar' | 'trusted_edu' | 'manual_upload';
+            fileType: 'html' | 'pdf' | 'docx' | 'txt' | 'manual' | 'search_grounding';
+            reliabilityScore: number;
+            fetchedAt: string;
+            status: 'extracted' | 'found' | 'missing';
+          }>;
+        }>;
+        entries?: Array<{
+          unit: string;
+          unitOrder?: number;
+          lesson: string;
+          lessonOrder?: number;
+          summary: string;
+          objectives?: string[];
+          keyConcepts?: string[];
+          extractedText: string;
+          sources?: Array<{
+            id: string;
+            title: string;
+            url: string;
+            domain: string;
+            tier: 'official_moe' | 'official_azhar' | 'trusted_edu' | 'manual_upload';
+            fileType: 'html' | 'pdf' | 'docx' | 'txt' | 'manual' | 'search_grounding';
+            reliabilityScore: number;
+            fetchedAt: string;
+            status: 'extracted' | 'found' | 'missing';
+          }>;
+        }>;
+        citations?: Array<{ title: string; uri: string }>;
+        error?: string;
+      } = {};
+      try {
+        data = JSON.parse(rawBody) as typeof data;
+      } catch {
+        data = { error: !resp.ok ? `تعذر قراءة استجابة الخادم (HTTP ${resp.status}).` : undefined };
+      }
+      const generatedList =
+        Array.isArray(data.lessons) && data.lessons.length > 0
+          ? data.lessons
+          : Array.isArray(data.entries)
+          ? data.entries
+          : [];
+      if (!resp.ok || generatedList.length === 0) {
+        notify('error', data.error || 'تعذر جلب دروس المنهج عبر بحث Google.');
+        return;
+      }
+
+      const now = new Date().toISOString();
+      let savedCount = 0;
+      for (const lsn of generatedList) {
+        const entry: CurriculumEntry = {
+          id: makeId('cur'),
+          academicYear: autoFillYear,
+          educationSystem: autoFillSystem,
+          branch: 'عام',
+          stage: autoFillStage,
+          grade: autoFillGrade,
+          term: autoFillTerm,
+          subject: autoFillSubject,
+          unit: lsn.unit || 'الوحدة الأولى',
+          unitOrder: lsn.unitOrder || 1,
+          lesson: lsn.lesson,
+          lessonOrder: lsn.lessonOrder || savedCount + 1,
+          summary: lsn.summary || '',
+          objectives: lsn.objectives || [],
+          keyConcepts: lsn.keyConcepts || [],
+          extractedText: lsn.extractedText || lsn.summary || lsn.lesson,
+          sources: (lsn.sources || []).map((s) => ({
+            ...s,
+            fileType:
+              s.fileType === 'html' || s.fileType === 'pdf' || s.fileType === 'docx'
+                ? s.fileType
+                : s.fileType === 'txt' || s.fileType === 'search_grounding'
+                ? 'text'
+                : 'manual',
+          })),
+          status: 'معتمد',
+          approvalStatus: 'approved',
+          approvedForOutputs: true,
+          activeVersionNumber: 1,
+          versions: [],
+          createdAt: now,
+          updatedAt: now,
+        };
+        await saveCurriculumEntry(entry);
+        await approveCurriculumEntry(entry, 'جلب واعتماد عبر بحث Google الرسمي');
+        savedCount += 1;
+      }
+
+      await onRefresh();
+      setAutoFillOpen(false);
+      const citeCount = Array.isArray(data.citations) ? data.citations.length : 0;
+      notify(
+        'success',
+        `تم البحث عبر Google وجلب ${savedCount} دروس موثقة لـ "${autoFillGrade} — ${autoFillSubject}"${
+          citeCount > 0 ? ` (${citeCount} مرجع)` : ''
+        } ومزامنتها في المكتبة ومركز المناهج!`
+      );
+    } catch {
+      notify('error', 'حدث خطأ أثناء الاتصال بالخادم للبحث وتعبئة المرحلة.');
+    } finally {
+      setAutoFillBusy(false);
+    }
+  };
+
   const activePage = notePages[activePageIndex] || null;
+
+  const filteredUnifiedCurriculum = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return curriculumEntries.filter((e) => {
+      if (filterGrade && e.grade !== filterGrade) return false;
+      if (filterSubject && e.subject !== filterSubject) return false;
+      if (!q) return true;
+      return `${e.lesson} ${e.unit} ${e.subject} ${e.grade} ${e.educationSystem} ${e.summary} ${e.extractedText}`
+        .toLowerCase()
+        .includes(q);
+    });
+  }, [curriculumEntries, filterGrade, filterSubject, search]);
+
+  const filteredUnifiedPosters = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return publishedPosterDecks.filter((d) => {
+      if (filterGrade && d.grade !== filterGrade) return false;
+      if (filterSubject && d.subject !== filterSubject) return false;
+      if (!q) return true;
+      return `${d.title} ${d.subject} ${d.grade} ${d.unit || ''} ${d.lesson || ''}`
+        .toLowerCase()
+        .includes(q);
+    });
+  }, [publishedPosterDecks, filterGrade, filterSubject, search]);
+
+  const filteredUnifiedDiploma = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return diplomaSources.filter((ds) => {
+      if (filterSubject && ds.courseName !== filterSubject) return false;
+      if (!q) return true;
+      return `${ds.title} ${ds.courseName} ${ds.summary || ''} ${ds.extractedText}`
+        .toLowerCase()
+        .includes(q);
+    });
+  }, [diplomaSources, filterSubject, search]);
 
   return (
     <div className="space-y-6">
@@ -696,23 +1069,42 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h2 className="text-lg font-display font-bold">
-            المكتبة التعليمية المركزية (<span className="tabular-nums">{items.length}</span>)
+            المكتبة التعليمية الموحدة (<span className="tabular-nums">{items.length + curriculumEntries.length + publishedPosterDecks.length + diplomaSources.length}</span>)
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            محرك بحث نصي متكامل، وتحويل المذكرات المكتوبة يدوياً عبر Tesseract.js، ورفع ملفات PDF وWord
+            وصول موحد للمكتبة المركزية + دروس مركز المناهج + البوسترات المصوّرة + مكتبة الدبلومة التربوية، مع تعبئة ذكية لأي مرحلة
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setAutoFillOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white px-3.5 py-2.5 text-xs font-extrabold min-h-[42px] whitespace-nowrap shrink-0 shadow-sm"
+          >
+            <Sparkles className="w-4 h-4" />
+            <span>جلب منهج عبر بحث Google</span>
+          </button>
+          {legacyStarterCount > 0 && (
+            <button
+              type="button"
+              disabled={starterBusy}
+              onClick={() => void handlePurgeStarterPlaceholders()}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-rose-300 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-200 px-3.5 py-2.5 text-xs font-bold min-h-[42px] whitespace-nowrap shrink-0 disabled:opacity-60"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>حذف البيانات التجريبية القديمة ({legacyStarterCount})</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {
               setSmartIngestMode('paste_only');
               setSmartIngestOpen(true);
             }}
-            className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-l from-[#0A192F] to-[#162C4E] border-2 border-[#C89B3C] text-white px-4 py-2.5 text-sm font-bold min-h-[44px] whitespace-nowrap shrink-0 shadow-sm hover:opacity-95 transition-opacity"
+            className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-l from-[#0A192F] to-[#162C4E] border-2 border-[#C89B3C] text-white px-4 py-2.5 text-xs font-bold min-h-[42px] whitespace-nowrap shrink-0 shadow-sm hover:opacity-95 transition-opacity"
           >
             <Wand2 className="w-4 h-4 text-[#D4AF37]" />
-            <span>إضافة نص كتابي (لصق / إمساك النص)</span>
+            <span>المساعد التلقائي (نص/ملف ← تلخيص + انفوجرافيك)</span>
           </button>
           <button
             type="button"
@@ -720,7 +1112,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               setSmartIngestMode('chat_atoms');
               setSmartIngestOpen(true);
             }}
-            className="inline-flex items-center gap-2 rounded-xl border border-[#C89B3C]/60 bg-slate-900/5 dark:bg-slate-800/80 hover:bg-[#C89B3C]/15 text-slate-800 dark:text-slate-100 px-3.5 py-2.5 text-sm font-semibold min-h-[44px] whitespace-nowrap shrink-0 transition-colors"
+            className="inline-flex items-center gap-2 rounded-xl border border-[#C89B3C]/60 bg-slate-900/5 dark:bg-slate-800/80 hover:bg-[#C89B3C]/15 text-slate-800 dark:text-slate-100 px-3.5 py-2.5 text-xs font-semibold min-h-[42px] whitespace-nowrap shrink-0 transition-colors"
           >
             <Bot className="w-4 h-4 text-[#C89B3C]" />
             <span>تقسيم كتاب لدروس (دردشة)</span>
@@ -728,15 +1120,23 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           <button
             type="button"
             onClick={() => openNew(true)}
-            className="inline-flex items-center gap-2 rounded-xl border border-[#C89B3C] bg-[#C89B3C]/10 hover:bg-[#C89B3C]/20 text-amber-900 dark:text-amber-200 px-4 py-2.5 text-sm font-semibold min-h-[44px] whitespace-nowrap shrink-0 transition-colors"
+            className="inline-flex items-center gap-2 rounded-xl border border-[#C89B3C] bg-[#C89B3C]/10 hover:bg-[#C89B3C]/20 text-amber-900 dark:text-amber-200 px-3.5 py-2.5 text-xs font-semibold min-h-[42px] whitespace-nowrap shrink-0 transition-colors"
           >
             <ScanText className="w-4 h-4 text-[#C89B3C]" />
-            <span>تحويل مذكرة مكتوبة يدوياً (Tesseract)</span>
+            <span>تحويل مذكرة مكتوبة يدوياً</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setAutoMergeModalOpen(true)}
+            className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-l from-amber-600 to-[#C89B3C] text-[#0A192F] px-4 py-2.5 text-xs font-extrabold min-h-[42px] whitespace-nowrap shrink-0 shadow-sm hover:opacity-95"
+          >
+            <Sparkles className="w-4 h-4" />
+            <span>لصق / رفع وتصنيف ودمج تراكمي</span>
           </button>
           <button
             type="button"
             onClick={() => openNew(false)}
-            className="inline-flex items-center gap-2 rounded-xl bg-[#0A192F] text-white px-4 py-2.5 text-sm font-semibold min-h-[44px] whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-2 rounded-xl bg-[#0A192F] text-white px-3.5 py-2.5 text-xs font-semibold min-h-[42px] whitespace-nowrap shrink-0"
           >
             <Plus className="w-4 h-4 text-[#D4AF37]" />
             <span>رفع ملف PDF/Word أو تحرير يدوي</span>
@@ -744,6 +1144,132 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         </div>
       </div>
 
+      {/* Unified Libraries Hub Strip + Smart Views */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+        {(
+          [
+            {
+              id: 'library' as const,
+              title: 'المكتبة المركزية',
+              sub: 'الملخصات، المذكرات، الملفات المرفوعة',
+              count: items.length,
+            },
+            {
+              id: 'hierarchy' as const,
+              title: 'الشجرة الهرمية للمناهج',
+              sub: 'المرحلة ← الصف ← المادة ← الوحدات ← الدروس',
+              count: curriculumEntries.length,
+            },
+            {
+              id: 'unified_search' as const,
+              title: 'البحث الموحد الشامل (7)',
+              sub: 'الملفات، الدروس، المذكرات، الأسئلة، البوسترات',
+              count: items.length + curriculumEntries.length + curriculumNotebooks.length + generatedProducts.length,
+            },
+            {
+              id: 'legacy_audit' as const,
+              title: 'فحص المكتبة القديمة',
+              sub: 'اكتشاف النواقص والتكرار والإصلاح الانتقائي',
+              count: items.filter((i) => !i.curriculumId).length,
+            },
+            {
+              id: 'curriculum' as const,
+              title: 'مكتبة مركز المناهج',
+              sub: 'عام، بكالوريا، أزهر، دبلومة (جاهز للتعديل)',
+              count: curriculumEntries.length,
+            },
+            {
+              id: 'posters' as const,
+              title: 'البوسترات والانفوجرافيك المصوّر',
+              sub: 'الملخصات والكتيبات المصممة للطلاب',
+              count: publishedPosterDecks.length,
+            },
+            {
+              id: 'diploma' as const,
+              title: 'مكتبة الدبلومة التربوية',
+              sub: 'المقررات والملازم التربوية',
+              count: diplomaSources.length,
+            },
+          ]
+        ).map((tab) => {
+          const active = unifiedScope === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setUnifiedScope(tab.id)}
+              className={`rounded-2xl border p-3.5 text-right transition-all ${
+                active
+                  ? 'border-[#C89B3C] bg-[#0A192F] text-white shadow-md'
+                  : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1B30] hover:border-[#C89B3C]/60'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className={`text-xs font-extrabold ${active ? 'text-[#FDE68A]' : 'text-slate-900 dark:text-white'}`}>
+                  {tab.title}
+                </span>
+                <span
+                  className={`px-2 py-0.5 rounded-lg text-xs font-black tabular-nums ${
+                    active ? 'bg-[#C89B3C] text-[#0A192F]' : 'bg-slate-100 dark:bg-slate-800 text-[#C89B3C]'
+                  }`}
+                >
+                  {tab.count}
+                </span>
+              </div>
+              <p className={`text-[11px] mt-1 line-clamp-1 ${active ? 'text-slate-300' : 'text-slate-500'}`}>
+                {tab.sub}
+              </p>
+            </button>
+          );
+        })}
+      </div>
+
+      {unifiedScope === 'hierarchy' && (
+        <SmartHierarchyExplorer
+          curriculumEntries={curriculumEntries}
+          libraryItems={items}
+          settings={settings}
+          onPatchSettings={(next) => onPatchLibraryAndCurriculum?.({ settings: next })}
+          onOpenLessonInCurriculum={() => onNavigateToSection?.('curriculum_hub')}
+          onOpenItemPreview={(it) => setPreviewItem(it)}
+          onOpenProductionCenter={onOpenProductionCenter}
+          notify={notify}
+        />
+      )}
+
+      {unifiedScope === 'unified_search' && (
+        <UnifiedCrossLibrarySearch
+          libraryItems={items}
+          curriculumEntries={curriculumEntries}
+          curriculumNotebooks={curriculumNotebooks}
+          generatedProducts={generatedProducts}
+          questionBank={questionBank}
+          exams={exams}
+          publishedPosterDecks={publishedPosterDecks}
+          onNavigateToSection={onNavigateToSection}
+          onPreviewLibraryItem={(it) => setPreviewItem(it)}
+        />
+      )}
+
+      {unifiedScope === 'legacy_audit' && (
+        <LegacyLibraryScannerPanel
+          libraryItems={items}
+          curriculumEntries={curriculumEntries}
+          exams={exams}
+          curriculumNotebooks={curriculumNotebooks}
+          generatedProducts={generatedProducts}
+          publishedPosterDecks={publishedPosterDecks}
+          classificationPreferences={classificationPreferences}
+          onRefresh={onRefresh}
+          onNavigateToSection={onNavigateToSection}
+          onOpenProductionCenter={onOpenProductionCenter}
+          onOpenPosterPrefill={(it) => onOpenItemInPosterStudio?.(it)}
+          notify={notify}
+        />
+      )}
+
+      {unifiedScope === 'library' && (
+        <>
       {/* Library View Filter Tabs & Atomic Mode Switcher */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-1 p-1 rounded-xl bg-slate-200/70 dark:bg-slate-800/80 w-fit">
@@ -753,7 +1279,17 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               { id: 'sources', label: 'المصادر والمحتوى' },
               { id: 'created', label: 'مكتبة الإنتاج والإنشاء' },
               { id: 'summaries', label: 'الملخصات والمذكرات' },
-              { id: 'trash', label: `سلة المحذوفات (${trashItems.length})` },
+              {
+                id: 'trash',
+                label: `سلة المحذوفات (${
+                  isOwner && cloudTrashRecords.length > 0
+                    ? new Set([
+                        ...trashItems.map((x) => x.item.id),
+                        ...cloudTrashRecords.map((c) => c.entityId),
+                      ]).size
+                    : trashItems.length
+                })`,
+              },
             ] as const
           ).map((t) => (
             <button
@@ -805,71 +1341,159 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1B30] p-6 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100 dark:border-slate-800">
             <div>
-              <h3 className="text-base font-display font-bold">سلة المحذوفات والاستعادة</h3>
+              <h3 className="text-base font-display font-bold">
+                سلة المحذوفات السحابية والاستعادة الموحدة
+              </h3>
               <p className="text-xs text-slate-500">
-                يتم حفظ نسخة مؤقتة من أي مصدر محذوف لتتمكن من استعادته إلى المكتبة بضغطة واحدة
+                تجمع سجل المحذوفات السحابي (للمالك) ونسخ المتصفح المؤقتة لاستعادة أي مصدر أو درس بضغطة واحدة
               </p>
             </div>
-            {trashItems.length > 0 && (
-              <button
-                type="button"
-                onClick={() => {
-                  setTrashItems([]);
-                  notify('info', 'تم تفريغ سلة المحذوفات نهائياً.');
-                }}
-                className="px-3 py-1.5 rounded-lg border border-red-200 dark:border-red-900/50 text-red-600 text-xs font-semibold"
-              >
-                تفريغ السلة
-              </button>
-            )}
-          </div>
-          {trashItems.length === 0 ? (
-            <p className="py-10 text-center text-sm text-slate-400">سلة المحذوفات فارغة حالياً.</p>
-          ) : (
-            <div className="space-y-3">
-              {trashItems.map((entry) => (
-                <div
-                  key={`${entry.item.id}_${entry.deletedAt}`}
-                  className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 flex flex-wrap items-center justify-between gap-3"
+            <div className="flex flex-wrap items-center gap-2">
+              {isOwner && (
+                <button
+                  type="button"
+                  disabled={cloudTrashLoading}
+                  onClick={() => void refreshCloudTrash()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold disabled:opacity-50"
                 >
-                  <div className="min-w-0">
-                    <p className="text-sm font-bold text-slate-900 dark:text-white truncate">
-                      {entry.item.title}
-                    </p>
-                    <p className="text-xs text-slate-500 tabular-nums">
-                      {entry.item.subject} · {entry.item.grade} · حُذف في {entry.deletedAt.slice(0, 10)}
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await saveLibraryItem(entry.item);
-                        setTrashItems((prev) => prev.filter((x) => x.item.id !== entry.item.id));
-                        notify('success', `تمت استعادة "${entry.item.title}" إلى المكتبة التعليمية.`);
-                        await onRefresh();
-                      }}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#0A192F] text-white px-3 py-1.5 text-xs font-semibold"
-                    >
-                      <RefreshCw className="w-3.5 h-3.5 text-[#D4AF37]" />
-                      <span>استعادة للمكتبة</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setTrashItems((prev) => prev.filter((x) => x.item.id !== entry.item.id));
-                        notify('info', 'تم الحذف النهائي من السلة.');
-                      }}
-                      className="inline-flex items-center gap-1 rounded-lg border border-red-200 dark:border-red-900/50 text-red-600 px-3 py-1.5 text-xs font-semibold"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      <span>حذف نهائي</span>
-                    </button>
-                  </div>
-                </div>
-              ))}
+                  <RefreshCw className={`w-3.5 h-3.5 ${cloudTrashLoading ? 'animate-spin' : ''}`} />
+                  <span>تحديث السلة السحابية</span>
+                </button>
+              )}
+              {trashItems.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTrashItems([]);
+                    notify('info', 'تم تفريغ السلة المحلية المؤقتة.');
+                  }}
+                  className="px-3 py-1.5 rounded-lg border border-red-200 dark:border-red-900/50 text-red-600 text-xs font-semibold"
+                >
+                  تفريغ السلة المحلية
+                </button>
+              )}
             </div>
-          )}
+          </div>
+
+          {(() => {
+            const cloudEntityIds = new Set(cloudTrashRecords.map((c) => c.entityId));
+            const localOnlyTrash = trashItems.filter((entry) => !cloudEntityIds.has(entry.item.id));
+            const totalItemsCount = cloudTrashRecords.length + localOnlyTrash.length;
+            if (cloudTrashLoading && cloudTrashRecords.length === 0) {
+              return <p className="py-10 text-center text-sm text-slate-400">جاري تحميل سلة المحذوفات السحابية...</p>;
+            }
+            if (totalItemsCount === 0) {
+              return <p className="py-10 text-center text-sm text-slate-400">سلة المحذوفات فارغة حالياً.</p>;
+            }
+            return (
+              <div className="space-y-3">
+                {cloudTrashRecords.map((rec) => (
+                  <div
+                    key={rec.id}
+                    className="rounded-xl border border-amber-200/80 dark:border-amber-900/50 bg-amber-50/20 dark:bg-slate-900/50 p-4 flex flex-wrap items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="px-2 py-0.5 rounded-md bg-[#0A192F] text-[#FDE68A] text-[10px] font-bold">
+                          سحابي موحد · {rec.entityType}
+                        </span>
+                        {rec.isCascadeBundle && (
+                          <span className="px-2 py-0.5 rounded-md bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-200 text-[10px] font-bold">
+                            حزمة جذور (+{rec.linkedRecordsCount || 0} مرتبط)
+                          </span>
+                        )}
+                        <p className="text-sm font-bold text-slate-900 dark:text-white truncate">
+                          {rec.title}
+                        </p>
+                      </div>
+                      <p className="text-xs text-slate-500 tabular-nums">
+                        {rec.subtitle ? `${rec.subtitle} · ` : ''}حُذف في {String(rec.deletedAt || '').slice(0, 10)}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            await restoreDeletedRecordAsOwner(rec);
+                            setTrashItems((prev) => prev.filter((x) => x.item.id !== rec.entityId));
+                            setCloudTrashRecords((prev) => prev.filter((x) => x.id !== rec.id));
+                            notify('success', `تمت استعادة "${rec.title}" من السلة السحابية بنجاح.`);
+                            await onRefresh();
+                          } catch (err) {
+                            notify('error', formatUserError(err, 'تعذر استعادة السجل من السلة السحابية.'));
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#0A192F] text-white px-3 py-1.5 text-xs font-semibold"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5 text-[#D4AF37]" />
+                        <span>استعادة للمنصة</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            await permanentlyDeleteTrashRecordAsOwner(rec.id, rec.title);
+                            setTrashItems((prev) => prev.filter((x) => x.item.id !== rec.entityId));
+                            setCloudTrashRecords((prev) => prev.filter((x) => x.id !== rec.id));
+                            notify('info', 'تم المسح النهائي من السلة السحابية.');
+                          } catch (err) {
+                            notify('error', formatUserError(err, 'تعذر المسح النهائي من السلة.'));
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-red-200 dark:border-red-900/50 text-red-600 px-3 py-1.5 text-xs font-semibold"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>حذف نهائي</span>
+                      </button>
+                    </div>
+                  </div>
+                ))}
+
+                {localOnlyTrash.map((entry) => (
+                  <div
+                    key={`${entry.item.id}_${entry.deletedAt}`}
+                    className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 flex flex-wrap items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-sm font-bold text-slate-900 dark:text-white truncate">
+                        {entry.item.title}
+                      </p>
+                      <p className="text-xs text-slate-500 tabular-nums">
+                        نسخة متصفح · {entry.item.subject} · {entry.item.grade} · حُذف في {entry.deletedAt.slice(0, 10)}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await saveLibraryItem(entry.item);
+                          setTrashItems((prev) => prev.filter((x) => x.item.id !== entry.item.id));
+                          notify('success', `تمت استعادة "${entry.item.title}" إلى المكتبة التعليمية.`);
+                          await onRefresh();
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#0A192F] text-white px-3 py-1.5 text-xs font-semibold"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5 text-[#D4AF37]" />
+                        <span>استعادة للمكتبة</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTrashItems((prev) => prev.filter((x) => x.item.id !== entry.item.id));
+                          notify('info', 'تم الحذف النهائي من السلة.');
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-red-200 dark:border-red-900/50 text-red-600 px-3 py-1.5 text-xs font-semibold"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>حذف نهائي</span>
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            );
+          })()}
         </div>
       ) : (
         <>
@@ -1124,20 +1748,135 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     {item.unit} {item.lesson ? `— ${item.lesson}` : ''}
                   </p>
                 )}
+                {(item.curriculumId || item.academicYear) && (
+                  <div className="mt-1.5 flex flex-wrap gap-1 text-[10px] font-bold">
+                    {item.academicYear && (
+                      <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                        {item.academicYear}
+                      </span>
+                    )}
+                    {item.curriculumId && (
+                      <span className="px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300">
+                        منهج معتمد{item.curriculumVersionId ? ` v${item.curriculumVersionId}` : ''}
+                      </span>
+                    )}
+                  </div>
+                )}
                 <p className="mt-3 text-xs text-slate-500 dark:text-slate-400 line-clamp-3 leading-relaxed">
                   {item.extractedText}
                 </p>
               </div>
 
-              <div className="mt-4 pt-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
-                <button
-                  type="button"
-                  onClick={() => onCreateExamFromItem(item)}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#C89B3C]/15 text-amber-900 dark:text-amber-300 px-2.5 py-1.5 text-xs font-bold hover:bg-[#C89B3C]/25 whitespace-nowrap shrink-0"
-                >
-                  <Sparkles className="w-3.5 h-3.5" />
-                  <span>إنشاء امتحان</span>
-                </button>
+              <div className="mt-4 pt-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={oneClickPackId === item.id}
+                    onClick={async () => {
+                      if ((item.extractedText || '').trim().length < 25) {
+                        notify('info', 'أضف نصاً أوضح للمذكرة أولاً ليتم تحويلها تلقائياً.');
+                        return;
+                      }
+                      setOneClickPackId(item.id);
+                      try {
+                        notify('info', `جاري تجهيز الحزمة الكاملة لـ «${item.title}» (إنفوجرافيك كامل + مراجعة سريعة + امتحان)...`);
+                        // 1. Save quick review flashcards locally
+                        const quickLines = item.extractedText
+                          .split(/[\n.!؟]+/)
+                          .map((s) => s.trim())
+                          .filter((s) => s.length >= 20 && s.length <= 180)
+                          .slice(0, 12);
+                        try {
+                          localStorage.setItem(
+                            `quick_cards_${item.id}`,
+                            JSON.stringify({ title: item.title, cards: quickLines, updatedAt: new Date().toISOString() })
+                          );
+                        } catch {
+                          // ignore localStorage error
+                        }
+                        // 2. Compose & publish complete zero-truncation infographic
+                        const headers = await getAuthHeader();
+                        const resp = await fetch('/api/poster-studio/compose', {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json', ...headers },
+                          body: JSON.stringify({
+                            text: item.extractedText.trim(),
+                            mode: 'auto',
+                            title: item.title,
+                            subject: item.subject || 'عام',
+                            grade: item.grade || 'الكل',
+                            stage: item.stage || 'المرحلة الإعدادية',
+                            term: 'الترم الأول 2026 / 2027',
+                            teacherName: settings?.teacherName || 'MR. Ahmed Aboo',
+                            teacherSubtitle: `معلم ${item.subject || ''}`,
+                            phonePrimary: settings?.phones?.[0] || '',
+                            themeId: 'royal_navy_gold',
+                            includeAnswerKey: true,
+                            density: 'balanced',
+                            fidelityMode: 'strict_original',
+                            targetPages: 0,
+                            pageSize: 'a4_portrait',
+                            includeIllustrations: true,
+                          }),
+                        });
+                        const data = await safeParseJsonResponse<{ blueprint?: PosterDeckBlueprint; error?: string }>(resp);
+                        if (resp.ok && data.blueprint) {
+                          const now = new Date().toISOString();
+                          await savePublishedPosterDeck({
+                            id: makeId('poster'),
+                            title: item.title.slice(0, 200),
+                            subject: item.subject || 'عام',
+                            stage: item.stage || 'المرحلة الإعدادية',
+                            grade: item.grade || 'الكل',
+                            term: '',
+                            unit: item.unit || undefined,
+                            lesson: item.lesson || undefined,
+                            audience: 'school',
+                            sharedWithStudents: true,
+                            sharedWithDiploma: false,
+                            blueprint: data.blueprint,
+                            pageCount: data.blueprint.pages.length,
+                            createdAt: now,
+                            updatedAt: now,
+                          });
+                          notify('success', `تم إنشاء ونشر الإنفوجرافيك الكامل (${data.blueprint.pages.length} صفحة) + حفظ ${quickLines.length} بطاقة مراجعة — جاري فتح منشئ الامتحان!`);
+                        } else {
+                          notify('info', `تم حفظ ${quickLines.length} بطاقة مراجعة سريعة — جاري فتح منشئ الامتحان.`);
+                        }
+                        onCreateExamFromItem(item);
+                      } catch {
+                        notify('error', 'تعذر إكمال التحويل التلقائي للإنفوجرافيك الآن — تم فتح منشئ الامتحان.');
+                        onCreateExamFromItem(item);
+                      } finally {
+                        setOneClickPackId(null);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg bg-[#D4AF37] text-[#0A192F] px-2.5 py-1.5 text-xs font-black hover:brightness-105 whitespace-nowrap shrink-0 disabled:opacity-60"
+                    title="زر واحد: يحوّل المذكرة لإنفوجرافيك كامل + بطاقات مراجعة + يفتح منشئ الامتحان"
+                  >
+                    <Wand2 className="w-3.5 h-3.5" />
+                    <span>{oneClickPackId === item.id ? 'جاري التجهيز...' : 'حزمة كاملة (زر واحد)'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onCreateExamFromItem(item)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#C89B3C]/15 text-amber-900 dark:text-amber-300 px-2.5 py-1.5 text-xs font-bold hover:bg-[#C89B3C]/25 whitespace-nowrap shrink-0"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>إنشاء امتحان</span>
+                  </button>
+                  {onOpenItemInPosterStudio && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenItemInPosterStudio(item)}
+                      className="inline-flex items-center gap-1 rounded-lg bg-[#0A192F] text-[#FDE68A] px-2.5 py-1.5 text-xs font-bold hover:bg-[#102A43] whitespace-nowrap shrink-0"
+                      title="تحويل النص إلى بوسترات وانفوجرافيك مصوّر"
+                    >
+                      <ImageIcon className="w-3.5 h-3.5" />
+                      <span>إنفوجرافيك كامل</span>
+                    </button>
+                  )}
+                </div>
                 <div className="flex items-center gap-1">
                   <button
                     type="button"
@@ -1190,6 +1929,344 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         </div>
       )}
         </>
+      )}
+        </>
+      )}
+
+      {/* Unified Tab 2: Curriculum Hub Entries */}
+      {unifiedScope === 'curriculum' && (
+        <div className="space-y-4">
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1B30] p-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex-1 min-w-[220px] relative">
+              <Search className="w-4 h-4 text-slate-400 absolute right-3 top-3" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="ابحث داخل دروس مركز المناهج لكل المراحل..."
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 pr-9 pl-3 py-2 text-sm"
+              />
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setAutoFillOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 text-white px-3.5 py-2 text-xs font-bold whitespace-nowrap"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>توليد وتعبئة دروس مرحلة جديدة</span>
+              </button>
+              {onNavigateToSection && (
+                <button
+                  type="button"
+                  onClick={() => onNavigateToSection('curriculum_hub')}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#0A192F] text-[#FDE68A] px-3.5 py-2 text-xs font-bold whitespace-nowrap"
+                >
+                  <BookOpen className="w-3.5 h-3.5" />
+                  <span>فتح مركز المناهج للتعديل الكامل</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {filteredUnifiedCurriculum.length === 0 ? (
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1B30] p-10 text-center space-y-3">
+              <p className="text-sm font-bold">لا توجد دروس مطابقة في مركز المناهج</p>
+              <button
+                type="button"
+                onClick={() => setAutoFillOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 text-white px-4 py-2 text-xs font-extrabold"
+              >
+                <Sparkles className="w-4 h-4" />
+                <span>بحث وجلب المنهج الرسمي عبر Google</span>
+              </button>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+              {filteredUnifiedCurriculum.map((ce) => (
+                <div
+                  key={ce.id}
+                  className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1B30] p-4 flex flex-col justify-between gap-3"
+                >
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                      <span className="px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 font-bold">
+                        {ce.educationSystem}
+                      </span>
+                      <span className="text-slate-500 font-semibold">{ce.academicYear}</span>
+                    </div>
+                    <h3 className="text-sm font-display font-bold text-slate-900 dark:text-white">
+                      {ce.lesson}
+                    </h3>
+                    <p className="text-xs text-slate-500">
+                      {ce.grade} · {ce.subject} · {ce.unit}
+                    </p>
+                    <p className="text-xs text-slate-600 dark:text-slate-300 line-clamp-3 leading-relaxed">
+                      {ce.summary || ce.extractedText}
+                    </p>
+                  </div>
+                  <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenPosterPrefillInStudio?.({
+                          title: `${ce.lesson} — ${ce.unit}`,
+                          rawText: `${ce.unit}: ${ce.lesson}\n\n${ce.summary}\n\n${ce.extractedText}`,
+                          mode: 'infographic_split',
+                          subject: ce.subject,
+                          grade: ce.grade,
+                          stage: ce.stage,
+                          system: ce.educationSystem,
+                          academicYear: ce.academicYear,
+                          curriculumId: ce.id,
+                          curriculumVersionId: ce.activeVersionNumber,
+                        })
+                      }
+                      className="inline-flex items-center gap-1 rounded-lg bg-[#0A192F] text-[#FDE68A] px-2.5 py-1.5 text-[11px] font-bold whitespace-nowrap"
+                    >
+                      <ImageIcon className="w-3.5 h-3.5" />
+                      <span>بوستر مصور</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onCreateExamFromItem({
+                          id: `cur_sync_${ce.id}`,
+                          title: `${ce.lesson} — ${ce.unit}`,
+                          stage: (ce.stage || 'المرحلة الإعدادية') as StageType,
+                          grade: ce.grade,
+                          system: ce.educationSystem,
+                          subject: ce.subject,
+                          unit: ce.unit,
+                          lesson: ce.lesson,
+                          contentType: 'ملخص',
+                          extractedText: `${ce.summary}\n\n${ce.extractedText}`,
+                          curriculumId: ce.id,
+                          createdAt: ce.createdAt,
+                        })
+                      }
+                      className="inline-flex items-center gap-1 rounded-lg bg-[#C89B3C]/15 text-amber-900 dark:text-amber-300 px-2.5 py-1.5 text-[11px] font-bold whitespace-nowrap"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" />
+                      <span>إنشاء امتحان</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setAuditingCurriculumId((cur) => (cur === ce.id ? null : ce.id))
+                      }
+                      className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-bold whitespace-nowrap ${
+                        auditingCurriculumId === ce.id
+                          ? 'border-[#C89B3C] bg-[#0A192F] text-[#FDE68A]'
+                          : 'border-emerald-300 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300'
+                      }`}
+                    >
+                      <Sparkles className="w-3 h-3" />
+                      <span>فحص وتعديل بجوجل</span>
+                    </button>
+                    {onNavigateToSection && (
+                      <button
+                        type="button"
+                        onClick={() => onNavigateToSection('curriculum_hub')}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-[11px] font-semibold"
+                      >
+                        <Edit3 className="w-3 h-3" />
+                        <span>تعديل</span>
+                      </button>
+                    )}
+                  </div>
+                  {auditingCurriculumId === ce.id && (
+                    <div className="pt-2">
+                      <GoogleAiAuditPanel
+                        mode="curriculum_entry"
+                        title={`${ce.unit} — ${ce.lesson}`}
+                        subject={ce.subject}
+                        grade={ce.grade}
+                        text={`${ce.summary ? `${ce.summary}\n\n` : ''}${ce.extractedText}`}
+                        compactLabel={`تدقيق وتعديل درس "${ce.lesson}" ببحث جوجل`}
+                        notify={notify}
+                        onApplyIssueFix={async (issue) => {
+                          const updatedText = issue.patchedText
+                            ? issue.patchedText
+                            : `${ce.extractedText}\n\n[تصحيح معتمد]: ${issue.suggestedFix}`;
+                          const updatedEntry: CurriculumEntry = {
+                            ...ce,
+                            extractedText: updatedText,
+                            updatedAt: new Date().toISOString(),
+                          };
+                          await saveCurriculumEntry(updatedEntry);
+                          onPatchLibraryAndCurriculum?.({
+                            curriculumEntries: curriculumEntries.map((x) =>
+                              x.id === ce.id ? updatedEntry : x
+                            ),
+                          });
+                          await onRefresh();
+                        }}
+                        onRestoreOriginal={async (_origItems, origText) => {
+                          if (typeof origText !== 'string') return;
+                          const restoredEntry: CurriculumEntry = {
+                            ...ce,
+                            extractedText: origText,
+                            updatedAt: new Date().toISOString(),
+                          };
+                          await saveCurriculumEntry(restoredEntry);
+                          onPatchLibraryAndCurriculum?.({
+                            curriculumEntries: curriculumEntries.map((x) =>
+                              x.id === ce.id ? restoredEntry : x
+                            ),
+                          });
+                          await onRefresh();
+                        }}
+                      />
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Unified Tab 3: Published Poster Decks */}
+      {unifiedScope === 'posters' && (
+        <div className="space-y-4">
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1B30] p-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex-1 min-w-[220px] relative">
+              <Search className="w-4 h-4 text-slate-400 absolute right-3 top-3" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="ابحث داخل البوسترات والملخصات المصورة..."
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 pr-9 pl-3 py-2 text-sm"
+              />
+            </div>
+            {onNavigateToSection && (
+              <button
+                type="button"
+                onClick={() => onNavigateToSection('poster_studio')}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#0A192F] text-[#FDE68A] px-3.5 py-2 text-xs font-bold whitespace-nowrap"
+              >
+                <ImageIcon className="w-3.5 h-3.5" />
+                <span>تصميم بوستر جديد في الاستوديو</span>
+              </button>
+            )}
+          </div>
+
+          {filteredUnifiedPosters.length === 0 ? (
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1B30] p-10 text-center text-sm text-slate-500">
+              لا توجد بوسترات منشورة بعد — يمكنك تحويل أي ملخص من المكتبة إلى بوستر مصور بضغطة زر.
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+              {filteredUnifiedPosters.map((deck) => (
+                <div
+                  key={deck.id}
+                  className="rounded-2xl border border-[#C89B3C]/40 bg-white dark:bg-[#0D1B30] p-4 flex flex-col justify-between gap-3"
+                >
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[11px] text-slate-500">
+                      <span className="font-bold text-[#C89B3C]">{deck.subject}</span>
+                      <span className="tabular-nums">{deck.pageCount} صفحات</span>
+                    </div>
+                    <h3 className="text-sm font-display font-bold text-slate-900 dark:text-white">
+                      {deck.title}
+                    </h3>
+                    <p className="text-xs text-slate-500">
+                      {deck.grade} {deck.unit ? `· ${deck.unit}` : ''}
+                    </p>
+                  </div>
+                  <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onOpenPosterDeckInStudio?.(deck)}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-[#0A192F] text-[#FDE68A] px-3 py-1.5 text-xs font-bold whitespace-nowrap"
+                    >
+                      <Edit3 className="w-3.5 h-3.5" />
+                      <span>فتح وتعديل في استوديو البوسترات</span>
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Unified Tab 4: Educational Diploma Sources */}
+      {unifiedScope === 'diploma' && (
+        <div className="space-y-4">
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1B30] p-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex-1 min-w-[220px] relative">
+              <Search className="w-4 h-4 text-slate-400 absolute right-3 top-3" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="ابحث داخل مصادر وملازم الدبلومة التربوية..."
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 pr-9 pl-3 py-2 text-sm"
+              />
+            </div>
+            {onNavigateToSection && (
+              <button
+                type="button"
+                onClick={() => onNavigateToSection('teacher_diploma')}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#0A192F] text-[#FDE68A] px-3.5 py-2 text-xs font-bold whitespace-nowrap"
+              >
+                <BookOpen className="w-3.5 h-3.5" />
+                <span>فتح مكتبة الدبلومة التربوية بالكامل</span>
+              </button>
+            )}
+          </div>
+
+          {filteredUnifiedDiploma.length === 0 ? (
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1B30] p-10 text-center text-sm text-slate-500">
+              لا توجد مصادر دبلومة مطابقة حالياً — كما تجد دروس الدبلومة التأسيسية جاهزة في المكتبة المركزية ومركز المناهج.
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+              {filteredUnifiedDiploma.map((ds) => (
+                <div
+                  key={ds.id}
+                  className="rounded-2xl border border-purple-200 dark:border-purple-900/50 bg-white dark:bg-[#0D1B30] p-4 flex flex-col justify-between gap-3"
+                >
+                  <div className="space-y-1">
+                    <p className="text-[11px] font-bold text-purple-700 dark:text-purple-300">
+                      {ds.courseName}
+                    </p>
+                    <h3 className="text-sm font-display font-bold text-slate-900 dark:text-white">
+                      {ds.title}
+                    </h3>
+                    <p className="text-xs text-slate-600 dark:text-slate-300 line-clamp-3">
+                      {ds.summary || ds.extractedText}
+                    </p>
+                  </div>
+                  <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800 flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenPosterPrefillInStudio?.({
+                          title: ds.title,
+                          rawText: ds.extractedText || ds.summary || '',
+                          mode: ds.docCategory === 'revision' ? 'final_revision' : 'infographic_split',
+                          subject: ds.courseName,
+                          stage: 'الدبلومة التربوية (التربوي)',
+                          grade: 'الدبلومة التربوية العامة (نظام السنة الواحدة)',
+                          audience: 'diploma',
+                          themeId: 'purple_pedagogy',
+                        })
+                      }
+                      className="inline-flex items-center gap-1 rounded-lg bg-[#0A192F] text-[#FDE68A] px-2.5 py-1.5 text-[11px] font-bold whitespace-nowrap"
+                    >
+                      <ImageIcon className="w-3.5 h-3.5" />
+                      <span>بوستر مصور</span>
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       )}
 
       {/* Add/Edit Library + Tesseract OCR Studio Modal */}
@@ -1323,7 +2400,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     <span>{extracting ? 'جاري استخراج الملف...' : 'اختيار ملف PDF / Word'}</span>
                     <input
                       type="file"
-                      accept=".pdf,.docx,.txt,.md,.png,.jpg,.jpeg,.webp"
+                      accept="application/pdf,.pdf,.docx,.pptx,.txt,.md,.png,.jpg,.jpeg,.webp"
                       onChange={handleDocumentOrImageUpload}
                       disabled={extracting || ocrRunning}
                       className="hidden"
@@ -1502,7 +2579,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                       onChange={(e) => setSystem(e.target.value)}
                       className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-2 text-xs"
                     >
-                      {SYSTEMS.map((s) => (
+                      {Array.from(new Set([...SYSTEMS, ...(settings?.customEducationSystems || [])])).map((s) => (
                         <option key={s} value={s}>{s}</option>
                       ))}
                     </select>
@@ -1520,6 +2597,58 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     </select>
                   </div>
                 </div>
+
+                {curriculumEntries.some((c) => c.status === 'معتمد' || c.approvalStatus === 'approved' || c.approvedForOutputs) && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold mb-1">ربط بدرس معتمد من مركز المناهج (اختياري)</label>
+                      <select
+                        value={curriculumId}
+                        onChange={(e) => {
+                          const id = e.target.value;
+                          setCurriculumId(id);
+                          const entry = curriculumEntries.find((c) => c.id === id);
+                          if (entry) {
+                            setStage(entry.stage as StageType);
+                            setGrade(entry.grade);
+                            setSystem(entry.educationSystem);
+                            setSubject(entry.subject);
+                            setUnit(entry.unit);
+                            setLesson(entry.lesson);
+                            setAcademicYear(entry.academicYear);
+                            setCurriculumVersionId(entry.activeVersionNumber);
+                            setCurriculumSourceIds((entry.sources || []).map((s) => s.id));
+                          } else {
+                            setCurriculumVersionId(undefined);
+                            setCurriculumSourceIds([]);
+                          }
+                        }}
+                        className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-2 text-xs"
+                      >
+                        <option value="">بدون ربط مباشر</option>
+                        {curriculumEntries
+                          .filter((c) => c.status === 'معتمد' || c.approvalStatus === 'approved' || c.approvedForOutputs)
+                          .map((c) => (
+                            <option key={c.id} value={c.id}>
+                              {c.academicYear} · {c.educationSystem} · {c.grade} · {c.lesson}
+                            </option>
+                          ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold mb-1">السنة الدراسية</label>
+                      <select
+                        value={academicYear}
+                        onChange={(e) => setAcademicYear(e.target.value)}
+                        className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-2 text-xs"
+                      >
+                        {Array.from(new Set([...(settings?.academicYears || []), ...DEFAULT_ACADEMIC_YEARS, academicYear].filter(Boolean))).map((y) => (
+                          <option key={y} value={y}>{y}</option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                )}
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <div>
@@ -1797,7 +2926,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                           subject: previewItem.subject,
                         }),
                       });
-                      const data = (await resp.json()) as {
+                      const data = await safeParseJsonResponse<{
                         questions?: Array<{
                           type: string;
                           prompt: string;
@@ -1810,9 +2939,9 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                           points?: number;
                         }>;
                         error?: string;
-                      };
+                      }>(resp);
                       if (!resp.ok || !data.questions?.length) {
-                        notify('error', data.error || 'لم يتم استخراج أسئلة من النص.');
+                        notify('error', formatUserError(data.error, 'لم يتم استخراج أسئلة من النص.'));
                         return;
                       }
                       for (const q of data.questions) {
@@ -1936,7 +3065,10 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             ...prev.filter((x) => x.item.id !== deleteTarget.id),
           ]);
           await deleteLibraryItemById(deleteTarget.id, deleteTarget.title);
-          notify('success', 'تم نقل المصدر إلى سلة المحذوفات.');
+          if (isOwner) {
+            void refreshCloudTrash();
+          }
+          notify('success', 'تم نقل المصدر إلى سلة المحذوفات السحابية والمحلية.');
           setDeleteTarget(null);
           await onRefresh();
         }}
@@ -1949,6 +3081,9 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         groups={groups}
         subjects={subjectOptions}
         folders={folders}
+        settings={settings}
+        diplomaDepartments={diplomaDepartments}
+        diplomaCourses={diplomaCourses}
         onSaved={onRefresh}
         onSavedAndCreateExam={(savedItems) => {
           setSmartIngestOpen(false);
@@ -1958,6 +3093,181 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             onCreateExamFromItem(savedItems[0]);
           }
         }}
+        onOpenPosterInStudio={(prefill) => {
+          setSmartIngestOpen(false);
+          onOpenPosterPrefillInStudio?.(prefill);
+        }}
+        notify={notify}
+      />
+
+      {/* AI Batch Stage Auto-Populator Modal */}
+      {autoFillOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-sm p-4"
+          onClick={() => !autoFillBusy && setAutoFillOpen(false)}
+        >
+          <form
+            dir="rtl"
+            onSubmit={handleRunAiAutoPopulate}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-xl rounded-2xl border border-[#C89B3C]/60 bg-white dark:bg-[#0D1B30] p-6 space-y-4 shadow-2xl text-xs"
+          >
+            <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-200 dark:border-slate-800">
+              <div>
+                <h3 className="text-base font-display font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-[#C89B3C]" />
+                  <span>جلب وتعبئة المنهج الرسمي عبر بحث Google</span>
+                </h3>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  يبحث عبر Google في المصادر الرسمية لوزارة التربية والتعليم والأزهر الشريف ويجهز دروس المنهج الحقيقية بالملخصات والمفاهيم ويعتمدها في المكتبة ومركز المناهج.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={autoFillBusy}
+                onClick={() => setAutoFillOpen(false)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block font-bold mb-1">النظام التعليمي</label>
+                <select
+                  value={autoFillSystem}
+                  onChange={(e) => setAutoFillSystem(e.target.value)}
+                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2"
+                >
+                  {CURRICULUM_EDUCATION_SYSTEMS.map((s) => (
+                    <option key={s} value={s}>{s}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block font-bold mb-1">العام الدراسي</label>
+                <select
+                  value={autoFillYear}
+                  onChange={(e) => setAutoFillYear(e.target.value)}
+                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2"
+                >
+                  {DEFAULT_ACADEMIC_YEARS.map((y) => (
+                    <option key={y} value={y}>{y}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block font-bold mb-1">المرحلة</label>
+                <select
+                  value={autoFillStage}
+                  onChange={(e) => {
+                    const st = e.target.value;
+                    setAutoFillStage(st);
+                    const found = CURRICULUM_STAGES_TREE.find((x) => x.stage === st);
+                    if (found?.grades[0]) setAutoFillGrade(found.grades[0]);
+                  }}
+                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2"
+                >
+                  {CURRICULUM_STAGES_TREE.map((s) => (
+                    <option key={s.stage} value={s.stage}>{s.stage}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block font-bold mb-1">الصف الدراسي</label>
+                <select
+                  value={autoFillGrade}
+                  onChange={(e) => setAutoFillGrade(e.target.value)}
+                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2"
+                >
+                  {(CURRICULUM_STAGES_TREE.find((s) => s.stage === autoFillStage)?.grades || ALL_GRADES).map((g) => (
+                    <option key={g} value={g}>{g}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block font-bold mb-1">المادة الدراسية</label>
+                <select
+                  value={autoFillSubject}
+                  onChange={(e) => setAutoFillSubject(e.target.value)}
+                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2"
+                >
+                  {Array.from(new Set([...CURRICULUM_SUBJECTS_CATALOG, ...subjectOptions])).map((subj) => (
+                    <option key={subj} value={subj}>{subj}</option>
+                  ))}
+                </select>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block font-bold mb-1">الفصل الدراسي</label>
+                  <select
+                    value={autoFillTerm}
+                    onChange={(e) => setAutoFillTerm(e.target.value)}
+                    className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-2"
+                  >
+                    {CURRICULUM_TERMS.map((t) => (
+                      <option key={t} value={t}>{t}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-bold mb-1">عدد الدروس</label>
+                  <input
+                    type="number"
+                    min={2}
+                    max={8}
+                    value={autoFillCount}
+                    onChange={(e) => setAutoFillCount(Number(e.target.value) || 4)}
+                    className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-2 tabular-nums"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <label className="block font-bold mb-1">توجيه إضافي للوحدة أو الموضوع (اختياري)</label>
+              <input
+                type="text"
+                value={autoFillFocus}
+                onChange={(e) => setAutoFillFocus(e.target.value)}
+                placeholder="مثال: التركيز على دروس الوحدة الأولى والمفاهيم الأساسية"
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2"
+              />
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={autoFillBusy}
+                onClick={() => setAutoFillOpen(false)}
+                className="rounded-xl border border-slate-300 dark:border-slate-700 px-4 py-2 font-semibold"
+              >
+                إلغاء
+              </button>
+              <button
+                type="submit"
+                disabled={autoFillBusy}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white px-5 py-2 font-extrabold disabled:opacity-60"
+              >
+                <Sparkles className="w-4 h-4" />
+                <span>{autoFillBusy ? 'جاري البحث عبر Google واستيراد الدروس...' : 'بدء البحث عبر Google وجلب الدروس'}</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      <SmartAutoClassifyModal
+        open={autoMergeModalOpen}
+        onClose={() => setAutoMergeModalOpen(false)}
+        settings={settings}
+        libraryItems={items}
+        curriculumEntries={curriculumEntries}
+        curriculumNotebooks={curriculumNotebooks}
+        generatedProducts={generatedProducts}
+        classificationPreferences={classificationPreferences}
+        onRefresh={onRefresh}
         notify={notify}
       />
     </div>

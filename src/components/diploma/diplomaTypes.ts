@@ -41,6 +41,7 @@ import type {
   VideoLesson,
   VideoWatchProgress,
 } from '../../types';
+import type { PosterLaunchPrefill } from '../../types/poster';
 
 export type DiplomaHubSection =
   | 'home'
@@ -53,6 +54,7 @@ export type DiplomaHubSection =
   | 'tasks'
   | 'community'
   | 'competitions'
+  | 'poster_studio'
   | 'admins_students'
   | 'director_admin'
   | 'guide';
@@ -163,6 +165,7 @@ export interface DiplomaSharedContext {
   openCourseWorkspace: (courseId: string) => void;
   navigateHubSection: (section: DiplomaHubSection) => void;
   launchScopedExam: (scope: Omit<DiplomaPreselectedExamScope, 'nonce'>) => void;
+  openInPosterStudio?: (prefill: PosterLaunchPrefill) => void;
 }
 
 export const DIPLOMA_PERMISSION_LABELS: Record<DiplomaAdminPermission, string> = {

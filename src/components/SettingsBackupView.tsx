@@ -75,6 +75,7 @@ interface SettingsBackupViewProps {
   onUpdatePlatformInvites?: (invites: PlatformInvite[]) => void;
   onOpenDivisionWorkspace?: (divisionId: string) => void;
   onOpenSourceVault?: () => void;
+  onOpenProductionCenter?: () => void;
   notify: (type: 'success' | 'error' | 'info', text: string) => void;
 }
 
@@ -95,6 +96,7 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
   onUpdatePlatformInvites,
   onOpenDivisionWorkspace,
   onOpenSourceVault,
+  onOpenProductionCenter,
   notify,
 }) => {
   const [sectionFocus, setSectionFocus] = useState<'all' | 'general' | 'divisions_matrix' | 'backup' | 'assistants' | 'audit'>('all');
@@ -255,6 +257,11 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
       a.download = `mr-ahmed-aboo-backup-${scope}-${new Date().toISOString().slice(0, 10)}.json`;
       a.click();
       URL.revokeObjectURL(url);
+      try {
+        localStorage.setItem('mr_aboo_last_backup_at', new Date().toISOString());
+      } catch {
+        // ignore storage errors
+      }
       void getBackupHistory().then((rows) => setBackupHistory(rows));
       notify('success', 'تم تنزيل النسخة الاحتياطية بنجاح.');
     } catch {
@@ -914,6 +921,30 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
               />
               <span>تفعيل تنبيهات المتصفح والسبورة المباشرة للطلاب والمعلم</span>
             </label>
+          </div>
+
+          <div className="rounded-xl border border-[#C89B3C]/40 bg-amber-50/40 dark:bg-amber-950/15 p-3.5 space-y-2 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-bold text-[#0A192F] dark:text-[#D4AF37]">
+                <BookOpen className="w-4 h-4 text-[#C89B3C]" />
+                <span>مركز صناعة المحتوى وهوية الطباعة (الغلاف والصفحات الداخلية)</span>
+              </div>
+              {onOpenProductionCenter && (
+                <button
+                  type="button"
+                  onClick={onOpenProductionCenter}
+                  className="rounded-lg bg-[#0A192F] text-[#D4AF37] px-3 py-1.5 text-[11px] font-bold"
+                >
+                  فتح مركز صناعة المحتوى
+                </button>
+              )}
+            </div>
+            <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+              الأتمتة التلقائية:{' '}
+              <strong>{form.aiWorkflowConfig?.autoClassifyOnInput === false ? 'يدوية' : 'مفعّلة'}</strong> · الدمج التراكمي للمناهج:{' '}
+              <strong>{form.aiWorkflowConfig?.autoMergeCurriculum === false ? 'متوقف' : 'مفعّل'}</strong> · هوية الغلاف:{' '}
+              <strong>{form.identityPrintConfig?.brandTitle || '𝓜𝓡. 𝒜𝒽𝓂𝑒𝒹 𝒜𝒷𝑜𝑜'}</strong>
+            </p>
           </div>
 
           <button

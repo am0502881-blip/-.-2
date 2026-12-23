@@ -15,7 +15,7 @@ import {
   Volume2,
 } from 'lucide-react';
 import { getAuthHeader } from '../lib/firebase';
-import { copyTextSafely } from '../lib/clipboard';
+import { copyTextSafely, formatUserError, safeParseJsonResponse } from '../lib/clipboard';
 import { makeId, saveInteractiveActivity, saveQuestionBankItem } from '../services/platformService';
 import type { ArabicLabResult, InteractiveActivity, QuestionItem } from '../types';
 
@@ -87,13 +87,13 @@ export const SubjectLabView: React.FC<SubjectLabViewProps> = ({
           questionCount: 5,
         }),
       });
-      const data = await resp.json();
+      const data = await safeParseJsonResponse<ArabicLabResult & { error?: string }>(resp);
       if (!resp.ok) throw new Error(data.error || 'تعذر تحليل الفقرة.');
-      setArabicResult(data as ArabicLabResult);
+      setArabicResult(data);
       setSavedQIds({});
       onNotify('تم تشكيل الفقرة وإعداد جدول الإعراب والاستخراجات والأسئلة!', 'success');
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'فشل التحليل النحوي.', 'error');
+      onNotify(formatUserError(err, 'فشل التحليل النحوي.'), 'error');
     } finally {
       setArabicLoading(false);
     }

@@ -3,10 +3,18 @@ import express, { type Request, type Response, type NextFunction } from 'express
 import cookieParser from 'cookie-parser';
 import multer from 'multer';
 import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import path from 'node:path';
-import { GoogleGenAI, Type, ThinkingLevel, type FunctionDeclaration } from '@google/genai';
+import {
+  GoogleGenAI,
+  Type,
+  ThinkingLevel,
+  createPartFromUri,
+  type FunctionDeclaration,
+} from '@google/genai';
 import { WebSocketServer, type WebSocket } from 'ws';
 import JSZip from 'jszip';
 import firebaseConfig from './firebase-applet-config.json' with { type: 'json' };
@@ -17,6 +25,46 @@ import {
   getOrCreateUser,
   getSqlRecordsForUser,
 } from './src/db/users.ts';
+import {
+  ALLOWED_SQL_PLATFORM_COLLECTIONS,
+  batchSyncPlatformCollections,
+  deletePlatformRecord,
+  getLatestSqlSyncSnapshot,
+  getSqlDatabaseSummary,
+  listPlatformRecords,
+  upsertPlatformRecord,
+} from './src/db/platformRepo.ts';
+import {
+  buildDeterministicContentManifest,
+  composeMultiPagePosterBlueprint,
+  regenerateSinglePosterPage,
+  splitEducationalTextIntoChunks,
+  verifyBlueprintCompleteness,
+  type EnginePosterPage,
+} from './src/server/posterEngine.ts';
+import type {
+  PosterDensityMode,
+  PosterFidelityMode,
+  PosterPageSize,
+} from './src/types/poster.ts';
+import {
+  analyzeContentForSmartLibrary,
+  analyzeTemplateReferenceImage,
+  buildCustomProductionDocxBuffer,
+  buildLivingMasterNotebookServer,
+  generateUnifiedEducationalProduct,
+  getGeminiQuotaStatus,
+  recordGeminiRateLimit,
+  recordGeminiUsage,
+} from './src/server/contentProductionEngine.ts';
+import type { CurriculumEntry } from './src/types/curriculum.ts';
+import type { DesignCatalogTemplate } from './src/types/designCatalog.ts';
+import type {
+  ClassificationPreference,
+  CurriculumNotebook,
+  IdentityPrintConfig,
+  ProductionProductType,
+} from './src/types/productionCenter.ts';
 
 const PORT = 3000;
 const OWNER_EMAIL = 'am0502881@gmail.com';
@@ -47,6 +95,516 @@ function getGeminiClient(): GoogleGenAI {
       },
     },
   });
+}
+
+function getGeminiClientOptional(): GoogleGenAI | null {
+  try {
+    return getGeminiClient();
+  } catch {
+    return null;
+  }
+}
+
+function getGeminiTtsClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+    throw new Error('GEMINI_API_KEY_MISSING');
+  }
+  return new GoogleGenAI({
+    apiKey,
+    apiVersion: 'v1beta',
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+function getRawErrorText(err: unknown): string {
+  if (!err) return '';
+  if (err instanceof Error) {
+    const anyErr = err as Error & { status?: unknown; code?: unknown };
+    return `${anyErr.status ?? ''} ${anyErr.code ?? ''} ${err.message || ''}`.trim();
+  }
+  if (typeof err === 'object') {
+    try {
+      return JSON.stringify(err);
+    } catch {
+      return String(err);
+    }
+  }
+  return String(err);
+}
+
+function isQuotaOrRateError(err: unknown): boolean {
+  const upper = getRawErrorText(err).toUpperCase();
+  return (
+    upper.includes('429') ||
+    upper.includes('RESOURCE_EXHAUSTED') ||
+    upper.includes('QUOTA') ||
+    upper.includes('RATE_LIMIT') ||
+    upper.includes('RATE LIMIT')
+  );
+}
+
+function isTransientAiError(err: unknown): boolean {
+  const upper = getRawErrorText(err).toUpperCase();
+  return (
+    upper.includes('503') ||
+    upper.includes('UNAVAILABLE') ||
+    upper.includes('DEADLINE_EXCEEDED') ||
+    upper.includes('ECONNRESET') ||
+    upper.includes('ETIMEDOUT') ||
+    upper.includes('FETCH FAILED')
+  );
+}
+
+function formatGeminiError(err: unknown, contextLabel: string): { status: number; message: string } {
+  const raw = getRawErrorText(err);
+  const upper = raw.toUpperCase();
+
+  if (raw.includes('GEMINI_API_KEY_MISSING')) {
+    return {
+      status: 503,
+      message: 'مفتاح الذكاء الاصطناعي غير مضبوط في إعدادات الخادم (Settings > Secrets).',
+    };
+  }
+  if (isQuotaOrRateError(err)) {
+    return {
+      status: 429,
+      message: `${contextLabel}: تم استهلاك الحد المجاني المتاح حالياً لطلبات الذكاء الاصطناعي. يرجى المحاولة بعد قليل أو استخدام مفتاح مدفوع في إعدادات المشروع لزيادة الحصة.`,
+    };
+  }
+  if (upper.includes('PERMISSION_DENIED') || upper.includes('API_KEY_INVALID') || upper.includes('403')) {
+    return {
+      status: 403,
+      message: `${contextLabel}: مفتاح API غير صالح أو يفتقر إلى الصلاحية المطلوبة — راجع Settings > Secrets.`,
+    };
+  }
+  if (upper.includes('NOT_FOUND') || /\b404\b/.test(upper)) {
+    return {
+      status: 502,
+      message: `${contextLabel}: النموذج المطلوب غير متاح حالياً — يرجى إعادة المحاولة.`,
+    };
+  }
+  if (isTransientAiError(err)) {
+    return {
+      status: 503,
+      message: `${contextLabel}: خوادم الذكاء الاصطناعي مزدحمة مؤقتاً — يرجى المحاولة مرة أخرى بعد ثوانٍ.`,
+    };
+  }
+
+  // Strip raw JSON payloads so internal Google RPC errors never leak into RTL UI
+  const stripped = raw
+    .replace(/\{[\s\S]*\}/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 180);
+  return {
+    status: 500,
+    message: stripped ? `${contextLabel}: ${stripped}` : `${contextLabel}: حدث خطأ غير متوقع، يرجى إعادة المحاولة.`,
+  };
+}
+
+function sendAiRouteError(res: Response, err: unknown, contextLabel: string): void {
+  const formatted = formatGeminiError(err, contextLabel);
+  res.status(formatted.status).json({ error: formatted.message });
+}
+
+type GenerateContentInput = Parameters<GoogleGenAI['models']['generateContent']>[0];
+
+async function generateContentWithSmartFallback(
+  ai: GoogleGenAI,
+  params: Omit<GenerateContentInput, 'model'> & { model?: string }
+) {
+  const primaryModel = params.model || 'gemini-4-hydrogen';
+  const reqPayload: GenerateContentInput = { ...params, model: primaryModel };
+
+  try {
+    recordGeminiUsage();
+    return await ai.models.generateContent(reqPayload);
+  } catch (err) {
+    if (isTransientAiError(err)) {
+      await new Promise((r) => setTimeout(r, 850));
+      try {
+        recordGeminiUsage();
+        return await ai.models.generateContent(reqPayload);
+      } catch (retryErr) {
+        err = retryErr;
+      }
+    }
+
+    if (isQuotaOrRateError(err)) {
+      const msg = err instanceof Error ? err.message : String(err);
+      recordGeminiRateLimit(45, msg);
+    }
+
+    // Fallback to separate free-tier quota bucket on gemini-3.5-flash-lite if primary hits 429 or 503
+    if ((isQuotaOrRateError(err) || isTransientAiError(err)) && primaryModel !== 'gemini-3.5-flash-lite') {
+      const { config, ...rest } = reqPayload;
+      const cleanConfig = config ? { ...config } : undefined;
+      if (cleanConfig && 'thinkingConfig' in cleanConfig) {
+        delete (cleanConfig as { thinkingConfig?: unknown }).thinkingConfig;
+      }
+      recordGeminiUsage({ isFallback: true });
+      return await ai.models.generateContent({
+        ...rest,
+        model: 'gemini-3.5-flash-lite',
+        ...(cleanConfig ? { config: cleanConfig } : {}),
+      });
+    }
+    throw err;
+  }
+}
+
+async function fetchWikipediaArabicRefs(
+  query: string
+): Promise<Array<{ title: string; uri: string; snippet: string; extract?: string }>> {
+  const cleanQ = query.trim().slice(0, 140);
+  if (!cleanQ) return [];
+  try {
+    const apiUrl = `https://ar.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
+      cleanQ
+    )}&format=json&srlimit=4&utf8=1`;
+    const resp = await fetch(apiUrl, {
+      headers: { 'User-Agent': 'aistudio-build-edu-platform/1.0' },
+      signal: AbortSignal.timeout(4500),
+    });
+    if (!resp.ok) return [];
+    const json = (await resp.json()) as {
+      query?: { search?: Array<{ title?: string; snippet?: string }> };
+    };
+    const items = (json.query?.search || []).filter((it) => Boolean(it.title));
+    const baseRefs = items.map((it) => {
+      const title = String(it.title || '').trim();
+      const snippet = String(it.snippet || '')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      return {
+        rawTitle: title,
+        title: `ويكيبيديا العربية: ${title}`,
+        uri: `https://ar.wikipedia.org/wiki/${encodeURIComponent(title.replace(/\s+/g, '_'))}`,
+        snippet,
+      };
+    });
+
+    // Enrich top 3 titles with clean Arabic article extracts for quota-safe offline answers
+    if (baseRefs.length > 0) {
+      try {
+        const titlesParam = baseRefs
+          .slice(0, 3)
+          .map((r) => r.rawTitle)
+          .join('|');
+        const extUrl = `https://ar.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=true&exchars=1600&titles=${encodeURIComponent(
+          titlesParam
+        )}&format=json&utf8=1`;
+        const extResp = await fetch(extUrl, {
+          headers: { 'User-Agent': 'aistudio-build-edu-platform/1.0' },
+          signal: AbortSignal.timeout(4500),
+        });
+        if (extResp.ok) {
+          const extJson = (await extResp.json()) as {
+            query?: { pages?: Record<string, { title?: string; extract?: string }> };
+          };
+          const pages = Object.values(extJson.query?.pages || {});
+          return baseRefs.map(({ rawTitle, ...rest }) => {
+            const matched = pages.find((p) => p.title === rawTitle);
+            return {
+              ...rest,
+              extract: (matched?.extract || '').trim() || undefined,
+            };
+          });
+        }
+      } catch {
+        // Ignore extract timeout and keep snippets
+      }
+    }
+
+    return baseRefs.map(({ rawTitle: _raw, ...rest }) => rest);
+  } catch {
+    return [];
+  }
+}
+
+function getRealtimeDateContext(clientDate?: string, clientTimeZone?: string) {
+  const now = new Date();
+  const tz = (clientTimeZone && /^[A-Za-z_\/+-]{3,40}$/.test(clientTimeZone)) ? clientTimeZone : 'Africa/Cairo';
+  let todayIso = '';
+  try {
+    todayIso = new Intl.DateTimeFormat('en-CA', {
+      timeZone: tz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(now);
+  } catch {
+    todayIso = now.toISOString().slice(0, 10);
+  }
+  if (clientDate && /^\d{4}-\d{2}-\d{2}$/.test(clientDate.trim())) {
+    const parsedClient = Date.parse(`${clientDate.trim()}T12:00:00Z`);
+    if (Number.isFinite(parsedClient) && Math.abs(parsedClient - now.getTime()) <= 3 * 86_400_000) {
+      todayIso = clientDate.trim();
+    }
+  }
+  const [yrStr, moStr] = todayIso.split('-');
+  const currentYear = Number(yrStr) || now.getUTCFullYear();
+  const currentMonth = Number(moStr) || (now.getUTCMonth() + 1);
+  const academicYearStart = currentMonth >= 8 ? currentYear : currentYear - 1;
+  const academicYearNow = `${academicYearStart} / ${academicYearStart + 1}`;
+  let todayArabic = todayIso;
+  try {
+    todayArabic = new Intl.DateTimeFormat('ar-EG', {
+      timeZone: tz,
+      weekday: 'long',
+      year: 'numeric',
+      month: 'long',
+      day: 'numeric',
+    }).format(now);
+  } catch {
+    todayArabic = todayIso;
+  }
+  return { todayIso, todayArabic, currentYear, academicYearNow };
+}
+
+async function searchEducationalContentWithFallback(opts: {
+  ai: GoogleGenAI | null;
+  searchPrompt: string;
+  fallbackQuery: string;
+  rawQuery?: string;
+  systemContext?: string;
+  clientDate?: string;
+  clientTimeZone?: string;
+}): Promise<{
+  text: string;
+  citations: Array<{ title: string; uri: string }>;
+  searchQueries: string[];
+  searchedAtIso: string;
+  searchedAtArabic: string;
+  groundingVerified: boolean;
+  usedFallback: boolean;
+  fallbackNotice?: string;
+}> {
+  const { ai, searchPrompt, fallbackQuery, rawQuery, systemContext, clientDate, clientTimeZone } = opts;
+  const dateCtx = getRealtimeDateContext(clientDate, clientTimeZone);
+
+  const searchSystemInstruction = `التاريخ الحقيقي اليوم هو: ${dateCtx.todayArabic} (${dateCtx.todayIso})، والعام الميلادي الحالي هو ${dateCtx.currentYear}، والعام الدراسي المصري الحالي هو ${dateCtx.academicYearNow}.
+تعليمات إلزامية لدقة وحداثة نتائج البحث:
+1. استخدم أداة بحث جوجل المباشر (googleSearch) لإحضار أحدث المعلومات والبيانات المنشورة حتى تاريخ اليوم (${dateCtx.todayIso}).
+2. يُمنع منعاً باتاً الاعتماد على المعلومات التدريبية القديمة أو ذكر معطيات من أعوام سابقة (${dateCtx.currentYear - 2} أو ${dateCtx.currentYear - 1}) باعتبارها الوضع الحالي دون التحقق منها عبر بحث جوجل الحي.
+3. إذا تغيرت المعلومة أو الخبر أو المنهج مؤخراً حتى تاريخ اليوم (${dateCtx.todayIso})، فاذكر أحدث نسخة مؤكدة وأوضح تاريخ آخر تحديث أو مصدر رسمي.
+4. إذا لم ترد نتيجة حديثة مؤكدة في بحث الويب، فاذكر ذلك بوضوح ولا تخمّن أرقاماً أو قرارات غير مؤكدة.`;
+
+  const anchoredSearchPrompt = `[تاريخ اليوم المرجعي للبحث الحي: ${dateCtx.todayArabic} — ${dateCtx.todayIso}]
+${searchPrompt}`;
+
+  const extractGrounding = (response: Awaited<ReturnType<GoogleGenAI['models']['generateContent']>>) => {
+    const meta = response.candidates?.[0]?.groundingMetadata;
+    const rawChunks = meta?.groundingChunks || [];
+    const seenUris = new Set<string>();
+    const citations: Array<{ title: string; uri: string }> = [];
+    for (const ch of rawChunks) {
+      const web = (ch as { web?: { uri?: string; title?: string } }).web;
+      if (web?.uri && !seenUris.has(web.uri)) {
+        seenUris.add(web.uri);
+        citations.push({ title: web.title || web.uri, uri: web.uri });
+      }
+    }
+    const searchQueries = Array.isArray(meta?.webSearchQueries)
+      ? meta.webSearchQueries.map((q) => String(q).trim()).filter(Boolean)
+      : [];
+    return {
+      text: (response.text || '').trim(),
+      citations,
+      searchQueries,
+    };
+  };
+
+  if (ai) {
+    try {
+      recordGeminiUsage();
+      let primaryResp = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: anchoredSearchPrompt,
+        config: {
+          systemInstruction: searchSystemInstruction,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          tools: [{ googleSearch: {} }],
+        },
+      });
+      let extracted = extractGrounding(primaryResp);
+
+      // If the model answered purely from memory without invoking googleSearch, retry once with an explicit live-query directive
+      if (extracted.citations.length === 0 && extracted.searchQueries.length === 0) {
+        try {
+          recordGeminiUsage();
+          const retryPrompt = `قم فوراً بإجراء بحث ويب حي عبر أداة googleSearch للحصول على أحدث المعلومات بتاريخ اليوم (${dateCtx.todayIso} — عام ${dateCtx.currentYear}) عن: "${(rawQuery || fallbackQuery).trim()}".
+لا تجب من الذاكرة القديمة؛ ابحث في الويب ثم قدّم الخلاصة المحدّثة والمؤرّخة بالتفصيل:
+${searchPrompt}`;
+          const retryResp = await ai.models.generateContent({
+            model: 'gemini-4-hydrogen',
+            contents: retryPrompt,
+            config: {
+              systemInstruction: searchSystemInstruction,
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              tools: [{ googleSearch: {} }],
+            },
+          });
+          const retryExtracted = extractGrounding(retryResp);
+          if (
+            retryExtracted.citations.length > 0 ||
+            retryExtracted.searchQueries.length > 0 ||
+            retryExtracted.text.length > extracted.text.length
+          ) {
+            primaryResp = retryResp;
+            extracted = retryExtracted;
+          }
+        } catch {
+          // Keep primary result if verification retry fails
+        }
+      }
+
+      return {
+        text: extracted.text,
+        citations: extracted.citations,
+        searchQueries: extracted.searchQueries,
+        searchedAtIso: dateCtx.todayIso,
+        searchedAtArabic: dateCtx.todayArabic,
+        groundingVerified: extracted.citations.length > 0 || extracted.searchQueries.length > 0,
+        usedFallback: false,
+      };
+    } catch (groundErr) {
+      if (!isQuotaOrRateError(groundErr) && !isTransientAiError(groundErr)) {
+        throw groundErr;
+      }
+      if (isQuotaOrRateError(groundErr)) {
+        recordGeminiRateLimit(45, groundErr instanceof Error ? groundErr.message : String(groundErr));
+      }
+
+      // Try secondary quota bucket with Google Search grounding enabled before falling back
+      try {
+        recordGeminiUsage({ isFallback: true });
+        const liteGroundedResp = await ai.models.generateContent({
+          model: 'gemini-3.5-flash-lite',
+          contents: anchoredSearchPrompt,
+          config: {
+            systemInstruction: searchSystemInstruction,
+            tools: [{ googleSearch: {} }],
+          },
+        });
+        const liteExtracted = extractGrounding(liteGroundedResp);
+        if (liteExtracted.text) {
+          return {
+            text: liteExtracted.text,
+            citations: liteExtracted.citations,
+            searchQueries: liteExtracted.searchQueries,
+            searchedAtIso: dateCtx.todayIso,
+            searchedAtArabic: dateCtx.todayArabic,
+            groundingVerified: liteExtracted.citations.length > 0 || liteExtracted.searchQueries.length > 0,
+            usedFallback: false,
+          };
+        }
+      } catch (liteErr) {
+        if (isQuotaOrRateError(liteErr)) {
+          recordGeminiRateLimit(45, liteErr instanceof Error ? liteErr.message : String(liteErr));
+        }
+      }
+
+      console.warn('Google Search Grounding unavailable/quota-limited, switching to web-ref + AI fallback');
+    }
+  }
+
+  const wikiRefs = await fetchWikipediaArabicRefs(fallbackQuery);
+  const refsContext =
+    wikiRefs.length > 0
+      ? `\nمقتطفات مرجعية مسترجعة من ويكيبيديا العربية:\n${wikiRefs
+          .map((r, i) => `${i + 1}. ${r.title}: ${r.extract ? r.extract.slice(0, 900) : r.snippet}`)
+          .join('\n')}`
+      : '';
+
+  if (ai) {
+    try {
+      const fallbackPrompt = `[التاريخ الفعلي اليوم: ${dateCtx.todayArabic} — ${dateCtx.todayIso}]
+${searchPrompt}
+${systemContext ? `\nسياق إضافي: ${systemContext}` : ''}
+${refsContext}
+
+تنبيه مهم للدقة: أجب بأسلوب تعليمي موثوق، ونبّه بوضوح إذا كان الاستفسار يعتمد على أخبار أو تحديثات آنية ليوم (${dateCtx.todayIso}) تعذّر التحقق منها لعدم توفر حصة البحث الحي حالياً، ولا تخترع روابط أو تواريخ غير مؤكدة.`;
+
+      const fallbackResp = await generateContentWithSmartFallback(ai, {
+        contents: fallbackPrompt,
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          maxOutputTokens: 4096,
+        },
+      });
+
+      return {
+        text: (fallbackResp.text || '').trim(),
+        citations: wikiRefs.map((w) => ({ title: w.title, uri: w.uri })),
+        searchQueries: [],
+        searchedAtIso: dateCtx.todayIso,
+        searchedAtArabic: dateCtx.todayArabic,
+        groundingVerified: false,
+        usedFallback: true,
+        fallbackNotice:
+          'تم استهلاك حصة أداة البحث الحي عبر Google في خطة الـ API حالياً، لذا قد لا تعكس هذه الإجابة أحدث تغييرات اليوم الفورية؛ تم دعم الإجابة بمراجع ويكيبيديا العربية.',
+      };
+    } catch (aiErr) {
+      if (!isQuotaOrRateError(aiErr) && !isTransientAiError(aiErr)) {
+        throw aiErr;
+      }
+    }
+  }
+
+  // Full deterministic fallback when Gemini free-tier quota hits 429 on all models
+  const portalCitations: Array<{ title: string; uri: string }> = [
+    ...wikiRefs.map((w) => ({ title: w.title, uri: w.uri })),
+    {
+      title: 'بوابة التعليم الإلكتروني — وزارة التربية والتعليم المصرية',
+      uri: 'https://elearning.moe.gov.eg/',
+    },
+    {
+      title: 'بنك المعرفة المصري (EKB)',
+      uri: 'https://www.ekb.eg/',
+    },
+  ];
+
+  const deterministicText =
+    wikiRefs.length > 0
+      ? [
+          `ملخص مرجعي حول: ${fallbackQuery} (بتاريخ ${dateCtx.todayIso})`,
+          '',
+          ...wikiRefs.map(
+            (r, idx) =>
+              `### ${idx + 1}. ${r.title.replace(/^ويكيبيديا العربية:\s*/, '')}\n${
+                r.extract || r.snippet || 'مرجع تعليمي ذو صلة بالموضوع.'
+              }`
+          ),
+          '',
+          '### المصادر التعليمية الرسمية المقترحة للمراجعة:',
+          '- بوابة التعليم الإلكتروني لوزارة التربية والتعليم المصرية (elearning.moe.gov.eg)',
+          '- بنك المعرفة المصري (ekb.eg)',
+        ].join('\n')
+      : [
+          `مرجع البحث السريع حول: ${fallbackQuery} (بتاريخ ${dateCtx.todayIso})`,
+          '',
+          'تعذر الوصول مؤقتاً إلى خدمة Google Search الحية بسبب تجاوز الحد المجاني الفوري للطلبات (429)، كما لم تتوفر نتائج مباشرة مطابقة لعبارة البحث في ويكيبيديا العربية.',
+          'يمكنك إعادة المحاولة بعد قليل أو فتح الروابط الرسمية أدناه مباشرة.',
+        ].join('\n');
+
+  return {
+    text: deterministicText,
+    citations: portalCitations,
+    searchQueries: [],
+    searchedAtIso: dateCtx.todayIso,
+    searchedAtArabic: dateCtx.todayArabic,
+    groundingVerified: false,
+    usedFallback: true,
+    fallbackNotice:
+      'تم بلوغ الحد المجاني المؤقت لنموذج Google Gemini حالياً (429)، لذا تم جلب المراجع المباشرة من ويكيبيديا العربية وبوابات التعليم الرسمية دون انقطاع.',
+  };
 }
 
 interface VerifiedUser {
@@ -236,6 +794,323 @@ async function verifyDiplomaAccessViaFirestore(token: string, user: VerifiedUser
   return ctx.allowed;
 }
 
+type ServerUserRole = 'owner' | 'teacher' | 'diploma_member' | 'student' | 'parent' | 'unlinked';
+
+interface UserLinkServerContext {
+  role: 'student' | 'parent';
+  studentId: string;
+  studentIds: string[];
+  parentPhone?: string;
+}
+
+interface ServerUserContext {
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+  isOwner: boolean;
+  role: ServerUserRole;
+  active: boolean;
+  teacherPermissions: string[];
+  allowDiplomaAccess: boolean;
+  scopedStages: string[];
+  scopedDivisionIds: string[];
+  scopedSubjects: string[];
+  linkedStudentId: string | null;
+  linkedStudentIds: string[];
+  diplomaRole: string | null;
+  diplomaAdminPermissions: string[];
+  departmentId?: string;
+  assignedDepartmentIds: string[];
+  assignedCourseIds: string[];
+}
+
+const readFirestoreStrArr = (arr?: { arrayValue?: { values?: Array<{ stringValue?: string }> } }) =>
+  (arr?.arrayValue?.values || []).map((v) => v.stringValue || '').filter(Boolean);
+
+async function getTeacherServerDetails(token: string, user: VerifiedUser) {
+  if (!user.emailVerified) return null;
+  try {
+    const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${FIRESTORE_DATABASE_ID}/documents/teachers/${encodeURIComponent(user.uid)}`;
+    const resp = await fetch(url, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as {
+      fields?: {
+        active?: { booleanValue?: boolean };
+        allowDiplomaAccess?: { booleanValue?: boolean };
+        permissions?: { arrayValue?: { values?: Array<{ stringValue?: string }> } };
+        scopedStages?: { arrayValue?: { values?: Array<{ stringValue?: string }> } };
+        scopedDivisionIds?: { arrayValue?: { values?: Array<{ stringValue?: string }> } };
+        scopedSubjects?: { arrayValue?: { values?: Array<{ stringValue?: string }> } };
+      };
+    };
+    if (!data.fields?.active?.booleanValue) return null;
+    return {
+      permissions: readFirestoreStrArr(data.fields.permissions),
+      allowDiplomaAccess: Boolean(data.fields.allowDiplomaAccess?.booleanValue),
+      scopedStages: readFirestoreStrArr(data.fields.scopedStages),
+      scopedDivisionIds: readFirestoreStrArr(data.fields.scopedDivisionIds),
+      scopedSubjects: readFirestoreStrArr(data.fields.scopedSubjects),
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function getUserLinkViaFirestore(
+  token: string,
+  uid: string
+): Promise<UserLinkServerContext | null> {
+  try {
+    const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${FIRESTORE_DATABASE_ID}/documents/userLinks/${encodeURIComponent(uid)}`;
+    const resp = await fetch(url, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as {
+      fields?: {
+        role?: { stringValue?: string };
+        studentId?: { stringValue?: string };
+        studentIds?: { arrayValue?: { values?: Array<{ stringValue?: string }> } };
+        parentPhone?: { stringValue?: string };
+      };
+    };
+    const rawRole = data.fields?.role?.stringValue;
+    if (rawRole !== 'student' && rawRole !== 'parent') return null;
+    const studentId = (data.fields?.studentId?.stringValue || '').trim();
+    const extraIds = readFirestoreStrArr(data.fields?.studentIds);
+    const mergedIds = Array.from(new Set([studentId, ...extraIds].filter(Boolean)));
+    if (mergedIds.length === 0) return null;
+    return {
+      role: rawRole,
+      studentId: studentId || mergedIds[0],
+      studentIds: mergedIds,
+      parentPhone: data.fields?.parentPhone?.stringValue || undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function resolveServerUserContext(
+  token: string,
+  user: VerifiedUser
+): Promise<ServerUserContext> {
+  if (user.isOwner) {
+    const dipOwner = await getDiplomaMemberContextViaFirestore(token, user);
+    return {
+      uid: user.uid,
+      email: user.email,
+      emailVerified: user.emailVerified,
+      isOwner: true,
+      role: 'owner',
+      active: true,
+      teacherPermissions: [
+        'students',
+        'attendance',
+        'payments',
+        'library',
+        'exams',
+        'announcements',
+        'settings',
+        'teacher_diploma',
+      ],
+      allowDiplomaAccess: true,
+      scopedStages: [],
+      scopedDivisionIds: [],
+      scopedSubjects: [],
+      linkedStudentId: null,
+      linkedStudentIds: [],
+      diplomaRole: 'owner',
+      diplomaAdminPermissions: dipOwner.adminPermissions,
+      assignedDepartmentIds: [],
+      assignedCourseIds: [],
+    };
+  }
+
+  if (!user.emailVerified) {
+    return {
+      uid: user.uid,
+      email: user.email,
+      emailVerified: false,
+      isOwner: false,
+      role: 'unlinked',
+      active: false,
+      teacherPermissions: [],
+      allowDiplomaAccess: false,
+      scopedStages: [],
+      scopedDivisionIds: [],
+      scopedSubjects: [],
+      linkedStudentId: null,
+      linkedStudentIds: [],
+      diplomaRole: null,
+      diplomaAdminPermissions: [],
+      assignedDepartmentIds: [],
+      assignedCourseIds: [],
+    };
+  }
+
+  const teacherInfo = await getTeacherServerDetails(token, user);
+  if (teacherInfo) {
+    const canDip =
+      teacherInfo.allowDiplomaAccess || teacherInfo.permissions.includes('teacher_diploma');
+    const dipCtx = canDip ? await getDiplomaMemberContextViaFirestore(token, user) : null;
+    return {
+      uid: user.uid,
+      email: user.email,
+      emailVerified: user.emailVerified,
+      isOwner: false,
+      role: 'teacher',
+      active: true,
+      teacherPermissions: teacherInfo.permissions,
+      allowDiplomaAccess: canDip,
+      scopedStages: teacherInfo.scopedStages,
+      scopedDivisionIds: teacherInfo.scopedDivisionIds,
+      scopedSubjects: teacherInfo.scopedSubjects,
+      linkedStudentId: null,
+      linkedStudentIds: [],
+      diplomaRole: dipCtx?.allowed ? dipCtx.role : null,
+      diplomaAdminPermissions: dipCtx?.allowed ? dipCtx.adminPermissions : [],
+      departmentId: dipCtx?.departmentId,
+      assignedDepartmentIds: dipCtx?.assignedDepartmentIds || [],
+      assignedCourseIds: dipCtx?.assignedCourseIds || [],
+    };
+  }
+
+  const dipCtx = await getDiplomaMemberContextViaFirestore(token, user);
+  if (dipCtx.allowed) {
+    return {
+      uid: user.uid,
+      email: user.email,
+      emailVerified: user.emailVerified,
+      isOwner: false,
+      role: 'diploma_member',
+      active: true,
+      teacherPermissions: [],
+      allowDiplomaAccess: true,
+      scopedStages: [],
+      scopedDivisionIds: [],
+      scopedSubjects: [],
+      linkedStudentId: null,
+      linkedStudentIds: [],
+      diplomaRole: dipCtx.role,
+      diplomaAdminPermissions: dipCtx.adminPermissions,
+      departmentId: dipCtx.departmentId,
+      assignedDepartmentIds: dipCtx.assignedDepartmentIds,
+      assignedCourseIds: dipCtx.assignedCourseIds,
+    };
+  }
+
+  const linkCtx = await getUserLinkViaFirestore(token, user.uid);
+  if (linkCtx) {
+    return {
+      uid: user.uid,
+      email: user.email,
+      emailVerified: user.emailVerified,
+      isOwner: false,
+      role: linkCtx.role,
+      active: true,
+      teacherPermissions: [],
+      allowDiplomaAccess: false,
+      scopedStages: [],
+      scopedDivisionIds: [],
+      scopedSubjects: [],
+      linkedStudentId: linkCtx.studentId,
+      linkedStudentIds: linkCtx.studentIds,
+      diplomaRole: null,
+      diplomaAdminPermissions: [],
+      assignedDepartmentIds: [],
+      assignedCourseIds: [],
+    };
+  }
+
+  return {
+    uid: user.uid,
+    email: user.email,
+    emailVerified: user.emailVerified,
+    isOwner: false,
+    role: 'unlinked',
+    active: false,
+    teacherPermissions: [],
+    allowDiplomaAccess: false,
+    scopedStages: [],
+    scopedDivisionIds: [],
+    scopedSubjects: [],
+    linkedStudentId: null,
+    linkedStudentIds: [],
+    diplomaRole: null,
+    diplomaAdminPermissions: [],
+    assignedDepartmentIds: [],
+    assignedCourseIds: [],
+  };
+}
+
+async function verifyPortalOrStaffAccessViaFirestore(
+  token: string,
+  user: VerifiedUser,
+  options: { allowParent: boolean; requiredStudentId?: string }
+): Promise<{ allowed: boolean; ctx: ServerUserContext; reason?: string }> {
+  const ctx = await resolveServerUserContext(token, user);
+  if (!ctx.emailVerified) {
+    return { allowed: false, ctx, reason: 'يرجى تأكيد البريد الإلكتروني أولاً.' };
+  }
+  if (ctx.role === 'owner' || ctx.role === 'teacher' || ctx.role === 'diploma_member') {
+    return { allowed: true, ctx };
+  }
+  if (ctx.role === 'student') {
+    if (options.requiredStudentId && !ctx.linkedStudentIds.includes(options.requiredStudentId)) {
+      return { allowed: false, ctx, reason: 'هذا المعرّف لا يتبع حساب الطالب المسجل.' };
+    }
+    return { allowed: true, ctx };
+  }
+  if (ctx.role === 'parent') {
+    if (!options.allowParent) {
+      return {
+        allowed: false,
+        ctx,
+        reason: 'حساب ولي الأمر مخصص للمتابعة والاطلاع فقط ولا يُسمح فيه بإجراء الاختبارات أو التدريبات.',
+      };
+    }
+    if (options.requiredStudentId && !ctx.linkedStudentIds.includes(options.requiredStudentId)) {
+      return { allowed: false, ctx, reason: 'الطالب المحدد غير مرتبط بحساب ولي الأمر هذا.' };
+    }
+    return { allowed: true, ctx };
+  }
+  return {
+    allowed: false,
+    ctx,
+    reason: 'حسابك غير مرتبط ببوابة طالب أو معلم بعد. يرجى إتمام ربط الكود أو انتظار اعتماد الطلب.',
+  };
+}
+
+const rateLimitStore = new Map<string, number[]>();
+
+function rateLimitApi(bucket: string, maxRequests: number, windowMs: number) {
+  return (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    const actor = req.authUser?.uid || req.ip || 'anon';
+    const key = `${bucket}:${actor}`;
+    const now = Date.now();
+    const recent = (rateLimitStore.get(key) || []).filter((ts) => now - ts < windowMs);
+    if (recent.length >= maxRequests) {
+      res.status(429).json({
+        error: 'تم تجاوز الحد المسموح للطلبات مؤقتاً، يرجى الانتظار قليلاً ثم المحاولة.',
+      });
+      return;
+    }
+    recent.push(now);
+    rateLimitStore.set(key, recent);
+    if (rateLimitStore.size > 5000) {
+      for (const [k, list] of rateLimitStore.entries()) {
+        if (list.length === 0 || now - list[list.length - 1] >= windowMs) {
+          rateLimitStore.delete(k);
+        }
+      }
+    }
+    next();
+  };
+}
+
 function sealData(payload: unknown): string {
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', SEAL_KEY, iv);
@@ -294,40 +1169,70 @@ const ALLOWED_EXTENSIONS = new Set([
 ]);
 const ALLOWED_MIME_PREFIXES = ['image/', 'text/', 'application/pdf'];
 const ALLOWED_EXACT_MIMES = new Set([
+  'application/pdf',
+  'application/x-pdf',
+  'application/acrobat',
+  'applications/vnd.pdf',
+  'text/pdf',
+  'application/msword',
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   'application/vnd.openxmlformats-officedocument.presentationml.presentation',
   'application/rtf',
   'application/json',
+  'application/octet-stream',
+  'binary/octet-stream',
 ]);
 
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 15 * 1024 * 1024 },
+  limits: { fileSize: 50 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
-    const ext = path.extname(file.originalname || '').toLowerCase();
-    const mime = (file.mimetype || '').toLowerCase();
+    const cleanName = (file.originalname || '').trim();
+    const ext = path.extname(cleanName).toLowerCase();
+    const mime = (file.mimetype || '').toLowerCase().split(';')[0].trim();
+    const isGenericBinary =
+      !mime || mime === 'application/octet-stream' || mime === 'binary/octet-stream';
     const mimeOk =
       ALLOWED_EXACT_MIMES.has(mime) ||
       ALLOWED_MIME_PREFIXES.some((prefix) => mime.startsWith(prefix));
-    if (ext && !ALLOWED_EXTENSIONS.has(ext) && !mimeOk) {
-      cb(
-        new Error(
-          'نوع الملف غير مدعوم. الأنواع المسموحة: PDF, DOCX, PPTX, TXT, MD, CSV, RTF, PNG, JPG, WEBP.'
-        )
-      );
+
+    if (ext && ALLOWED_EXTENSIONS.has(ext)) {
+      cb(null, true);
       return;
     }
-    if (!ext && !mimeOk) {
-      cb(
-        new Error(
-          'نوع الملف غير مدعوم. الأنواع المسموحة: PDF, DOCX, PPTX, TXT, MD, CSV, RTF, PNG, JPG, WEBP.'
-        )
-      );
+    if (!ext && (mimeOk || isGenericBinary)) {
+      cb(null, true);
       return;
     }
-    cb(null, true);
+    if (!isGenericBinary && mimeOk) {
+      cb(null, true);
+      return;
+    }
+    cb(
+      new Error(
+        'نوع الملف غير مدعوم. الأنواع المسموحة: PDF, DOCX, PPTX, TXT, MD, CSV, RTF, PNG, JPG, WEBP.'
+      )
+    );
   },
 });
+
+function handleMulterUploadError(err: unknown, res: Response): void {
+  if (err && typeof err === 'object' && 'code' in err) {
+    const code = String((err as { code?: unknown }).code || '');
+    if (code === 'LIMIT_FILE_SIZE') {
+      res.status(413).json({
+        error: 'حجم الملف يتجاوز الحد المسموح (50 ميجابايت). يرجى ضغط الملف أو تقسيمه والمحاولة مرة أخرى.',
+      });
+      return;
+    }
+    if (code === 'LIMIT_UNEXPECTED_FILE') {
+      res.status(400).json({ error: 'حقل الملف المرسل غير صحيح.' });
+      return;
+    }
+  }
+  const msg = err instanceof Error ? err.message : 'فشل رفع الملف.';
+  res.status(400).json({ error: msg || 'فشل رفع الملف.' });
+}
 
 const OBJECTIVE_TYPES = new Set([
   'اختر الإجابة الصحيحة',
@@ -391,13 +1296,43 @@ function stripPdfPageMarkers(raw: string): string {
     .trim();
 }
 
+function normalizePdfExtractedText(raw: string): string {
+  return stripPdfPageMarkers(raw)
+    .normalize('NFKC')
+    .replace(/\u0000/g, '')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
 function hasMeaningfulDocumentText(raw: string): boolean {
-  const cleaned = stripPdfPageMarkers(raw);
+  const cleaned = normalizePdfExtractedText(raw);
   if (!cleaned) return false;
   const replacementCount = (cleaned.match(/\uFFFD/g) || []).length;
-  if (cleaned.length > 0 && replacementCount / cleaned.length > 0.15) return false;
-  const meaningfulLetters = cleaned.match(/[\u0600-\u06FFa-zA-Z]/g) || [];
-  return meaningfulLetters.length >= 25;
+  if (cleaned.length > 0 && replacementCount / cleaned.length > 0.25) return false;
+  const meaningfulChars =
+    cleaned.match(/[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFFa-zA-Z0-9]/g) || [];
+  return meaningfulChars.length >= 10;
+}
+
+function sliceValidPdfBuffer(buf: Buffer): Buffer {
+  if (!buf || buf.length === 0) return buf;
+  const searchSlice = buf.subarray(0, Math.min(buf.length, 4096));
+  const magicIdx = searchSlice.indexOf(Buffer.from('%PDF-'));
+  return magicIdx > 0 ? buf.subarray(magicIdx) : buf;
+}
+
+async function extractPdfBufferWithPdfParse(buf: Buffer): Promise<string> {
+  const cleanBuf = sliceValidPdfBuffer(buf);
+  const { PDFParse } = await import('pdf-parse');
+  const parser = new PDFParse({ data: cleanBuf });
+  try {
+    const pdfData = await parser.getText();
+    return normalizePdfExtractedText(pdfData.text || '');
+  } finally {
+    await parser.destroy().catch(() => {});
+  }
 }
 
 function decodeXmlEntities(text: string): string {
@@ -825,8 +1760,7 @@ ${existingSnippet}
 ${trimmedContext || `منهج ${params.subject} - ${params.grade} ${params.unit || ''} ${params.lesson || ''}`}
 """`;
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
+    const response = await generateContentWithSmartFallback(ai, {
       contents: prompt,
       config: {
         thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -911,6 +1845,10 @@ ${trimmedContext || `منهج ${params.subject} - ${params.grade} ${params.unit 
 
 async function startServer() {
   const app = express();
+  app.use((_req, res, next) => {
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+    next();
+  });
   app.use(cookieParser());
   app.use(express.json({ limit: '12mb' }));
 
@@ -922,19 +1860,90 @@ async function startServer() {
     });
   });
 
+  // Authoritative Server-Side Role & Session Verification (RBAC Source of Truth)
+  app.get(
+    '/api/auth/session',
+    verifyFirebaseBearer,
+    rateLimitApi('auth_session', 90, 60_000),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const token = req.headers.authorization!.slice(7).trim();
+        const ctx = await resolveServerUserContext(token, req.authUser!);
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          authenticated: true,
+          serverTimeMs: Date.now(),
+          ...ctx,
+        });
+      } catch (err) {
+        console.error('Auth session verification error:', err);
+        res.status(500).json({ error: 'تعذر التحقق من صلاحيات الجلسة على الخادم.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/auth/verify-scope',
+    verifyFirebaseBearer,
+    rateLimitApi('auth_scope', 90, 60_000),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const token = req.headers.authorization!.slice(7).trim();
+        const { requiredRole, studentId, teacherPermission } = (req.body || {}) as {
+          requiredRole?: ServerUserRole;
+          studentId?: string;
+          teacherPermission?: string;
+        };
+        const ctx = await resolveServerUserContext(token, req.authUser!);
+        let allowed = ctx.emailVerified && ctx.role !== 'unlinked';
+        let reason = '';
+
+        if (!ctx.emailVerified) {
+          allowed = false;
+          reason = 'يرجى تأكيد البريد الإلكتروني أولاً.';
+        } else if (requiredRole) {
+          if (requiredRole === 'owner') {
+            allowed = ctx.isOwner;
+            if (!allowed) reason = 'هذه المساحة مخصصة لمالك المنصة فقط.';
+          } else if (requiredRole === 'teacher') {
+            allowed =
+              ctx.isOwner ||
+              (ctx.role === 'teacher' &&
+                (!teacherPermission || ctx.teacherPermissions.includes(teacherPermission)));
+            if (!allowed) reason = 'صلاحيات المعلم غير متوفرة لهذا القسم.';
+          } else if (requiredRole === 'diploma_member') {
+            allowed = ctx.isOwner || ctx.role === 'diploma_member' || ctx.allowDiplomaAccess;
+            if (!allowed) reason = 'هذا القسم مخصص لأعضاء الدبلومة التربوية المصرّح لهم فقط.';
+          } else if (requiredRole === 'student' || requiredRole === 'parent') {
+            allowed =
+              ctx.isOwner ||
+              ctx.role === 'teacher' ||
+              (ctx.role === requiredRole &&
+                (!studentId || ctx.linkedStudentIds.includes(studentId)));
+            if (!allowed) reason = 'غير مصرح بالوصول إلى بيانات هذا الطالب.';
+          }
+        }
+
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({ allowed, reason, role: ctx.role, isOwner: ctx.isOwner });
+      } catch {
+        res.status(500).json({ allowed: false, reason: 'تعذر التحقق من الصلاحية على الخادم.' });
+      }
+    }
+  );
+
   app.get('/api/sql/me', requireAuth, async (req: AuthRequest, res: Response) => {
     try {
       const uid = req.user?.uid;
       const email = req.user?.email || '';
       if (!uid) {
-        res.status(401).json({ error: 'Unauthorized' });
+        res.status(401).json({ error: 'غير مصرح — يرجى تسجيل الدخول أولاً.' });
         return;
       }
       const user = await getOrCreateUser(uid, email, req.user?.name || null);
       res.json({ user });
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : 'Failed to sync SQL user';
-      res.status(500).json({ error: msg });
+    } catch {
+      res.status(500).json({ error: 'تعذر مزامنة ملف المستخدم في قاعدة البيانات.' });
     }
   });
 
@@ -942,14 +1951,13 @@ async function startServer() {
     try {
       const uid = req.user?.uid;
       if (!uid) {
-        res.status(401).json({ error: 'Unauthorized' });
+        res.status(401).json({ error: 'غير مصرح — يرجى تسجيل الدخول أولاً.' });
         return;
       }
       const records = await getSqlRecordsForUser(uid);
       res.json({ records });
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : 'Failed to fetch SQL records';
-      res.status(500).json({ error: msg });
+    } catch {
+      res.status(500).json({ error: 'تعذر جلب السجلات من قاعدة البيانات.' });
     }
   });
 
@@ -958,7 +1966,7 @@ async function startServer() {
       const uid = req.user?.uid;
       const email = req.user?.email || '';
       if (!uid) {
-        res.status(401).json({ error: 'Unauthorized' });
+        res.status(401).json({ error: 'غير مصرح — يرجى تسجيل الدخول أولاً.' });
         return;
       }
       const { category, title, details } = req.body as {
@@ -967,7 +1975,7 @@ async function startServer() {
         details?: string;
       };
       if (!category || !category.trim() || !title || !title.trim()) {
-        res.status(400).json({ error: 'Category and title are required' });
+        res.status(400).json({ error: 'التصنيف والعنوان مطلوبان لحفظ السجل.' });
         return;
       }
       const record = await createSqlRecordForUser({
@@ -979,11 +1987,379 @@ async function startServer() {
         details: details || null,
       });
       res.status(201).json({ record });
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : 'Failed to create SQL record';
-      res.status(500).json({ error: msg });
+    } catch {
+      res.status(500).json({ error: 'تعذر إنشاء السجل في قاعدة البيانات.' });
     }
   });
+
+  app.post(
+    '/api/sql/platform/upsert',
+    verifyFirebaseBearer,
+    rateLimitApi('sql_upsert', 180, 60_000),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const token = req.headers.authorization!.slice(7).trim();
+        const isTeacher = await verifyTeacherViaFirestore(token, req.authUser!);
+        if (!isTeacher) {
+          res.status(403).json({ error: 'مزامنة قاعدة البيانات مخصصة للمعلم أو المالك فقط.' });
+          return;
+        }
+        const { collectionName, docId, payload } = (req.body || {}) as {
+          collectionName?: string;
+          docId?: string;
+          payload?: Record<string, unknown>;
+        };
+        if (
+          !collectionName ||
+          !ALLOWED_SQL_PLATFORM_COLLECTIONS.has(collectionName) ||
+          !docId ||
+          !payload ||
+          typeof payload !== 'object' ||
+          Array.isArray(payload)
+        ) {
+          res.status(400).json({ error: 'بيانات السجل المطلوب حفظها غير صالحة.' });
+          return;
+        }
+        const saved = await upsertPlatformRecord({
+          uid: req.authUser!.uid,
+          email: req.authUser!.email,
+          collectionName,
+          docId,
+          payload,
+        });
+        res.json({ ok: true, record: saved });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'تعذر حفظ السجل في قاعدة البيانات.';
+        res.status(500).json({ error: msg });
+      }
+    }
+  );
+
+  app.post(
+    '/api/sql/platform/delete',
+    verifyFirebaseBearer,
+    rateLimitApi('sql_delete', 120, 60_000),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const token = req.headers.authorization!.slice(7).trim();
+        const isTeacher = await verifyTeacherViaFirestore(token, req.authUser!);
+        if (!isTeacher) {
+          res.status(403).json({ error: 'الحذف من قاعدة البيانات مخصص للمعلم أو المالك فقط.' });
+          return;
+        }
+        const { collectionName, docId } = (req.body || {}) as {
+          collectionName?: string;
+          docId?: string;
+        };
+        if (!collectionName || !ALLOWED_SQL_PLATFORM_COLLECTIONS.has(collectionName) || !docId) {
+          res.status(400).json({ error: 'معرف السجل المطلوب حذفه غير صالح.' });
+          return;
+        }
+        await deletePlatformRecord({ collectionName, docId });
+        res.json({ ok: true });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'تعذر حذف السجل من قاعدة البيانات.';
+        res.status(500).json({ error: msg });
+      }
+    }
+  );
+
+  app.post(
+    '/api/sql/platform/sync-batch',
+    verifyFirebaseBearer,
+    rateLimitApi('sql_sync_batch', 20, 60_000),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const token = req.headers.authorization!.slice(7).trim();
+        const isTeacher = await verifyTeacherViaFirestore(token, req.authUser!);
+        if (!isTeacher) {
+          res.status(403).json({ error: 'المزامنة الشاملة مخصصة للمعلم أو المالك فقط.' });
+          return;
+        }
+        const { collections, saveSnapshot, snapshotLabel } = (req.body || {}) as {
+          collections?: Record<string, Array<Record<string, unknown>>>;
+          saveSnapshot?: boolean;
+          snapshotLabel?: string;
+        };
+        if (!collections || typeof collections !== 'object' || Array.isArray(collections)) {
+          res.status(400).json({ error: 'تنسيق بيانات المزامنة غير صالح.' });
+          return;
+        }
+        const result = await batchSyncPlatformCollections({
+          uid: req.authUser!.uid,
+          email: req.authUser!.email,
+          collections,
+          saveSnapshot: Boolean(saveSnapshot),
+          snapshotLabel,
+        });
+        res.json({ ok: true, ...result });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'تعذر إتمام المزامنة الشاملة.';
+        res.status(500).json({ error: msg });
+      }
+    }
+  );
+
+  app.get(
+    '/api/sql/platform/records',
+    verifyFirebaseBearer,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const token = req.headers.authorization!.slice(7).trim();
+        const isTeacher = await verifyTeacherViaFirestore(token, req.authUser!);
+        if (!isTeacher) {
+          res.status(403).json({ error: 'استعراض السجلات مخصص للمعلم أو المالك فقط.' });
+          return;
+        }
+        const collectionName =
+          typeof req.query.collection === 'string' && req.query.collection.trim()
+            ? req.query.collection.trim()
+            : undefined;
+        if (collectionName && !ALLOWED_SQL_PLATFORM_COLLECTIONS.has(collectionName)) {
+          res.status(400).json({ error: 'اسم المجموعة غير صالح.' });
+          return;
+        }
+        const limit = Number(req.query.limit) || 100;
+        const rows = await listPlatformRecords({ collectionName, limit });
+        res.json({ ok: true, records: rows });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'تعذر جلب السجلات.';
+        res.status(500).json({ error: msg });
+      }
+    }
+  );
+
+  app.get(
+    '/api/sql/platform/summary',
+    verifyFirebaseBearer,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const token = req.headers.authorization!.slice(7).trim();
+        const isTeacher = await verifyTeacherViaFirestore(token, req.authUser!);
+        if (!isTeacher) {
+          res.status(403).json({ error: 'عرض ملخص قاعدة البيانات مخصص للمعلم فقط.' });
+          return;
+        }
+        const summary = await getSqlDatabaseSummary();
+        res.json({ ok: true, ...summary });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'تعذر قراءة ملخص قاعدة البيانات.';
+        res.status(500).json({ error: msg });
+      }
+    }
+  );
+
+  app.get(
+    '/api/sql/platform/snapshot/latest',
+    verifyFirebaseBearer,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const token = req.headers.authorization!.slice(7).trim();
+        const isTeacher = await verifyTeacherViaFirestore(token, req.authUser!);
+        if (!isTeacher) {
+          res.status(403).json({ error: 'استعادة النسخة مخصصة للمعلم أو المالك فقط.' });
+          return;
+        }
+        const snapshot = await getLatestSqlSyncSnapshot();
+        res.json({ ok: true, snapshot });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'تعذر استرجاع أحدث لقطة محفوظة.';
+        res.status(500).json({ error: msg });
+      }
+    }
+  );
+
+  async function extractDocumentTextFromUpload(file: Express.Multer.File): Promise<{
+    extractedText: string;
+    extractionMethod: 'direct' | 'ocr' | 'failed' | 'empty';
+    warning?: string;
+  }> {
+    const cleanName = (file.originalname || '').trim();
+    const rawExt = path.extname(cleanName).toLowerCase();
+    const mime = (file.mimetype || '').toLowerCase().split(';')[0].trim();
+    const headerSlice = file.buffer.subarray(0, Math.min(file.buffer.length, 4096));
+    const hasPdfSignature = headerSlice.indexOf(Buffer.from('%PDF-')) !== -1;
+
+    const ext = hasPdfSignature
+      ? '.pdf'
+      : rawExt ||
+        (mime.includes('pdf')
+          ? '.pdf'
+          : mime.includes('wordprocessingml')
+          ? '.docx'
+          : mime.includes('presentationml')
+          ? '.pptx'
+          : mime.startsWith('image/png')
+          ? '.png'
+          : mime.startsWith('image/webp')
+          ? '.webp'
+          : mime.startsWith('image/')
+          ? '.jpg'
+          : '.txt');
+
+    let extractedText = '';
+    let extractionMethod: 'direct' | 'ocr' | 'failed' | 'empty' = 'direct';
+
+    if (ext === '.txt' || ext === '.md' || ext === '.csv' || ext === '.json') {
+      extractedText = decodeTextBuffer(file.buffer).normalize('NFKC');
+    } else if (ext === '.rtf' || ext === '.html' || ext === '.htm') {
+      extractedText = extractRtfOrHtmlText(decodeTextBuffer(file.buffer), ext).normalize('NFKC');
+    } else if (ext === '.pptx') {
+      extractedText = (await extractPptxText(file.buffer)).normalize('NFKC');
+    } else if (ext === '.docx') {
+      const mammoth = (await import('mammoth')).default;
+      const result = await mammoth.extractRawText({ buffer: file.buffer });
+      extractedText = (result.value || '').normalize('NFKC').trim();
+    } else if (ext === '.pdf') {
+      const pdfBuf = sliceValidPdfBuffer(file.buffer);
+      try {
+        extractedText = await extractPdfBufferWithPdfParse(pdfBuf);
+      } catch (pdfParseErr) {
+        console.warn('pdf-parse direct extraction failed, trying OCR:', pdfParseErr);
+        extractedText = '';
+      }
+
+      if (!hasMeaningfulDocumentText(extractedText)) {
+        const ocrPrompt =
+          'استخرج كل النص العربي والإنجليزي الموجود في جميع صفحات مستند الـ PDF هذا من الصفحة الأولى وحتى الصفحة الأخيرة بالكامل دون التوقف عند الصفحة الأولى ودون تلخيص أو إضافة أو حذف، وحافظ على العناوين والفقرات والأسئلة ومفاتيح الإجابات.';
+        const runInlinePdfOcr = async () => {
+          const ai = getGeminiClient();
+          const ocrResp = await generateContentWithSmartFallback(ai, {
+            contents: {
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: 'application/pdf',
+                    data: pdfBuf.toString('base64'),
+                  },
+                },
+                { text: ocrPrompt },
+              ],
+            },
+            config: {
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              maxOutputTokens: 16384,
+            },
+          });
+          return normalizePdfExtractedText(ocrResp.text || '');
+        };
+
+        const runFilesApiPdfOcr = async () => {
+          const ai = getGeminiClient();
+          const blob = new Blob([new Uint8Array(pdfBuf)], { type: 'application/pdf' });
+          const uploaded = await ai.files.upload({
+            file: blob,
+            config: {
+              mimeType: 'application/pdf',
+              displayName: cleanName || 'uploaded.pdf',
+            },
+          });
+          try {
+            if (!uploaded.uri) {
+              throw new Error('لم يُرجع خادم الملفات رابطاً للمستند.');
+            }
+            const ocrResp = await generateContentWithSmartFallback(ai, {
+              contents: {
+                parts: [
+                  createPartFromUri(uploaded.uri, 'application/pdf'),
+                  { text: ocrPrompt },
+                ],
+              },
+              config: {
+                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+                maxOutputTokens: 16384,
+              },
+            });
+            return normalizePdfExtractedText(ocrResp.text || '');
+          } finally {
+            if (uploaded.name) {
+              await ai.files.delete({ name: uploaded.name }).catch(() => {});
+            }
+          }
+        };
+
+        try {
+          let ocrText = '';
+          if (pdfBuf.length <= 12 * 1024 * 1024) {
+            try {
+              ocrText = await runInlinePdfOcr();
+            } catch (inlineErr) {
+              console.warn('Inline PDF OCR failed, falling back to Gemini Files API:', inlineErr);
+              ocrText = await runFilesApiPdfOcr();
+            }
+          } else {
+            ocrText = await runFilesApiPdfOcr();
+          }
+
+          if (ocrText.length > 0) {
+            extractedText = ocrText;
+            extractionMethod = 'ocr';
+          }
+        } catch (ocrErr) {
+          console.warn('PDF OCR fallback failed:', ocrErr);
+          if (extractedText.trim().length > 0) {
+            return {
+              extractedText: extractedText.slice(0, 240000),
+              extractionMethod: 'direct',
+            };
+          }
+          const isQuota = isQuotaOrRateError(ocrErr);
+          return {
+            extractedText: '',
+            extractionMethod: 'failed',
+            warning: isQuota
+              ? 'ملف الـ PDF عبارة عن صفحات مصورة (Scan) وحصة التعرف الضوئي السحابي (OCR) مشغولة مؤقتاً الآن (429). يمكنك رفع صور الصفحات للتعرف الضوئي المحلي بالمتصفح أو حفظ المذكرة مباشرة.'
+              : 'تعذر استخراج النص من ملف PDF هذا (قد يكون محمياً بكلمة مرور أو صوراً غير واضحة). جرّب ملفاً آخر أو الصق النص يدوياً.',
+          };
+        }
+      }
+    } else if (['.png', '.jpg', '.jpeg', '.webp'].includes(ext)) {
+      try {
+        const ai = getGeminiClient();
+        const ocrResp = await generateContentWithSmartFallback(ai, {
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: file.mimetype || 'image/jpeg',
+                  data: file.buffer.toString('base64'),
+                },
+              },
+              {
+                text: 'استخرج كل النص العربي والإنجليزي المكتوب في هذه الصورة بدقة تامة وحافظ على التنسيق والأسئلة كما هي.',
+              },
+            ],
+          },
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            maxOutputTokens: 8192,
+          },
+        });
+        extractedText = normalizePdfExtractedText(ocrResp.text || '');
+        extractionMethod = 'ocr';
+      } catch (ocrErr) {
+        console.warn('Image OCR failed:', ocrErr);
+        return {
+          extractedText: '',
+          extractionMethod: 'failed',
+          warning: 'تعذر استخراج النص من الصورة عبر OCR. يمكنك إدخال النص يدوياً.',
+        };
+      }
+    }
+
+    if (!extractedText) {
+      return {
+        extractedText: '',
+        extractionMethod: 'empty',
+        warning: 'لم يتم العثور على نص قابل للاستخراج داخل الملف. يمكنك كتابة النص أو لصقه يدوياً.',
+      };
+    }
+
+    return {
+      extractedText: extractedText.slice(0, 240000),
+      extractionMethod,
+    };
+  }
 
   // Extract text (and OCR fallback via Gemini if scanned/image) from uploaded PDF/DOCX/Image
   app.post(
@@ -992,7 +2368,7 @@ async function startServer() {
     (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
       upload.single('file')(req, res, (err) => {
         if (err) {
-          res.status(400).json({ error: err.message || 'فشل رفع الملف.' });
+          handleMulterUploadError(err, res);
           return;
         }
         next();
@@ -1014,148 +2390,498 @@ async function startServer() {
           return;
         }
 
-        const rawExt = path.extname(file.originalname || '').toLowerCase();
-        const mime = (file.mimetype || '').toLowerCase();
-        const ext =
-          rawExt ||
-          (mime.includes('pdf')
-            ? '.pdf'
-            : mime.includes('wordprocessingml')
-            ? '.docx'
-            : mime.includes('presentationml')
-            ? '.pptx'
-            : mime.startsWith('image/png')
-            ? '.png'
-            : mime.startsWith('image/webp')
-            ? '.webp'
-            : mime.startsWith('image/')
-            ? '.jpg'
-            : '.txt');
+        const result = await extractDocumentTextFromUpload(file);
+        res.json({
+          extractedText: result.extractedText,
+          extractionMethod: result.extractionMethod,
+          warning: result.warning,
+          fileName: file.originalname,
+          fileMime: file.mimetype || (file.originalname?.toLowerCase().endsWith('.pdf') ? 'application/pdf' : ''),
+        });
+      } catch (err) {
+        console.error('Library extract error:', err);
+        res.status(500).json({ error: 'حدث خطأ أثناء معالجة الملف واستخراج النص.' });
+      }
+    }
+  );
 
-        let extractedText = '';
-        let extractionMethod = 'direct';
+  // Poster & Infographic Studio Composer (converts written text / exams / summaries / files into multi-page vector poster blueprints)
+  app.post(
+    '/api/poster-studio/compose',
+    verifyFirebaseBearer,
+    (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+      if (req.is('multipart/form-data')) {
+        upload.single('file')(req, res, (err) => {
+          if (err) {
+            handleMulterUploadError(err, res);
+            return;
+          }
+          next();
+        });
+        return;
+      }
+      next();
+    },
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const token = req.headers.authorization!.slice(7).trim();
+        const isAllowedTeacher =
+          (await verifyTeacherViaFirestore(token, req.authUser!, ['library', 'exams'])) ||
+          (await verifyDiplomaAccessViaFirestore(token, req.authUser!));
+        if (!isAllowedTeacher) {
+          res.status(403).json({ error: 'هذه الخدمة مخصصة للمدرس أو المساعد الإداري المصرح له فقط.' });
+          return;
+        }
 
-        if (ext === '.txt' || ext === '.md' || ext === '.csv' || ext === '.json') {
-          extractedText = decodeTextBuffer(file.buffer);
-        } else if (ext === '.rtf' || ext === '.html' || ext === '.htm') {
-          extractedText = extractRtfOrHtmlText(decodeTextBuffer(file.buffer), ext);
-        } else if (ext === '.pptx') {
-          extractedText = await extractPptxText(file.buffer);
-        } else if (ext === '.docx') {
-          const mammoth = (await import('mammoth')).default;
-          const result = await mammoth.extractRawText({ buffer: file.buffer });
-          extractedText = (result.value || '').trim();
-        } else if (ext === '.pdf') {
-          try {
-            const { PDFParse } = await import('pdf-parse');
-            const parser = new PDFParse({ data: file.buffer });
+        const rawBody = (req.body || {}) as Record<string, unknown>;
+        const textInput = String(rawBody.text || '').trim();
+        let fileText = '';
+        let extractionMethod = 'text';
+
+        if (req.file) {
+          const extracted = await extractDocumentTextFromUpload(req.file);
+          if (extracted.extractionMethod === 'failed' && !textInput) {
+            res.status(422).json({ error: extracted.warning || 'تعذر قراءة الملف المرفوع.' });
+            return;
+          }
+          fileText = extracted.extractedText;
+          extractionMethod = extracted.extractionMethod;
+        }
+
+        const combinedText = [textInput, fileText].filter(Boolean).join('\n\n').trim();
+        if (combinedText.length < 15) {
+          res.status(400).json({ error: 'يرجى كتابة نص الدرس أو الامتحان أو إرفاق ملف يحتوي على نص مقروء.' });
+          return;
+        }
+
+        const mode = String(rawBody.mode || 'auto').trim();
+        const titleInput = String(rawBody.title || '').trim();
+        const subject = String(rawBody.subject || 'الدراسات الاجتماعية').trim();
+        const grade = String(rawBody.grade || 'الصف الثاني الإعدادي').trim();
+        const stage = String(rawBody.stage || 'المرحلة الإعدادية').trim();
+        const term = String(rawBody.term || 'الترم الأول 2026 / 2027').trim();
+        const teacherName = String(rawBody.teacherName || 'MR. Ahmed Aboo').trim();
+        const teacherSubtitle = String(rawBody.teacherSubtitle || `معلم ${subject}`).trim();
+        const phonePrimary = String(rawBody.phonePrimary || '01069128848').trim();
+        const phoneSecondary = String(rawBody.phoneSecondary || '01120296310').trim();
+        const themeId = String(rawBody.themeId || 'royal_navy_gold').trim();
+        const includeAnswerKey =
+          rawBody.includeAnswerKey === true ||
+          rawBody.includeAnswerKey === 'true' ||
+          rawBody.includeAnswerKey === undefined;
+        const targetPagesRaw = Number(rawBody.targetPages) || 0;
+        const rawDensity = String(rawBody.density || 'balanced').trim();
+        const density: PosterDensityMode =
+          rawDensity === 'dense' || rawDensity === 'detailed' ? rawDensity : 'balanced';
+        const rawFidelity = String(rawBody.fidelityMode || 'light_rephrase').trim();
+        const fidelityMode: PosterFidelityMode =
+          rawFidelity === 'strict_original' ? 'strict_original' : 'light_rephrase';
+        const rawPageSize = String(rawBody.pageSize || 'a4_portrait').trim();
+        const pageSize: PosterPageSize =
+          rawPageSize === 'compact_a4' || rawPageSize === 'wide_slide'
+            ? rawPageSize
+            : 'a4_portrait';
+        const includeIllustrations =
+          rawBody.includeIllustrations === false || rawBody.includeIllustrations === 'false'
+            ? false
+            : true;
+        const catalogTemplateId = String(rawBody.catalogTemplateId || '').trim() || undefined;
+        const catalogTemplateName = String(rawBody.catalogTemplateName || '').trim() || undefined;
+        const templatePromptInstructions = String(rawBody.templatePromptInstructions || '').trim();
+        const extraTemplateGuide = templatePromptInstructions
+          ? `قواعد وتعليمات القالب المعتمد (${catalogTemplateName || 'كتالوج المنصة'}):\n${templatePromptInstructions}`
+          : '';
+
+        const validColors = new Set(['navy', 'crimson', 'emerald', 'amber', 'purple', 'sky']);
+        const validIllus = new Set([
+          'globe',
+          'landmarks',
+          'mountains',
+          'plateau',
+          'river',
+          'map',
+          'mine',
+          'energy',
+          'population',
+          'climate',
+          'water',
+          'history_scroll',
+          'books',
+          'exam_quill',
+          'atom',
+          'classroom',
+        ]);
+        const validVariants = new Set([
+          'split_columns',
+          'scene_bullets',
+          'four_mini_cards',
+          'questions_list',
+          'index_list',
+        ]);
+        const validLayouts = new Set([
+          'cover',
+          'infographic_split',
+          'lesson_cards',
+          'exam_sheet',
+          'answer_key',
+        ]);
+
+        const ai = getGeminiClientOptional();
+
+        // Check if input is exam/questions or explicitly exam_sheet mode
+        const quickParsedExam = parseStructuredArabicQuestions(combinedText, titleInput || subject);
+        const isLikelyExam =
+          mode === 'exam_sheet' ||
+          (mode === 'auto' && quickParsedExam.questions.length >= 4);
+
+        if (isLikelyExam) {
+          let examTitle = titleInput || `امتحان شامل في ${subject}`;
+          let extractedQuestions: Array<{
+            prompt: string;
+            options: string[];
+            answer: string;
+            questionType: string;
+          }> = [];
+
+          if (quickParsedExam.questions.length >= 6 || !ai) {
+            extractedQuestions = quickParsedExam.questions.map((q) => ({
+              prompt: q.prompt,
+              options: q.options || [],
+              answer: q.hasExplicitAnswer ? q.correctAnswer : '',
+              questionType: q.options.length === 2 ? 'صح وخطأ' : q.options.length > 0 ? 'اختر الإجابة الصحيحة' : 'سؤال مقالي',
+            }));
+          } else {
             try {
-              const pdfData = await parser.getText();
-              extractedText = stripPdfPageMarkers(pdfData.text || '');
-            } finally {
-              await parser.destroy();
+              // Use Gemini across full-file chunks to faithfully extract all questions without truncating long files
+              const examChunks = splitEducationalTextIntoChunks(combinedText, 24000, 0);
+              for (const exChunk of examChunks.length > 0 ? examChunks : [combinedText]) {
+                const examExtractResp = await generateContentWithSmartFallback(ai, {
+                  contents: `حوّل النص التالي إلى أسئلة امتحان دقيقة ومنظمة باللغة العربية الفصحى مع الحفاظ على كل الأسئلة وعدم اختصارها أو حذفها:
+المادة: ${subject} | الصف: ${grade}
+النص:
+${exChunk}`,
+                  config: {
+                    thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+                    responseMimeType: 'application/json',
+                    responseSchema: {
+                      type: Type.OBJECT,
+                      properties: {
+                        examTitle: { type: Type.STRING },
+                        questions: {
+                          type: Type.ARRAY,
+                          items: {
+                            type: Type.OBJECT,
+                            properties: {
+                              questionType: { type: Type.STRING },
+                              prompt: { type: Type.STRING },
+                              options: { type: Type.ARRAY, items: { type: Type.STRING } },
+                              answer: { type: Type.STRING },
+                            },
+                            required: ['questionType', 'prompt', 'answer'],
+                          },
+                        },
+                      },
+                      required: ['examTitle', 'questions'],
+                    },
+                  },
+                });
+                const parsedExamObj = safeParseAiJson<{
+                  examTitle?: string;
+                  questions?: Array<{
+                    questionType?: string;
+                    prompt?: string;
+                    options?: string[];
+                    answer?: string;
+                  }>;
+                }>(examExtractResp.text, {});
+                if (parsedExamObj.examTitle && examTitle === (titleInput || `امتحان شامل في ${subject}`)) {
+                  examTitle = parsedExamObj.examTitle;
+                }
+                const chunkQuestions = (parsedExamObj.questions || [])
+                  .filter((q): q is { questionType?: string; prompt: string; options?: string[]; answer?: string } =>
+                    Boolean(q && q.prompt && q.prompt.trim())
+                  )
+                  .map((q) => ({
+                    questionType: (q.questionType || 'سؤال').trim(),
+                    prompt: (q.prompt || '').trim(),
+                    options: Array.isArray(q.options) ? q.options.filter(Boolean) : [],
+                    answer: (q.answer || '').trim(),
+                  }));
+                extractedQuestions.push(...chunkQuestions);
+              }
+            } catch {
+              // Fall back to deterministic parser results or full poster pipeline
+              extractedQuestions = quickParsedExam.questions.map((q) => ({
+                prompt: q.prompt,
+                options: q.options || [],
+                answer: q.hasExplicitAnswer ? q.correctAnswer : '',
+                questionType: q.options.length === 2 ? 'صح وخطأ' : q.options.length > 0 ? 'اختر الإجابة الصحيحة' : 'سؤال مقالي',
+              }));
             }
-          } catch (pdfParseErr) {
-            console.warn('pdf-parse direct extraction failed, trying OCR:', pdfParseErr);
-            extractedText = '';
           }
 
-          if (!hasMeaningfulDocumentText(extractedText)) {
-            try {
-              const ai = getGeminiClient();
-              const ocrResp = await ai.models.generateContent({
-                model: 'gemini-4-hydrogen',
-                contents: {
-                  parts: [
+          if (extractedQuestions.length > 0) {
+            const perPage = 8;
+            const totalExamPages = Math.ceil(extractedQuestions.length / perPage);
+            const pages: Array<Record<string, unknown>> = [];
+
+            for (let pIdx = 0; pIdx < totalExamPages; pIdx++) {
+              const slice = extractedQuestions.slice(pIdx * perPage, (pIdx + 1) * perPage);
+              // Group slice by questionType preserving order
+              const groupsMap = new Map<string, typeof slice>();
+              slice.forEach((item) => {
+                const key = item.questionType || 'أسئلة الامتحان';
+                const arr = groupsMap.get(key) || [];
+                arr.push(item);
+                groupsMap.set(key, arr);
+              });
+
+              const colorCycle = ['crimson', 'navy', 'emerald', 'amber'];
+              let runningNum = pIdx * perPage + 1;
+              const sections = Array.from(groupsMap.entries()).map(([qType, qs], sIdx) => ({
+                id: `sec_${pIdx}_${sIdx}`,
+                title: qType,
+                colorTheme: colorCycle[sIdx % colorCycle.length],
+                illustrationKey: sIdx === 0 ? 'exam_quill' : 'books',
+                layoutVariant: 'questions_list',
+                questions: qs.map((q) => ({
+                  num: runningNum++,
+                  prompt: q.prompt,
+                  options: q.options,
+                  answer: q.answer,
+                  questionType: q.questionType,
+                })),
+              }));
+
+              pages.push({
+                id: `page_exam_${pIdx + 1}`,
+                pageNumber: pIdx + 1,
+                layoutType: 'exam_sheet',
+                ribbonTitle: pIdx === 0 ? examTitle : `${examTitle} (تابع)`,
+                heroTitle: `${subject} — ${grade}`,
+                lessonBadge: `ورقة الأسئلة (${pIdx + 1} من ${totalExamPages})`,
+                lessonSubtitle: `إجمالي ${extractedQuestions.length} سؤالاً • مع تمنياتي بالتوفيق`,
+                gradeBadge: grade,
+                termBadge: term,
+                subjectTag: subject,
+                stampText: 'امتحان تقييمي شامل',
+                sections,
+                highlightsTitle: pIdx === totalExamPages - 1 ? 'تعليمات وإرشادات هامة' : undefined,
+                highlights:
+                  pIdx === totalExamPages - 1
+                    ? [
+                        'اقرأ رأس كل سؤال جيداً قبل اختيار الإجابة.',
+                        'راجع إجاباتك كاملة قبل تسليم ورقة الامتحان.',
+                      ]
+                    : undefined,
+                footerWish: 'مع تمنياتي لكم بالنجاح والتفوق',
+              });
+            }
+
+            if (includeAnswerKey && extractedQuestions.some((q) => q.answer)) {
+              const ansPerPage = 16;
+              const ansPagesCount = Math.ceil(extractedQuestions.length / ansPerPage);
+              for (let aIdx = 0; aIdx < ansPagesCount; aIdx++) {
+                const ansSlice = extractedQuestions.slice(aIdx * ansPerPage, (aIdx + 1) * ansPerPage);
+                pages.push({
+                  id: `page_ans_${aIdx + 1}`,
+                  pageNumber: pages.length + 1,
+                  layoutType: 'answer_key',
+                  ribbonTitle: `نموذج الإجابة النموذجي`,
+                  heroTitle: examTitle,
+                  lessonBadge: ansPagesCount > 1 ? `مفتاح الإجابات (${aIdx + 1})` : 'مفتاح الإجابات المعتمد',
+                  lessonSubtitle: `${subject} • ${grade}`,
+                  gradeBadge: grade,
+                  termBadge: term,
+                  subjectTag: subject,
+                  stampText: 'نموذج الإجابة المعتمد ✓',
+                  sections: [
                     {
-                      inlineData: {
-                        mimeType: 'application/pdf',
-                        data: file.buffer.toString('base64'),
-                      },
-                    },
-                    {
-                      text: 'استخرج النص العربي والإنجليزي الموجود في هذا المستند بدقة تامة دون تلخيص أو إضافة، وحافظ على العناوين والفقرات والأسئلة ومفاتيح الإجابات.',
+                      id: `sec_ans_${aIdx}`,
+                      title: 'الإجابات الصحيحة لجميع الأسئلة',
+                      colorTheme: 'emerald',
+                      illustrationKey: 'books',
+                      layoutVariant: 'questions_list',
+                      questions: ansSlice.map((q, qIdx) => ({
+                        num: aIdx * ansPerPage + qIdx + 1,
+                        prompt: q.prompt,
+                        options: [],
+                        answer: q.answer || 'يرجع للمعلم',
+                        questionType: q.questionType,
+                      })),
                     },
                   ],
-                },
-                config: {
-                  thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-                  maxOutputTokens: 8192,
-                },
-              });
-              const ocrText = (ocrResp.text || '').trim();
-              if (ocrText.length > 0) {
-                extractedText = ocrText;
-                extractionMethod = 'ocr';
+                  footerWish: 'مع تمنياتي لكم بالنجاح والتفوق',
+                });
               }
-            } catch (ocrErr) {
-              console.warn('PDF OCR fallback failed:', ocrErr);
-              res.json({
-                extractedText: hasMeaningfulDocumentText(extractedText) ? extractedText : '',
-                extractionMethod: 'failed',
-                warning:
-                  'الملف يبدو ممسوحاً ضوئياً (صور) أو بخط غير مقروء آلياً وتعذر استخراج النص عبر OCR. يمكنك لصق النص يدوياً أو التأكد من إعداد مفتاح الذكاء الاصطناعي.',
-                fileName: file.originalname,
-                fileMime: file.mimetype,
-              });
-              return;
             }
-          }
-        } else if (['.png', '.jpg', '.jpeg', '.webp'].includes(ext)) {
-          try {
-            const ai = getGeminiClient();
-            const ocrResp = await ai.models.generateContent({
-              model: 'gemini-4-hydrogen',
-              contents: {
-                parts: [
-                  {
-                    inlineData: {
-                      mimeType: file.mimetype || 'image/jpeg',
-                      data: file.buffer.toString('base64'),
-                    },
-                  },
-                  {
-                    text: 'استخرج كل النص العربي المكتوب في هذه الصورة بدقة تامة وحافظ على التنسيق والأسئلة كما هي.',
-                  },
-                ],
-              },
-              config: {
-                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-                maxOutputTokens: 8192,
-              },
+
+            const examManifest = buildDeterministicContentManifest(combinedText);
+            const examAudit = verifyBlueprintCompleteness({
+              sourceText: combinedText,
+              manifest: examManifest,
+              pages: pages as unknown as EnginePosterPage[],
+              fidelityMode,
+              catalogTemplateId,
+              catalogTemplateName,
             });
-            extractedText = (ocrResp.text || '').trim();
-            extractionMethod = 'ocr';
-          } catch (ocrErr) {
-            console.warn('Image OCR failed:', ocrErr);
-            res.status(422).json({
-              error:
-                'تعذر استخراج النص من الصورة عبر OCR. يرجى التأكد من إعداد مفتاح Gemini API أو إدخال النص يدوياً.',
+
+            res.json({
+              blueprint: {
+                title: examTitle,
+                subject,
+                grade,
+                stage,
+                term,
+                teacherName,
+                teacherSubtitle,
+                phonePrimary,
+                phoneSecondary,
+                themeId,
+                includeAnswerKey,
+                pageSize,
+                includeIllustrations,
+                fidelityMode,
+                density,
+                catalogTemplateId,
+                catalogTemplateName,
+                auditReport: examAudit,
+                extractionManifest: examManifest,
+                pages,
+              },
+              extractionMethod,
+              extractionManifest: examManifest,
+              auditReport: examAudit,
             });
             return;
           }
         }
 
-        if (!extractedText) {
-          res.json({
-            extractedText: '',
-            extractionMethod: 'empty',
-            warning: 'لم يتم العثور على نص قابل للاستخراج داخل الملف. يمكنك كتابة النص أو لصقه يدوياً.',
-            fileName: file.originalname,
-            fileMime: file.mimetype,
+        // Visual Summary / Cover / Lesson Infographic / Final Revision Pack (3-Stage Engine)
+        const composed = await composeMultiPagePosterBlueprint({
+          ai,
+          generateSmart: generateContentWithSmartFallback,
+          combinedText,
+          mode,
+          titleInput,
+          subject,
+          grade,
+          stage,
+          term,
+          teacherName,
+          teacherSubtitle,
+          phonePrimary,
+          phoneSecondary,
+          themeId,
+          includeAnswerKey,
+          targetPagesRaw,
+          density,
+          fidelityMode,
+          pageSize,
+          includeIllustrations,
+          extraTemplateGuide,
+          catalogTemplateId,
+          catalogTemplateName,
+        });
+
+        if (!composed.pages || composed.pages.length === 0) {
+          res.status(502).json({
+            error: 'لم يتمكن الذكاء الاصطناعي من تشكيل البوستر من هذا النص. جرّب توضيح العنوان أو تقسيم النص.',
           });
           return;
         }
 
         res.json({
-          extractedText: extractedText.slice(0, 240000),
+          blueprint: {
+            title: composed.title,
+            subject,
+            grade,
+            stage,
+            term,
+            teacherName,
+            teacherSubtitle,
+            phonePrimary,
+            phoneSecondary,
+            themeId,
+            includeAnswerKey,
+            pageSize,
+            includeIllustrations,
+            fidelityMode,
+            density,
+            catalogTemplateId,
+            catalogTemplateName,
+            auditReport: composed.auditReport,
+            extractionManifest: composed.extractionManifest,
+            pages: composed.pages,
+          },
           extractionMethod,
-          fileName: file.originalname,
-          fileMime: file.mimetype,
+          chunksProcessed: composed.chunksProcessed,
+          extractionManifest: composed.extractionManifest,
+          auditReport: composed.auditReport,
         });
       } catch (err) {
-        console.error('Library extract error:', err);
-        res.status(500).json({ error: 'حدث خطأ أثناء معالجة الملف واستخراج النص.' });
+        console.error('Poster studio compose error:', err);
+        sendAiRouteError(res, err, 'تعذر تصميم البوستر');
+      }
+    }
+  );
+
+  // Single-Page Regenerate / Error-Repair Endpoint (updates 1 page without touching sibling pages)
+  app.post(
+    '/api/poster-studio/regenerate-page',
+    verifyFirebaseBearer,
+    rateLimitApi('poster_regen_page', 30, 60_000),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const token = req.headers.authorization!.slice(7).trim();
+        const isAllowedTeacher =
+          (await verifyTeacherViaFirestore(token, req.authUser!, ['library', 'exams'])) ||
+          (await verifyDiplomaAccessViaFirestore(token, req.authUser!));
+        if (!isAllowedTeacher) {
+          res.status(403).json({ error: 'إعادة تصميم الصفحة مخصصة للمدرس أو المصرح له فقط.' });
+          return;
+        }
+
+        const body = (req.body || {}) as {
+          targetPage?: EnginePosterPage;
+          deckTitle?: string;
+          subject?: string;
+          grade?: string;
+          term?: string;
+          teacherName?: string;
+          neighborTitles?: string[];
+          repairInstruction?: string;
+          fidelityMode?: PosterFidelityMode;
+          includeIllustrations?: boolean;
+          templatePromptInstructions?: string;
+        };
+
+        if (!body.targetPage || typeof body.targetPage !== 'object') {
+          res.status(400).json({ error: 'بيانات الصفحة المطلوب إصلاحها غير مكتملة.' });
+          return;
+        }
+
+        const ai = getGeminiClient();
+        const regenerated = await regenerateSinglePosterPage({
+          ai,
+          generateSmart: generateContentWithSmartFallback,
+          targetPage: body.targetPage,
+          deckTitle: String(body.deckTitle || body.targetPage.ribbonTitle || 'ملخص تعليمي'),
+          subject: String(body.subject || body.targetPage.subjectTag || 'المادة'),
+          grade: String(body.grade || body.targetPage.gradeBadge || ''),
+          term: String(body.term || body.targetPage.termBadge || ''),
+          teacherName: String(body.teacherName || 'MR. Ahmed Aboo'),
+          neighborTitles: Array.isArray(body.neighborTitles) ? body.neighborTitles.map(String) : [],
+          repairInstruction: body.repairInstruction ? String(body.repairInstruction) : undefined,
+          fidelityMode: body.fidelityMode === 'strict_original' ? 'strict_original' : 'light_rephrase',
+          includeIllustrations: body.includeIllustrations !== false,
+          extraTemplateGuide: body.templatePromptInstructions ? String(body.templatePromptInstructions) : '',
+        });
+
+        res.json({ page: regenerated });
+      } catch (err) {
+        console.error('Poster page regenerate error:', err);
+        sendAiRouteError(res, err, 'تعذر إعادة إنشاء الصفحة');
       }
     }
   );
@@ -1201,16 +2927,8 @@ async function startServer() {
         model: 'gemini-4-hydrogen',
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
       console.error('AI exam generation error:', err);
-      if (msg === 'GEMINI_API_KEY_MISSING') {
-        res.status(503).json({
-          error:
-            'مفتاح Gemini API غير مضاف بعد في لوحة الأسرار (Settings > Secrets). يرجى إضافته لتفعيل التوليد التلقائي بالذكاء الاصطناعي.',
-        });
-        return;
-      }
-      res.status(500).json({ error: `تعذر إنشاء الامتحان بالذكاء الاصطناعي: ${msg}` });
+      sendAiRouteError(res, err, 'تعذر إنشاء الامتحان بالذكاء الاصطناعي');
     }
   });
 
@@ -1366,8 +3084,7 @@ ${context.recentExams
 
 اختر الأداة المناسبة ونفذ الطلب بدقة. إذا طُلب تحليل فقط فاستدعِ أداة التحليل ثم اشرح النتائج بوضوح بالعربية.`;
 
-      const firstResp = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+      const firstResp = await generateContentWithSmartFallback(ai, {
         contents: `${systemContextPrompt}\n\nطلب الأستاذ الآن:\n"${prompt.trim()}"`,
         config: {
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -1499,8 +3216,7 @@ ${context.recentExams
 الأسئلة الأكثر إخفاقاً: ${targetExam?.missedPrompts.join(' | ') || 'لا توجد أخطاء مسجلة بعد'}
 الطلاب المتراجعون: ${context.weakStudents.map((w) => `${w.name} (${w.avgPct}%)`).join('، ') || 'لا يوجد'}
 طلب المعلم: ${prompt}`;
-          const analysisResp = await ai.models.generateContent({
-            model: 'gemini-4-hydrogen',
+          const analysisResp = await generateContentWithSmartFallback(ai, {
             contents: summaryPrompt,
             config: { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } },
           });
@@ -1525,15 +3241,8 @@ ${context.recentExams
         actionPayload,
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
       console.error('AI Teacher Assistant error:', err);
-      if (msg === 'GEMINI_API_KEY_MISSING') {
-        res.status(503).json({
-          error: 'مفتاح Gemini API غير مضاف بعد في لوحة الأسرار لتشغيل المساعد الذكي.',
-        });
-        return;
-      }
-      res.status(500).json({ error: `تعذر تنفيذ طلب المساعد الذكي: ${msg}` });
+      sendAiRouteError(res, err, 'تعذر تنفيذ طلب المساعد الذكي');
     }
   });
 
@@ -1567,8 +3276,7 @@ ${context.recentExams
         studentAnswer: (studentAnswers[q.id] || '').trim() || '(لم يجب الطالب)',
       }));
 
-      const resp = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+      const resp = await generateContentWithSmartFallback(ai, {
         contents: `أنت مساعد تصحيح تربوي للأستاذ 𝓜𝓡. 𝒜𝒽𝓂𝑒𝒹 𝒜𝒷𝑜𝑜. قيّم إجابات الطالب المقالية مقارنة بنموذج الإجابة واقترح درجة عادلة وملاحظة تربوية مختصرة لكل سؤال:\n${JSON.stringify(
           essayItems,
           null,
@@ -1619,8 +3327,7 @@ ${context.recentExams
         totalSuggestedEssay: Number(totalSuggestedEssay.toFixed(2)),
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      res.status(500).json({ error: `تعذر التقييم الآلي للمقالي: ${msg}` });
+      sendAiRouteError(res, err, 'تعذر التقييم الآلي للمقالي');
     }
   });
 
@@ -1668,8 +3375,7 @@ ${context.recentExams
 
 إذا كانت كل مهام المتابعة والتصحيح والتنبيهات صفراً، أخبر المدرس بوضوح أنه لا توجد مهام معلقة حالياً واقترح عليه خطوة عملية مناسبة.`;
 
-      const resp = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+      const resp = await generateContentWithSmartFallback(ai, {
         contents: prompt,
         config: {
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -1684,14 +3390,7 @@ ${context.recentExams
 
       res.json({ summary, model: 'gemini-4-hydrogen' });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg === 'GEMINI_API_KEY_MISSING') {
-        res.status(503).json({
-          error: 'مفتاح Gemini API غير مُعد على الخادم. يتم استخدام الملخص المحلي المعتمد على البيانات.',
-        });
-        return;
-      }
-      res.status(500).json({ error: `تعذر توليد الملخص عبر الخادم: ${msg}` });
+      sendAiRouteError(res, err, 'تعذر توليد الملخص عبر الخادم');
     }
   });
 
@@ -1916,8 +3615,7 @@ ${context.recentExams
         },
       ];
 
-      const aiResp = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+      const aiResp = await generateContentWithSmartFallback(ai, {
         contents,
         config: {
           systemInstruction,
@@ -1926,8 +3624,7 @@ ${context.recentExams
       });
 
       const parseRawQuestionsViaGemini = async (rawText: string, subject: string, grade: string) => {
-        const parseResp = await ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
+        const parseResp = await generateContentWithSmartFallback(ai, {
           contents: `حوّل النص التالي الذي أرسله المعلم إلى قائمة أسئلة مهيكلة بدقة دون حذف أي سؤال من النص، مع استنتاج النوع والإجابة النموذجية والشرح إن أمكن:\nالمادة: ${subject}\nالصف: ${grade}\n\nالنص:\n${rawText.slice(0, 28000)}`,
           config: {
             responseMimeType: 'application/json',
@@ -2332,8 +4029,7 @@ ${context.recentExams
           const lesson = String(args.lesson || title);
           const focusPoints = Array.isArray(args.focusPoints) ? (args.focusPoints as string[]) : [];
 
-          const guideResp = await ai.models.generateContent({
-            model: 'gemini-4-hydrogen',
+          const guideResp = await generateContentWithSmartFallback(ai, {
             contents: `أعد مذكرة تعليمية احترافية ومنظمة بالعربية للأستاذ 𝓜𝓡. 𝒜𝒽𝓂𝑒𝒹 𝒜𝒷𝑜𝑜 وفق المنهج المصري:
 - العنوان: ${title}
 - المادة: ${subject}
@@ -2412,15 +4108,8 @@ ${focusPoints.length > 0 ? `- المحاور المطلوبة: ${focusPoints.joi
         suggestedActions,
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
       console.error('Smart Agent API error:', err);
-      if (msg === 'GEMINI_API_KEY_MISSING') {
-        res.status(503).json({
-          error: 'مفتاح Gemini API غير مُعد على الخادم. يعمل المساعد بالتحليل المحلي العميق دون إنترنت.',
-        });
-        return;
-      }
-      res.status(500).json({ error: `تعذر معالجة الطلب عبر Gemini: ${msg}` });
+      sendAiRouteError(res, err, 'تعذر معالجة الطلب عبر المساعد الذكي');
     }
   });
 
@@ -2462,24 +4151,35 @@ ${focusPoints.length > 0 ? `- المحاور المطلوبة: ${focusPoints.joi
       });
       res.json({ questions: gen.questions });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      res.status(500).json({ error: `تعذر توليد التدريب العلاجي: ${msg}` });
+      sendAiRouteError(res, err, 'تعذر توليد التدريب العلاجي');
     }
   });
 
   // Adaptive Smart Training Endpoint for Students (never exposes teacher questionBank/answer keys)
-  app.post('/api/student/adaptive-drill', verifyFirebaseBearer, async (req: AuthenticatedRequest, res: Response) => {
-    try {
-      const {
-        grade,
-        system,
-        subject,
-        lesson,
-        targetSkills,
-        difficulty,
-        count,
-        excludePrompts,
-      } = req.body as {
+  app.post(
+    '/api/student/adaptive-drill',
+    verifyFirebaseBearer,
+    rateLimitApi('student_drill', 30, 60_000),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const token = req.headers.authorization!.slice(7).trim();
+        const access = await verifyPortalOrStaffAccessViaFirestore(token, req.authUser!, {
+          allowParent: false,
+        });
+        if (!access.allowed) {
+          res.status(403).json({ error: access.reason || 'التدريب الذكي متاح للطلاب المسجلين فقط.' });
+          return;
+        }
+        const {
+          grade,
+          system,
+          subject,
+          lesson,
+          targetSkills,
+          difficulty,
+          count,
+          excludePrompts,
+        } = req.body as {
         grade?: string;
         system?: string;
         subject?: string;
@@ -2518,12 +4218,7 @@ ${focusPoints.length > 0 ? `- المحاور المطلوبة: ${focusPoints.joi
 
       res.json({ questions: gen.questions });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg === 'GEMINI_API_KEY_MISSING') {
-        res.status(503).json({ error: 'خدمة التوليد الذكي غير مفعلة حالياً.' });
-        return;
-      }
-      res.status(500).json({ error: `تعذر تجهيز التدريب الذكي: ${msg}` });
+      sendAiRouteError(res, err, 'تعذر تجهيز التدريب الذكي');
     }
   });
 
@@ -2557,7 +4252,7 @@ ${focusPoints.length > 0 ? `- المحاور المطلوبة: ${focusPoints.joi
 قم بتحليل النص التعليمي التالي، وحدد بدقة أوتوماتيكية:
 1. المرحلة (من: المرحلة الابتدائية، المرحلة الإعدادية، المرحلة الثانوية، الدبلومة التربوية (التربوي))
 2. الصف الدراسي (مثل: الصف الرابع الابتدائي .. حتى الصف الثالث الثانوي، أو الدبلومة التربوية العامة (نظام السنة الواحدة))
-3. النظام (التربية والتعليم، الأزهر الشريف، الثانوية العامة، البكالوريا، الدبلومة التربوية)
+3. النظام (التعليم العام، التعليم الأزهري، نظام البكالوريا المصرية، البكالوريا الأزهرية، الدبلومة التربوية، التربية والتعليم، الأزهر الشريف، الثانوية العامة، البكالوريا)
 4. المادة (اللغة العربية، الدراسات الاجتماعية، التاريخ، التربوي)
 5. الوحدة واسم الدرس وعنوان مقترح مناسب.
 6. ملخص منظم للدرس + أهداف تعليمية + مفاهيم/شخصيات/تواريخ أساسية + واجب منزلي مقترح.
@@ -2569,8 +4264,7 @@ ${focusPoints.length > 0 ? `- المحاور المطلوبة: ${focusPoints.joi
 ${rawText.slice(0, 14000)}
 """`;
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+      const response = await generateContentWithSmartFallback(ai, {
         contents: prompt,
         config: {
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -2692,8 +4386,7 @@ ${rawText.slice(0, 14000)}
           : undefined,
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      res.status(500).json({ error: `تعذر تحليل النص تلقائياً: ${msg}` });
+      sendAiRouteError(res, err, 'تعذر تحليل النص تلقائياً');
     }
   });
 
@@ -2701,7 +4394,9 @@ ${rawText.slice(0, 14000)}
   app.post('/api/ai/ingest-curriculum', verifyFirebaseBearer, async (req: AuthenticatedRequest, res: Response) => {
     try {
       const token = req.headers.authorization!.slice(7).trim();
-      const isAllowedTeacher = await verifyTeacherViaFirestore(token, req.authUser!, ['library', 'exams']);
+      const isAllowedTeacher =
+        (await verifyTeacherViaFirestore(token, req.authUser!, ['library', 'exams', 'ai_assistant'])) ||
+        (await verifyDiplomaAccessViaFirestore(token, req.authUser!));
       if (!isAllowedTeacher) {
         res.status(403).json({ error: 'مساعد إدخال الكتب والمناهج مخصص للمعلم فقط.' });
         return;
@@ -2780,11 +4475,15 @@ ${rawText.slice(0, 14000)}
         ],
       };
       const VALID_SYSTEMS = [
-        'الأزهر الشريف',
+        'التعليم العام',
+        'التعليم الأزهري',
+        'نظام البكالوريا المصرية',
+        'البكالوريا الأزهرية',
+        'الدبلومة التربوية',
         'التربية والتعليم',
+        'الأزهر الشريف',
         'الثانوية العامة',
         'البكالوريا',
-        'الدبلومة التربوية',
       ];
       const SUBJECTS_LIST = Array.from(
         new Set([
@@ -2841,29 +4540,29 @@ ${rawText.slice(0, 14000)}
    - الصفوف المسموحة لكل مرحلة (grade): ${JSON.stringify(VALID_GRADES_MAP)}
    - الأنظمة المسموحة (system): ${VALID_SYSTEMS.join(' | ')}
    - المواد المتاحة (subject): ${SUBJECTS_LIST.join(' | ')}
-   - أنواع المحتوى المسموحة (contentType): ${VALID_CONTENT_TYPES.join(' | ')}
+   - أنواع المحتوى المسموحة (contentType): ${VALID_CONTENT_TYPES.join(' | ')} (اختر "ملخص" للنقاط الموجزة والتلخيص، "مراجعة" لمراجعة ليلة الامتحان، "أسئلة" أو "بنك أسئلة" للامتحانات والأسئلة، "شرح" للدرس الكامل).
    - اسم المجلد (folder): مثلاً "المناهج الأساسية" أو "كتب ومذكرات" أو "مذكرات وكتب التربوي" أو "ملخصات ومراجعات".
+   - حدد أيضاً الحقل recommendedPosterMode لاختيار أنسب تصميم بصري بالصور التوضيحية والانفوجرافيك للمحتوى من القيم الحصرية: "infographic_split" (للدروس والملخصات والمقارنات) | "final_revision" (للمراجعات النهائية) | "exam_sheet" (للأسئلة والامتحانات) | "lesson_cards" (لعدة دروس متتالية) | "cover" (لفهرس كتاب أو مذكرة)، واكتب summaryKindLabel وصفاً قصيراً واضحاً بالعربية لنوع الملخص (مثل: "ملخص درس مصوّر" أو "مراجعة نهائية شاملة" أو "امتحان مصوّر بالإجابات" أو "مذكرة الدبلومة التربوية").
    (ملاحظة مهمة: إذا كان المحتوى يخص أصول التربية، علم النفس التربوي، طرق التدريس، التقويم التربوي، أو الدبلومة التربوية فاجعل stage = "الدبلومة التربوية (التربوي)" و system = "الدبلومة التربوية" و subject = "التربوي").
    - **قاعدة تقييم الثقة والوضوح**:
      • إذا كان النص يحتوي على إشارة واضحة للمرحلة والصف والمادة (مثل اسم درس معروف في المنهج المصري أو توجيه واضح من المعلم)، اجعل confidence = "high" و needsClarification = false.
-     • إذا كان النص قصيراً أو عاماً أو قد يصلح لأكثر من صف دراسي أو مادة ولم يذكر المعلم الصف صراحةً، اجعل confidence = "low" أو "medium"، واجعل needsClarification = true، واكتب clarificationQuestion سؤالاً ودوداً بالعامية المصرية/العربية الواضحة يسأل المعلم: "النص ده تبع أي صف دراسي ومادة بالضبط؟"، مع وضع 2 إلى 4 خيارات مرشحة دقيقة في candidateChoices (كل خيار يحتوي على label واضح مثل "الصف الأول الإعدادي — الدراسات الاجتماعية" مع stage و grade و system و subject و unit و lesson مقترحين).
+     • إذا كان النص قصيراً أو عاماً أو قد يصلح لأكثر من صف دراسي أو مادة ولم يذكر المعلم الصف صراحةً، اجعل confidence = "low" أو "medium"، واجعل needsClarification = true، واكتب clarificationQuestion سؤالاً ودوداً بالعامية المصرية/العربية الواضحة يسأل المعلم: "النص ده تبع أي مرحلة وصف دراسي ومادة بالضبط؟"، مع وضع 2 إلى 4 خيارات مرشحة دقيقة في candidateChoices (كل خيار يحتوي على label واضح مثل "الصف الأول الإعدادي — الدراسات الاجتماعية" مع stage و grade و system و subject و unit و lesson مقترحين).
 3. تطبيق **التقسيم الذري الذكي (Atomic Lesson Splitting)**:
    - إذا كان النص المرسل يخص درساً واحداً فقط أو أشار المعلم لدرس محدد (مثل: "الدرس الأول" عن مصر)، أنشئ ذرة تعليمية واحدة متكاملة واضبط حقل unit (مثلاً "الوحدة الأولى") وحقل lesson (مثلاً "الدرس الأول: موقع مصر وأهميته" أو حسب العنوان الدقيق) وحافظ على **النص التعليمي الكامل حرفياً** دون حذف المعلومات أو التواريخ أو القواعد داخل extractedText.
    - إذا كان النص عبارة عن كتاب أو ملزمة تحتوي على عدة دروس أو وحدات واضحة (مثلاً الدرس الأول والدرس الثاني والدرس الثالث)، فقم بتقسيمه تلقائياً إلى عدة ذرات دروس (بحد أقصى 12 ذرة في المرة الواحدة)، بحيث يحتوي كل عنصر في lessons على النص الكامل الخاص بهذا الدرس فقط، مع unit و lesson و lessonOrder بالترتيب الصحيح، حتى يتمكن المعلم في مصنع الامتحانات من الضغط على أي درس (مثل الدرس الأول) لتوليد امتحان يعتمد على كل النصوص المحفوظة تحت هذا الدرس تلقائياً.
    - إذا كانت هذه رسالة متابعة/تعديل على مسودة سابقة دون لصق نص جديد، طبّق تعديلات المعلم على currentClassification و previousLessons وأرجع النصوص كاملة من المسودة السابقة مع التحديث المطلوب.
-4. لكل ذرة درس: استخرج summary موجز و keyConcepts (أهم 3-7 مفاهيم/قواعد/شخصيات/تواريخ) و suggestedQuestionPrompts (سؤالين مقترحين سريعي المعاينة).
-5. اكتب assistantReply بأسلوب احترافي ودود وواضح بالعربية يوضح للمعلم: ماذا قرأت، وأي مسار تم اختياره، ولماذا، وكيف تم تقسيم الدروس الذرية، مع 2-3 followUpSuggestions قصيرة للخطوة التالية.
+4. لكل ذرة درس: اكتب summary احترافي منظم في نقاط مركّزة يسهل مذاكرته (يُعرض للطالب كملخص فوري) و keyConcepts (أهم 4-8 مفاهيم/قواعد/شخصيات/تواريخ/مصطلحات) و suggestedQuestionPrompts (سؤالين مقترحين سريعي المعاينة).
+5. اكتب assistantReply بأسلوب احترافي ودود وواضح بالعربية يوضح للمعلم: ماذا قرأت، وأي مرحلة وصف وملخص تم ترشيحهم لتأكيدهم، وكيف سيتم تحويله لصورة انفوجرافيك تلقائياً بعد التأكيد، مع 2-3 followUpSuggestions قصيرة للخطوة التالية.
 
 ${fileName ? `اسم الملف المرفق: ${fileName}` : ''}
 ${cleanInstruction ? `تعليمات المعلم المباشرة:\n"${cleanInstruction}"` : ''}
 ${historyBlock}
 ${previousDraftBlock}
 
-${cleanText ? `النص التعليمي المرسل (يُحفظ جوهره بالكامل داخل ذرات الدروس):\n"""\n${cleanText.slice(0, 52000)}\n"""` : ''}`;
+${cleanText ? `النص التعليمي المرسل (يُحفظ جوهره بالكامل داخل ذرات الدروس):\n"""\n${cleanText.slice(0, 96000)}\n"""` : ''}`;
 
       const ai = getGeminiClient();
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+      const response = await generateContentWithSmartFallback(ai, {
         contents: prompt,
         config: {
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -2881,6 +4580,8 @@ ${cleanText ? `النص التعليمي المرسل (يُحفظ جوهره ب�
                   subject: { type: Type.STRING },
                   contentType: { type: Type.STRING },
                   folder: { type: Type.STRING },
+                  recommendedPosterMode: { type: Type.STRING },
+                  summaryKindLabel: { type: Type.STRING },
                   reasoning: { type: Type.STRING },
                   confidence: { type: Type.STRING },
                   needsClarification: { type: Type.BOOLEAN },
@@ -2937,6 +4638,8 @@ ${cleanText ? `النص التعليمي المرسل (يُحفظ جوهره ب�
           subject?: string;
           contentType?: string;
           folder?: string;
+          recommendedPosterMode?: string;
+          summaryKindLabel?: string;
           reasoning?: string;
           confidence?: string;
           needsClarification?: boolean;
@@ -3050,6 +4753,37 @@ ${cleanText ? `النص التعليمي المرسل (يُحفظ جوهره ب�
         };
       });
 
+      // Preserve uncovered tail text if a very long uploaded document exceeded prompt window or was overly compressed
+      const totalCapturedLen = normalizedLessons.reduce(
+        (sum, l) => sum + String(l.extractedText || '').length,
+        0
+      );
+      if (cleanText.length > 250 && totalCapturedLen < cleanText.length * 0.72) {
+        if (normalizedLessons.length === 1) {
+          normalizedLessons[0].extractedText = cleanText;
+        } else {
+          const uncoveredStart = Math.min(cleanText.length, Math.max(0, totalCapturedLen));
+          const uncoveredTail = cleanText.slice(uncoveredStart).trim();
+          if (uncoveredTail.length > 200) {
+            const chunksTail = splitEducationalTextIntoChunks(uncoveredTail, 18000, 6);
+            chunksTail.forEach((chunkBody, cIdx) => {
+              normalizedLessons.push({
+                id: `atom_${Date.now().toString(36)}_tail_${cIdx + 1}`,
+                title: `تكملة المحتوى (${normalizedLessons.length + 1})`,
+                unit: normalizedLessons[normalizedLessons.length - 1]?.unit || 'الوحدة المرفقة',
+                lesson: `جزء تكميلي (${cIdx + 1})`,
+                lessonOrder: normalizedLessons.length + 1,
+                summary: chunkBody.slice(0, 320),
+                keyConcepts: [],
+                extractedText: chunkBody,
+                suggestedQuestionPrompts: [],
+                selected: true,
+              });
+            });
+          }
+        }
+      }
+
       const normalizedConfidence =
         rawClass.confidence === 'high' || rawClass.confidence === 'medium' || rawClass.confidence === 'low'
           ? rawClass.confidence
@@ -3079,6 +4813,28 @@ ${cleanText ? `النص التعليمي المرسل (يُحفظ جوهره ب�
             })
         : [];
 
+      const validPosterModes = ['infographic_split', 'final_revision', 'exam_sheet', 'lesson_cards', 'cover'];
+      const defaultPosterMode =
+        contentType === 'مراجعة'
+          ? 'final_revision'
+          : contentType === 'أسئلة' || contentType === 'بنك أسئلة'
+          ? 'exam_sheet'
+          : normalizedLessons.length > 2
+          ? 'lesson_cards'
+          : 'infographic_split';
+      const recommendedPosterMode = validPosterModes.includes(String(rawClass.recommendedPosterMode || '').trim())
+        ? String(rawClass.recommendedPosterMode).trim()
+        : defaultPosterMode;
+      const summaryKindLabel =
+        String(rawClass.summaryKindLabel || '').trim() ||
+        (stage === 'الدبلومة التربوية (التربوي)'
+          ? 'ملخص ومذكرة الدبلومة التربوية'
+          : contentType === 'مراجعة'
+          ? 'مراجعة نهائية مصوّرة'
+          : contentType === 'أسئلة' || contentType === 'بنك أسئلة'
+          ? 'امتحان وتدريبات مصوّرة'
+          : 'ملخص وشرح انفوجرافيك');
+
       res.json({
         assistantReply:
           String(parsed.assistantReply || '').trim() ||
@@ -3090,6 +4846,8 @@ ${cleanText ? `النص التعليمي المرسل (يُحفظ جوهره ب�
           subject,
           contentType,
           folder,
+          recommendedPosterMode,
+          summaryKindLabel,
           reasoning: String(rawClass.reasoning || 'تم تحديد المسار تلقائياً بناءً على المحتوى وتوجيهات المعلم.').trim(),
           confidence: normalizedConfidence,
           needsClarification: Boolean(rawClass.needsClarification),
@@ -3104,17 +4862,12 @@ ${cleanText ? `النص التعليمي المرسل (يُحفظ جوهره ب�
           : ['تعديل رقم أو اسم الدرس', 'دمج في درس واحد', 'حفظ وتوليد امتحان مباشر'],
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
       console.error('AI ingest curriculum error:', err);
-      if (msg === 'GEMINI_API_KEY_MISSING') {
-        res.status(503).json({ error: 'مفتاح Gemini API غير مضاف بعد لتشغيل المساعد الذكي.' });
-        return;
-      }
-      res.status(500).json({ error: `تعذر تحليل وتصنيف المحتوى: ${msg}` });
+      sendAiRouteError(res, err, 'تعذر تحليل وتصنيف المحتوى');
     }
   });
 
-  // 2. Google Search Grounded Assistant (Web Search + Citations inside platform)
+  // 2. Google Search Grounded Assistant (Live Date-Anchored Web Search + Citations inside platform)
   app.post('/api/ai/google-search', verifyFirebaseBearer, async (req: AuthenticatedRequest, res: Response) => {
     try {
       const token = req.headers.authorization!.slice(7).trim();
@@ -3123,56 +4876,80 @@ ${cleanText ? `النص التعليمي المرسل (يُحفظ جوهره ب�
         res.status(403).json({ error: 'بحث جوجل التعليمي مخصص للمعلم.' });
         return;
       }
-      const { query: searchQuery, grade, subject } = req.body as {
+      const {
+        query: searchQuery,
+        grade = '',
+        subject = '',
+        searchScope = 'live_today',
+        clientDate,
+        clientTimeZone,
+      } = (req.body || {}) as {
         query: string;
         grade?: string;
         subject?: string;
+        searchScope?: 'live_today' | 'curriculum_latest' | 'general_web';
+        clientDate?: string;
+        clientTimeZone?: string;
       };
       if (!searchQuery || !searchQuery.trim()) {
         res.status(400).json({ error: 'يرجى إدخال عبارة البحث.' });
         return;
       }
 
-      const ai = getGeminiClient();
-      const prompt = `أنت مساعد بحث تعليمي مرتبط ببحث جوجل للأستاذ "𝓜𝓡. 𝒜𝒽𝓂𝑒𝒹 𝒜𝒷𝑜𝑜".
-ابحث بدقة في المنهج المصري والمصادر التعليمية الموثوقة عن:
-"${searchQuery}"
-${grade ? `الصف المستهدف: ${grade}` : ''}
-${subject ? `المادة: ${subject}` : ''}
+      const cleanGrade = String(grade || '').trim();
+      const cleanSubject = String(subject || '').trim();
+      const dateCtx = getRealtimeDateContext(clientDate, clientTimeZone);
+      const ai = getGeminiClientOptional();
 
-قدم:
-1. ملخصاً دقيقاً ومنظماً للمعلومة أو الدرس أو نموذج الأسئلة المطلوب.
-2. النقاط الأساسية والتواريخ أو القواعد النحوية المهمة.
-3. أمثلة تطبيقية أو أسئلة سريعة مقترحة يمكن تحويلها مباشرة لامتحان.`;
+      const scopeHeader =
+        searchScope === 'curriculum_latest'
+          ? `ابحث عبر Google Search في أحدث قرارات ومنشورات وزارة التربية والتعليم المصرية والأزهر الشريف ومصادر المناهج للعام الدراسي الحالي (${dateCtx.academicYearNow}) حتى تاريخ اليوم (${dateCtx.todayIso})`
+          : searchScope === 'general_web'
+          ? `ابحث عبر Google Search في مصادر الويب الموثوقة والأخبار والموسوعات العلمية لإحضار أدق وأحدث الإجابات حتى تاريخ اليوم (${dateCtx.todayIso})`
+          : `ابحث عبر Google Search الحي لإحضار أحدث المعلومات والبيانات الدقيقة الموافقة لتاريخ اليوم (${dateCtx.todayArabic} — ${dateCtx.todayIso})، سواء كانت أخباراً جارية، أو تعديلات مناهج ${dateCtx.academicYearNow}، أو معلومات علمية وتاريخية محدثة`;
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: prompt,
-        config: {
-          tools: [{ googleSearch: {} }],
-        },
+      const prompt = `أنت باحث ذكي مرتبط مباشرةً بمحرك بحث جوجل الحي داخل منصة الأستاذ "𝓜𝓡. 𝒜𝒽𝓂𝑒𝒹 𝒜𝒷𝑜𝑜".
+التاريخ الحقيقي اليوم هو: ${dateCtx.todayArabic} (${dateCtx.todayIso}) — السنة ${dateCtx.currentYear}.
+
+${scopeHeader} عن:
+"${searchQuery.trim()}"
+${cleanGrade ? `الصف المستهدف (إن كان السؤال مرتبطاً بالدراسة): ${cleanGrade}` : ''}
+${cleanSubject ? `المادة (إن كانت مرتبطة بالدراسة): ${cleanSubject}` : ''}
+
+تعليمات إلزامية لدقة الإجابة:
+1. اعتمد على نتائج بحث جوجل الحي الحديثة فقط وتجنب أي معلومات قديمة من أعوام سابقة دون الإشارة لتحديثها في ${dateCtx.currentYear}.
+2. اذكر التواريخ والأرقام الرسمية وأحدث المستجدات كما وردت في المصادر حتى اليوم (${dateCtx.todayIso}).
+3. قدم الإجابة منظمةً في: (أ) خلاصة دقيقة ومحدثة بتاريخ اليوم، (ب) أهم النقاط والتفاصيل أو القواعد والتواريخ المؤكدة، (ج) أمثلة تطبيقية أو أفكار أسئلة إن كانت تفيد موضوع البحث.`;
+
+      const fallbackQueryParts = [searchQuery.trim()];
+      if (cleanSubject) fallbackQueryParts.push(cleanSubject);
+      if (cleanGrade) fallbackQueryParts.push(cleanGrade);
+
+      const searchOutcome = await searchEducationalContentWithFallback({
+        ai,
+        searchPrompt: prompt,
+        fallbackQuery: fallbackQueryParts.join(' '),
+        rawQuery: searchQuery.trim(),
+        clientDate,
+        clientTimeZone,
       });
-
-      const rawChunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
-      const citations = rawChunks
-        .map((ch) => (ch as { web?: { uri?: string; title?: string } }).web)
-        .filter((w): w is { uri: string; title?: string } => Boolean(w?.uri))
-        .map((w) => ({
-          title: w.title || w.uri,
-          uri: w.uri,
-        }));
 
       res.json({
-        answer: response.text || '',
-        citations,
+        answer: searchOutcome.text,
+        citations: searchOutcome.citations,
+        searchQueries: searchOutcome.searchQueries,
+        searchedAtIso: searchOutcome.searchedAtIso,
+        searchedAtArabic: searchOutcome.searchedAtArabic,
+        groundingVerified: searchOutcome.groundingVerified,
+        groundingMode: searchOutcome.usedFallback ? 'ai_with_web_reference' : 'google_search',
+        ...(searchOutcome.fallbackNotice ? { fallbackNotice: searchOutcome.fallbackNotice } : {}),
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      res.status(500).json({ error: `تعذر إتمام البحث عبر جوجل: ${msg}` });
+      sendAiRouteError(res, err, 'تعذر إتمام البحث عبر جوجل');
     }
   });
 
-  // 3. Ubiquitous Google AI Auditor & Edit Suggester (Exams, Bank, Study Notes, Revisions)
+  // 3. Ubiquitous Google AI Auditor & Guided Edit Suggester Across All Modules (with optional Live Google Search verification)
   app.post('/api/ai/audit-content', verifyFirebaseBearer, async (req: AuthenticatedRequest, res: Response) => {
     try {
       const token = req.headers.authorization!.slice(7).trim();
@@ -3181,12 +4958,16 @@ ${subject ? `المادة: ${subject}` : ''}
         res.status(403).json({ error: 'مراجعة المحتوى مخصصة للمعلم.' });
         return;
       }
-      const { mode, title, subject, grade, text, items } = req.body as {
-        mode: 'exam' | 'question_bank' | 'library_note' | 'revision';
+      const { mode, title, subject, grade, text, items, customDirective, useGoogleSearch, clientDate, clientTimeZone } = req.body as {
+        mode: 'exam' | 'question_bank' | 'library_note' | 'revision' | 'notebook' | 'poster_deck' | 'curriculum_entry';
         title?: string;
         subject?: string;
         grade?: string;
         text?: string;
+        customDirective?: string;
+        useGoogleSearch?: boolean;
+        clientDate?: string;
+        clientTimeZone?: string;
         items?: Array<{
           id: string;
           type?: string;
@@ -3198,27 +4979,72 @@ ${subject ? `المادة: ${subject}` : ''}
       };
 
       const ai = getGeminiClient();
-      const contentBlock =
-        mode === 'library_note' || mode === 'revision'
-          ? `النص للمراجعة (${title || 'مذكرة'} - ${subject || ''} - ${grade || ''}):\n"""\n${(text || '').slice(0, 14000)}\n"""`
-          : `الأسئلة للمراجعة (${title || 'امتحان'} - ${subject || ''} - ${grade || ''}):\n${JSON.stringify((items || []).slice(0, 40), null, 2)}`;
+      const isTextMode =
+        mode === 'library_note' ||
+        mode === 'revision' ||
+        mode === 'notebook' ||
+        mode === 'poster_deck' ||
+        mode === 'curriculum_entry';
+
+      const contentBlock = isTextMode
+        ? `المحتوى للمراجعة (${title || 'عنصر تعليمي'} - ${subject || ''} - ${grade || ''}):\n"""\n${(text || '').slice(0, 14000)}\n"""`
+        : `الأسئلة للمراجعة (${title || 'امتحان'} - ${subject || ''} - ${grade || ''}):\n${JSON.stringify((items || []).slice(0, 40), null, 2)}`;
+
+      let searchContextBlock = '';
+      let citations: Array<{ title: string; uri: string }> = [];
+      let searchedAtArabic: string | undefined;
+
+      if (useGoogleSearch) {
+        try {
+          const queryTopic = [
+            title || '',
+            subject || '',
+            grade || '',
+            customDirective || '',
+            isTextMode ? (text || '').slice(0, 260) : (items || []).slice(0, 3).map((x) => x.prompt).join(' | '),
+          ]
+            .filter(Boolean)
+            .join(' — ')
+            .slice(0, 450);
+
+          const searchOutcome = await searchEducationalContentWithFallback({
+            ai,
+            searchPrompt: `تحقق بدقة علمية وتاريخية وبأحدث معلومات المناهج حتى اليوم من صحة المعلومات والوقائع والتواريخ والأرقام في الموضوع التالي:\n${queryTopic}`,
+            fallbackQuery: `${title || subject || 'مراجعة تعليمية'} ${grade || ''}`.trim(),
+            rawQuery: title || subject || customDirective || 'تدقيق تعليمي',
+            systemContext: 'مراجعة وتدقيق علمي ومنهجي للمحتوى التعليمي',
+            clientDate,
+            clientTimeZone,
+          });
+          citations = searchOutcome.citations;
+          searchedAtArabic = searchOutcome.searchedAtArabic;
+          if (searchOutcome.text) {
+            searchContextBlock = `\n[نتائج التحقق الحي عبر بحث جوجل بتاريخ ${searchOutcome.searchedAtArabic}]:\n${searchOutcome.text.slice(0, 4000)}\n`;
+          }
+        } catch (searchErr) {
+          console.warn('Audit google search enrichment skipped:', searchErr);
+        }
+      }
+
+      const directiveBlock = customDirective?.trim()
+        ? `\n[توجيه المعلم المخصص لإعادة الفحص والتعديل]:\n"${customDirective.trim()}"\nنفّذ هذا التوجيه بدقة في الملاحظات وفي النسخ المصححة (patchedText / patchedPrompt / patchedCorrectAnswer / patchedOptions / patchedExplanation).\n`
+        : '';
 
       const prompt = `أنت "المراجع والمفتش التعليمي الذكي" للأستاذ 𝓜𝓡. 𝒜𝒽𝓂𝑒𝒹 𝒜𝒷𝑜𝑜.
-افحص المحتوى التالي بدقة (علمياً، تاريخياً، إملائياً، نحوياً، تربوياً) واكتشف أي أخطاء (معلومات تاريخية أو جغرافية غير دقيقة، تواريخ أو أرقام مغلوطة، أخطاء إملائية أو نحوية، غموض في الصياغة، تكرار خيارات، وجود أكثر من إجابة محتملة، أو عدم تطابق الإجابة النموذجية مع السؤال).
-لكل ملاحظة تجدها:
+افحص المحتوى التالي بدقة (علمياً، تاريخياً، إملائياً، نحوياً، تربوياً) واكتشف أي أخطاء (معلومات تاريخية أو جغرافية غير دقيقة، تواريخ أو أرقام مغلوطة، أخطاء إملائية أو نحوية، غموض في الصياغة، تكرار خيارات، وجود أكثر من إجابة محتملة، أو عدم تطابق الإجابة النموذجية مع السؤال).${directiveBlock}${searchContextBlock}
+لكل ملاحظة أو تعديل موجّه:
 - حدد \`targetId\` (نفس id العنصر أو "note_text" للنص الكامل).
-- حدد \`category\` ("خطأ مؤكد" | "احتمال خطأ" | "يحتاج إلى مراجعة" | "ملاحظة لغوية" | "ملاحظة تربوية" | "اختلاف مصادر").
-- اذكر وصف الخطأ بوضوح في \`issueDescription\`.
+- حدد \`category\` ("خطأ مؤكد" | "احتمال خطأ" | "يحتاج إلى مراجعة" | "ملاحظة لغوية" | "ملاحظة تربوية" | "تعديل موجّه" | "اختلاف مصادر").
+- اذكر وصف الخطأ أو التعديل المطلوب بوضوح في \`issueDescription\`.
 - اذكر التعديل المقترح في \`suggestedFix\`.
-- اذكر الدليل العلمي أو اللغوي في \`evidence\`, والمصدر في \`source\` (لا تختلق رقم صفحة أو مرجعاً غير موجود؛ إذا لم يتوفر دليل كافٍ اكتب "تقدير لغوي/منهجي عام — يرجى التحقق من الكتاب المرجعي").
+- اذكر الدليل العلمي أو اللغوي في \`evidence\`, والمصدر في \`source\` (إذا ورد دليل في نتائج بحث جوجل المرفقة فاذكره؛ ولا تختلق رقم صفحة أو مرجعاً غير موجود).
 - حدد درجة الثقة في \`confidence\` ("عالية" | "متوسطة" | "تحتاج مراجعة").
-- وضع النسخة المصححة الجاهزة للتطبيق الفوري في \`patchedPrompt\`, \`patchedCorrectAnswer\`, \`patchedOptions\`, \`patchedExplanation\`, أو \`patchedText\` (للنصوص والمذكرات).
-إذا كان المحتوى سليماً تماماً اجعل \`overallStatus: "clean"\` و \`issues: []\`.
+- وضع النسخة المصححة الكاملة الجاهزة للتطبيق الفوري في \`patchedPrompt\`, \`patchedCorrectAnswer\`, \`patchedOptions\`, \`patchedExplanation\`, أو \`patchedText\` (للنصوص والمذكرات والبوسترات والمناهج).
+${customDirective?.trim() ? 'ملاحظة: لأن المعلم قدّم توجيهاً مخصصاً للتعديل، قدّم ملاحظة تنفيذية تتضمن النسخة المعدّلة كاملة وفق توجيهه حتى لو كان النص الأصلي خالياً من الأخطاء الإملائية.' : 'إذا كان المحتوى سليماً تماماً اجعل `overallStatus: "clean"` و `issues: []`.'}
 
 ${contentBlock}`;
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+      const response = await generateContentWithSmartFallback(ai, {
         contents: prompt,
         config: {
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -3274,10 +5100,12 @@ ${contentBlock}`;
         scoreOutOf10: Number(parsed.scoreOutOf10) || 10,
         summary: parsed.summary || 'تمت مراجعة المحتوى.',
         issues: enrichedIssues,
+        citations,
+        searchedAtArabic,
+        appliedDirective: customDirective?.trim() || undefined,
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      res.status(500).json({ error: `تعذر تدقيق المحتوى: ${msg}` });
+      sendAiRouteError(res, err, 'تعذر تدقيق المحتوى');
     }
   });
 
@@ -3300,8 +5128,7 @@ ${contentBlock}`;
         return;
       }
       const ai = getGeminiClient();
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+      const response = await generateContentWithSmartFallback(ai, {
         contents: `استخرج جميع الأسئلة الموجودة في نص الامتحان أو الكتاب الخارجي التالي ونظّم كل سؤال (النوع، نص السؤال، الخيارات إن وجدت، الإجابة النموذجية الصحيحة، الشرح المختصر، المهارة، الصعوبة easy/medium/hard، الدرس).
 ${grade ? `الصف: ${grade}` : ''} ${subject ? `المادة: ${subject}` : ''}
 
@@ -3353,8 +5180,7 @@ ${rawText.slice(0, 15000)}
       }));
       res.json({ questions: list });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      res.status(500).json({ error: `تعذر استخراج الأسئلة: ${msg}` });
+      sendAiRouteError(res, err, 'تعذر استخراج الأسئلة');
     }
   });
 
@@ -3382,8 +5208,7 @@ ${rawText.slice(0, 15000)}
       const ai = getGeminiClient();
       const maxPts = Number(maxScore) || 10;
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+      const response = await generateContentWithSmartFallback(ai, {
         contents: {
           parts: [
             {
@@ -3396,7 +5221,7 @@ ${rawText.slice(0, 15000)}
               text: `أنت مصحح خبير للأستاذ 𝓜𝓡. 𝒜𝒽𝓂𝑒𝒹 𝒜𝒷𝑜𝑜.
 اقرأ إجابات الطالب المكتوبة في هذه الورقة (${title || 'ورقة إجابة / واجب'}).
 ${answerKeySummary ? `نموذج الإجابة المرجعي:\n${answerKeySummary}\n` : ''}
-قدّر الدرجة المقترحة من ${maxPts}، واكتب ملخصاً لما أجاب عنه الطالب بشكل صحيح وما أخطأ فيه مع نصيحة توجيهية قصيرة.`,
+قدّر الدرجة المقترحة من ${maxPts}، واكتب ملخصاً لما أجاب عنه الطالب بشكل صحيح وما أخطأ فيه، وحدد الدروس أو المهارات التي يحتاج تعزيزاً فيها (weakTopics) مع نصيحة توجيهية قصيرة.`,
             },
           ],
         },
@@ -3409,6 +5234,7 @@ ${answerKeySummary ? `نموذج الإجابة المرجعي:\n${answerKeySumm
               suggestedScore: { type: Type.NUMBER },
               feedback: { type: Type.STRING },
               itemNotes: { type: Type.ARRAY, items: { type: Type.STRING } },
+              weakTopics: { type: Type.ARRAY, items: { type: Type.STRING } },
             },
             required: ['detectedText', 'suggestedScore', 'feedback'],
           },
@@ -3420,16 +5246,147 @@ ${answerKeySummary ? `نموذج الإجابة المرجعي:\n${answerKeySumm
         suggestedScore?: number;
         feedback?: string;
         itemNotes?: string[];
+        weakTopics?: string[];
       };
       res.json({
         detectedText: parsed.detectedText || '',
         suggestedScore: Math.min(maxPts, Math.max(0, Number(parsed.suggestedScore) || 0)),
         feedback: parsed.feedback || '',
         itemNotes: parsed.itemNotes || [],
+        weakTopics: Array.isArray(parsed.weakTopics) ? parsed.weakTopics.filter(Boolean).slice(0, 6) : [],
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      res.status(500).json({ error: `تعذر تصحيح صورة الورقة: ${msg}` });
+      sendAiRouteError(res, err, 'تعذر تصحيح صورة الورقة');
+    }
+  });
+
+  // 5b. Handwritten Essay Homework Camera AI Grader (Interactions API + Structured Rubric)
+  app.post('/api/ai/grade-handwritten-homework', verifyFirebaseBearer, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const token = req.headers.authorization!.slice(7).trim();
+      const isAllowedTeacher = await verifyTeacherViaFirestore(token, req.authUser!, 'exams');
+      if (!isAllowedTeacher) {
+        res.status(403).json({ error: 'تصحيح الواجبات المقالية مخصص للمعلم فقط.' });
+        return;
+      }
+      const { imageBase64, mimeType, title, subject, grade, studentTextAnswer, modelAnswer, maxPoints } = req.body as {
+        imageBase64?: string;
+        mimeType?: string;
+        title?: string;
+        subject?: string;
+        grade?: string;
+        studentTextAnswer?: string;
+        modelAnswer?: string;
+        maxPoints?: number;
+      };
+
+      if (!imageBase64 && !studentTextAnswer?.trim()) {
+        res.status(400).json({ error: 'يرجى إرفاق صورة ورقة الواجب أو نص الإجابة أولاً.' });
+        return;
+      }
+
+      const maxPts = Math.min(100, Math.max(1, Number(maxPoints) || 10));
+      const cleanMime = mimeType || 'image/jpeg';
+      const cleanB64 = imageBase64
+        ? (imageBase64.includes(',') ? imageBase64.split(',')[1] : imageBase64)
+        : '';
+
+      const promptText = `أنت مصحح تربوي خبير في منصة الأستاذ 𝓜𝓡. 𝒜𝒽𝓂𝑒𝒹 𝒜𝒷𝑜𝑜 (${subject || 'المادة الدراسية'} — ${grade || 'الصف الدراسي'}).
+المهمة: قراءة وتقييم الواجب المقالي المكتوب بخط اليد للطالب بدقة وإنصاف.
+عنوان الواجب: ${title || 'واجب منزلي'}
+${modelAnswer?.trim() ? `نموذج الإجابة المرجعي من المعلم:\n${modelAnswer.trim()}\n` : ''}
+${studentTextAnswer?.trim() ? `نص كتبه الطالب مع الواجب:\n${studentTextAnswer.trim()}\n` : ''}
+المطلوب منك بالعربية الفصحى الواضحة:
+1. استخرج النص المكتوب بخط اليد بدقة في (recognizedText).
+2. اقترح الدرجة العادلة من ${maxPts} في (suggestedScore).
+3. صنّف التقدير في (verdict): "ممتاز" أو "جيد جداً" أو "جيد" أو "يحتاج تحسين".
+4. اذكر 2-3 نقاط قوة في إجابة الطالب (strengths) و1-3 نقاط تحتاج تحسيناً أو تصويباً (improvements).
+5. صغ تعليقاً تربوياً مشجعاً ومباشراً للطالب في (feedbackForStudent).`;
+
+      let rawJson = '';
+      try {
+        const ai = getGeminiClient();
+        const interactionInput: Array<{ type: 'text'; text: string } | { type: 'image'; mime_type: string; data: string }> = [];
+        if (cleanB64) {
+          interactionInput.push({ type: 'image', mime_type: cleanMime, data: cleanB64 });
+        }
+        interactionInput.push({ type: 'text', text: promptText });
+
+        recordGeminiUsage();
+        const interaction = await (ai.interactions as unknown as {
+          create: (opts: Record<string, unknown>) => Promise<{ outputs?: Array<{ type?: string; text?: string }> }>;
+        }).create({
+          model: 'gemini-4-hydrogen',
+          input: interactionInput,
+          store: false,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                recognizedText: { type: 'string' },
+                suggestedScore: { type: 'number' },
+                verdict: { type: 'string' },
+                strengths: { type: 'array', items: { type: 'string' } },
+                improvements: { type: 'array', items: { type: 'string' } },
+                feedbackForStudent: { type: 'string' },
+              },
+              required: ['recognizedText', 'suggestedScore', 'verdict', 'feedbackForStudent'],
+            },
+          },
+        });
+        const textOut = [...(interaction.outputs || [])].reverse().find((o) => o?.type === 'text' && typeof o.text === 'string');
+        rawJson = textOut?.text || '';
+      } catch {
+        const ai = getGeminiClient();
+        const parts: Array<{ inlineData: { mimeType: string; data: string } } | { text: string }> = [];
+        if (cleanB64) {
+          parts.push({ inlineData: { mimeType: cleanMime, data: cleanB64 } });
+        }
+        parts.push({ text: promptText });
+        const fallbackResp = await generateContentWithSmartFallback(ai, {
+          contents: { parts },
+          config: {
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                recognizedText: { type: Type.STRING },
+                suggestedScore: { type: Type.NUMBER },
+                verdict: { type: Type.STRING },
+                strengths: { type: Type.ARRAY, items: { type: Type.STRING } },
+                improvements: { type: Type.ARRAY, items: { type: Type.STRING } },
+                feedbackForStudent: { type: Type.STRING },
+              },
+              required: ['recognizedText', 'suggestedScore', 'verdict', 'feedbackForStudent'],
+            },
+          },
+        });
+        rawJson = fallbackResp.text || '';
+      }
+
+      const parsed = JSON.parse(rawJson || '{}') as {
+        recognizedText?: string;
+        suggestedScore?: number;
+        verdict?: string;
+        strengths?: string[];
+        improvements?: string[];
+        feedbackForStudent?: string;
+      };
+
+      const scoreNum = Math.min(maxPts, Math.max(0, Number(parsed.suggestedScore) || 0));
+      res.json({
+        recognizedText: parsed.recognizedText || '',
+        suggestedScore: scoreNum,
+        maxPoints: maxPts,
+        verdict: parsed.verdict || (scoreNum >= maxPts * 0.85 ? 'ممتاز' : scoreNum >= maxPts * 0.65 ? 'جيد جداً' : 'يحتاج تحسين'),
+        strengths: Array.isArray(parsed.strengths) ? parsed.strengths.filter(Boolean).slice(0, 4) : [],
+        improvements: Array.isArray(parsed.improvements) ? parsed.improvements.filter(Boolean).slice(0, 4) : [],
+        feedbackForStudent: parsed.feedbackForStudent || '',
+      });
+    } catch (err) {
+      sendAiRouteError(res, err, 'تعذر تقييم الواجب المقالي عبر الكاميرا');
     }
   });
 
@@ -3449,7 +5406,7 @@ ${answerKeySummary ? `نموذج الإجابة المرجعي:\n${answerKeySumm
       }
       const cleanB64 = audioBase64.includes(',') ? audioBase64.split(',')[1] : audioBase64;
       const ai = getGeminiClient();
-      const resp = await ai.models.generateContent({
+      const resp = await generateContentWithSmartFallback(ai, {
         model: 'gemini-3.5-transcribe',
         contents: {
           parts: [
@@ -3460,49 +5417,150 @@ ${answerKeySummary ? `نموذج الإجابة المرجعي:\n${answerKeySumm
       });
       res.json({ text: resp.text || '' });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      res.status(500).json({ error: `تعذر تفريغ التسجيل الصوتي: ${msg}` });
+      sendAiRouteError(res, err, 'تعذر تفريغ التسجيل الصوتي');
     }
   });
 
-  // 7. AI Parent Follow-up Report Writer
-  app.post('/api/ai/student-report-draft', verifyFirebaseBearer, async (req: AuthenticatedRequest, res: Response) => {
+  // 6b. Real AI Audio Recap (Gemini TTS WAV Generation for Posters & Summaries)
+  app.post(
+    '/api/ai/tts-recap',
+    verifyFirebaseBearer,
+    rateLimitApi('tts_recap', 15, 60_000),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const token = req.headers.authorization!.slice(7).trim();
+        const isTeacher = await verifyTeacherViaFirestore(token, req.authUser!);
+        if (!isTeacher) {
+          const portal = await verifyPortalOrStaffAccessViaFirestore(token, req.authUser!, {
+            allowParent: true,
+          });
+          if (!portal.allowed) {
+            res.status(403).json({ error: portal.reason || 'الصوت التفاعلي متاح للأعضاء المسجلين فقط.' });
+            return;
+          }
+        }
+
+        const { text, title, voiceName } = req.body as {
+          text?: string;
+          title?: string;
+          voiceName?: string;
+        };
+        const cleanText = String(text || '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 2600);
+        if (cleanText.length < 10) {
+          res.status(400).json({ error: 'النص المطلوب تحويله إلى صوت قصير جداً.' });
+          return;
+        }
+
+        const allowedVoices = new Set(['Kore', 'Puck', 'Charon', 'Fenrir', 'Aoede', 'Leda', 'Orus', 'Zephyr']);
+        const safeVoice = allowedVoices.has(String(voiceName || '')) ? String(voiceName) : 'Kore';
+
+        try {
+          const ttsAi = getGeminiTtsClient();
+          const spokenPrompt = `اقرأ الملخص التعليمي التالي باللغة العربية الفصحى الواضحة وبأسلوب شرح معلم مشجّع وسلس للطلاب${
+            title ? ` (عنوان الدرس: ${title})` : ''
+          }:\n\n${cleanText}`;
+
+          const ttsResp = await ttsAi.models.generateContent({
+            model: 'gemini-3.8-flash-lite-tts',
+            contents: spokenPrompt,
+            config: {
+              responseModalities: ['AUDIO'],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName: safeVoice },
+                },
+              },
+            },
+          });
+
+          const audioPart = ttsResp.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
+          const audioBase64 = audioPart?.inlineData?.data;
+          const mimeType = audioPart?.inlineData?.mimeType || 'audio/wav';
+          if (!audioBase64) {
+            res.json({
+              fallbackSpeech: true,
+              spokenText: cleanText,
+              notice: 'تم التحويل إلى القراءة الصوتية المباشرة بالمتصفح.',
+            });
+            return;
+          }
+          recordGeminiUsage();
+          res.json({ audioBase64, mimeType, voiceName: safeVoice, fallbackSpeech: false });
+        } catch (aiErr) {
+          if (isQuotaOrRateError(aiErr)) {
+            recordGeminiRateLimit();
+          }
+          res.json({
+            fallbackSpeech: true,
+            spokenText: cleanText,
+            notice: 'حصة الصوت المتقدم مشغولة مؤقتاً؛ تم تشغيل القارئ الصوتي الفوري تلقائياً.',
+          });
+        }
+      } catch (err) {
+        sendAiRouteError(res, err, 'تعذر تشغيل الملخص الصوتي');
+      }
+    }
+  );
+
+  // 7. AI Parent Follow-up Report Writer (Teachers + Linked Parents/Students)
+  app.post('/api/ai/student-report-draft', verifyFirebaseBearer, rateLimitApi('report_draft', 25, 60_000), async (req: AuthenticatedRequest, res: Response) => {
     try {
       const token = req.headers.authorization!.slice(7).trim();
-      const isAllowedTeacher = await verifyTeacherViaFirestore(token, req.authUser!, ['students', 'exams']);
-      if (!isAllowedTeacher) {
-        res.status(403).json({ error: 'صلاحية المعلم مطلوبة.' });
-        return;
-      }
-      const { studentName, grade, attendanceStats, examSummary, notes } = req.body as {
+      const { studentId, studentName, grade, attendanceStats, examSummary, notes, audienceLabel } = req.body as {
+        studentId?: string;
         studentName: string;
         grade: string;
         attendanceStats: string;
         examSummary: string;
         notes?: string;
+        audienceLabel?: string;
       };
+      const isAllowedTeacher = await verifyTeacherViaFirestore(token, req.authUser!, ['students', 'exams']);
+      if (!isAllowedTeacher) {
+        const portalAccess = await verifyPortalOrStaffAccessViaFirestore(token, req.authUser!, {
+          allowParent: true,
+          requiredStudentId: studentId || undefined,
+        });
+        if (!portalAccess.allowed) {
+          res.status(403).json({ error: portalAccess.reason || 'صلاحية المعلم أو ولي الأمر المرتبط مطلوبة.' });
+          return;
+        }
+      }
       const ai = getGeminiClient();
-      const resp = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: `اكتب رسالة تقرير متابعة تربوي احترافية ومختصرة لولي أمر الطالب/ة "${studentName}" (${grade}) باسم الأستاذ "𝓜𝓡. 𝒜𝒽𝓂𝑒𝒹 𝒜𝒷𝑜𝑜".
+      const resp = await generateContentWithSmartFallback(ai, {
+        contents: `اكتب رسالة تقرير متابعة أسبوعي تربوي احترافي ومختصر ${audienceLabel ? `(${audienceLabel})` : 'لولي أمر الطالب/ة'} "${studentName}" (${grade}) باسم الأستاذ "𝓜𝓡. 𝒜𝒽𝓂𝑒𝒹 𝒜𝒷𝑜𝑜".
 البيانات:
-- الحضور والواجبات: ${attendanceStats}
-- نتائج الامتحانات: ${examSummary}
-- ملاحظات المعلم: ${notes || 'لا توجد ملاحظات إضافية'}
+- الحضور والمهام والانضباط: ${attendanceStats}
+- نتائج الامتحانات والإتقان: ${examSummary}
+- ملاحظات إضافية: ${notes || 'لا توجد ملاحظات إضافية'}
 
-اجعل النبرة مشجعة وموضوعية وتتضمن: (1) نقاط القوة، (2) ما يحتاج تركيزاً، (3) خطة الأسبوع القادم.`,
+اجعل النبرة مشجعة وواضحة ومرتبة في نقاط: (1) ملخص الإنجاز، (2) نقاط القوة، (3) ما يحتاج تركيزاً، (4) خطة الأسبوع القادم.`,
       });
       res.json({ report: resp.text || '' });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      res.status(500).json({ error: `تعذر صياغة التقرير: ${msg}` });
+      sendAiRouteError(res, err, 'تعذر صياغة التقرير');
     }
   });
 
   // 7b. Smart Cross-Exam Revision Plan & Cumulative Test Generator
-  app.post('/api/ai/smart-revision-plan', verifyFirebaseBearer, async (req: AuthenticatedRequest, res: Response) => {
-    try {
-      const { studentName, subject, grade, wrongQuestions, questionCount } = req.body as {
+  app.post(
+    '/api/ai/smart-revision-plan',
+    verifyFirebaseBearer,
+    rateLimitApi('student_revision', 20, 60_000),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const token = req.headers.authorization!.slice(7).trim();
+        const access = await verifyPortalOrStaffAccessViaFirestore(token, req.authUser!, {
+          allowParent: true,
+        });
+        if (!access.allowed) {
+          res.status(403).json({ error: access.reason || 'خطة المراجعة متاحة للأعضاء المسجلين فقط.' });
+          return;
+        }
+        const { studentName, subject, grade, wrongQuestions, questionCount } = req.body as {
         studentName?: string;
         subject?: string;
         grade?: string;
@@ -3533,8 +5591,7 @@ ${answerKeySummary ? `نموذج الإجابة المرجعي:\n${answerKeySumm
         )
         .join('\n\n');
 
-      const resp = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+      const resp = await generateContentWithSmartFallback(ai, {
         contents: `أنت خبير تشخيص تربوي وبناء خطط علاجية للأستاذ 𝓜𝓡. 𝒜𝒽𝓂𝑒𝒹 𝒜𝒷𝑜𝑜.
 حلل جميع الأخطاء التالية التي وقع فيها الطالب/ة "${studentName || 'الطالب'}" في مادة "${subject || 'المنهج المصري'}" (${
           grade || 'عام'
@@ -3621,12 +5678,7 @@ ${summaryLines}`,
         questions: mappedQuestions,
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg === 'GEMINI_API_KEY_MISSING') {
-        res.status(503).json({ error: 'خدمة التوليد الذكي غير مفعلة حالياً.' });
-        return;
-      }
-      res.status(500).json({ error: `تعذر بناء خطة المراجعة الذكية: ${msg}` });
+      sendAiRouteError(res, err, 'تعذر بناء خطة المراجعة الذكية');
     }
   });
 
@@ -3650,8 +5702,7 @@ ${summaryLines}`,
       }
       const qCount = Math.min(12, Math.max(3, Number(questionCount) || 5));
       const ai = getGeminiClient();
-      const resp = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+      const resp = await generateContentWithSmartFallback(ai, {
         contents: `أنت أستاذ خبير في النحو والإعراب والبلاغة بالمنهج المصري للأستاذ 𝓜𝓡. 𝒜𝒽𝓂𝑒𝒹 𝒜𝒷𝑜𝑜.
 حلل الفقرة التالية المناسبة للصف "${grade || 'المرحلة الإعدادية والثانوية'}" بدقة نحوية كاملة:
 1. أعد كتابة الفقرة مضبوطة بالشكل الكامل (التشكيل الكامل الصحيح لجميع الحروف وأواخر الكلمات) في vocalizedText.
@@ -3739,8 +5790,7 @@ ${paragraph.trim().slice(0, 4000)}
         })),
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      res.status(500).json({ error: `تعذر تحليل الفقرة النحوية: ${msg}` });
+      sendAiRouteError(res, err, 'تعذر تحليل الفقرة النحوية');
     }
   });
 
@@ -3764,8 +5814,7 @@ ${paragraph.trim().slice(0, 4000)}
         return;
       }
       const ai = getGeminiClient();
-      const resp = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+      const resp = await generateContentWithSmartFallback(ai, {
         contents: `أنت معلم خبير مساعد للأستاذ 𝓜𝓡. 𝒜𝒽𝓂𝑒𝒹 𝒜𝒷𝑜𝑜 (${subject || 'المنهج المصري'} — ${grade || ''}${
           lesson ? ` — ${lesson}` : ''
         }).
@@ -3802,15 +5851,26 @@ ${paragraph.trim().slice(0, 4000)}
       const parsed = JSON.parse((resp.text || '{}').trim());
       res.json(parsed);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      res.status(500).json({ error: `تعذر صياغة الرد الذكي: ${msg}` });
+      sendAiRouteError(res, err, 'تعذر صياغة الرد الذكي');
     }
   });
 
   // 8. Student Portal "Explain Why" Tutor (constrained to question + teacher explanation/snippet)
-  app.post('/api/ai/student-explain-mistake', verifyFirebaseBearer, async (req: AuthenticatedRequest, res: Response) => {
-    try {
-      const { prompt: qPrompt, studentAnswer, correctAnswer, explanation, subject, grade } = req.body as {
+  app.post(
+    '/api/ai/student-explain-mistake',
+    verifyFirebaseBearer,
+    rateLimitApi('student_explain', 40, 60_000),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const token = req.headers.authorization!.slice(7).trim();
+        const access = await verifyPortalOrStaffAccessViaFirestore(token, req.authUser!, {
+          allowParent: true,
+        });
+        if (!access.allowed) {
+          res.status(403).json({ error: access.reason || 'الشرح التربوي متاح للأعضاء المسجلين فقط.' });
+          return;
+        }
+        const { prompt: qPrompt, studentAnswer, correctAnswer, explanation, subject, grade } = req.body as {
         prompt: string;
         studentAnswer?: string;
         correctAnswer?: string;
@@ -3823,8 +5883,7 @@ ${paragraph.trim().slice(0, 4000)}
         return;
       }
       const ai = getGeminiClient();
-      const resp = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+      const resp = await generateContentWithSmartFallback(ai, {
         contents: `أنت معلم مساعد لطالب في ${grade || 'المرحلة الدراسية'} بمادة ${subject || 'المنهج الدراسي'} في منصة الأستاذ 𝓜𝓡. 𝒜𝒽𝓂𝑒𝒹 𝒜𝒷𝑜𝑜.
 اشرح للطالب بأسلوب تربوي مبسط ومشجع سبب صحة الإجابة النموذجية لهذا السؤال الذي أنهاه بالفعل:
 السؤال: ${qPrompt}
@@ -3836,10 +5895,253 @@ ${paragraph.trim().slice(0, 4000)}
       });
       res.json({ explanationText: resp.text || '' });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      res.status(500).json({ error: `تعذر توليد الشرح المبسط: ${msg}` });
+      sendAiRouteError(res, err, 'تعذر توليد الشرح المبسط');
     }
   });
+
+  // 8b. Generate 3 Calibrated Exam Levels Automatically from Same Text (Teacher & Diploma)
+  app.post(
+    '/api/ai/generate-three-level-exams',
+    verifyFirebaseBearer,
+    rateLimitApi('three_level_exams', 15, 60_000),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const token = req.headers.authorization!.slice(7).trim();
+        const isTeacher = await verifyTeacherViaFirestore(token, req.authUser!, 'exams');
+        const userCtx = await resolveServerUserContext(token, req.authUser!);
+        const isAllowed = isTeacher || userCtx.role === 'owner' || userCtx.role === 'diploma_member';
+        if (!isAllowed) {
+          res.status(403).json({ error: 'توليد الامتحانات المتدرجة متاح للمعلم وأعضاء الدبلومة المصرح لهم.' });
+          return;
+        }
+
+        const {
+          stage = 'المرحلة الإعدادية',
+          grade = 'الصف الأول الإعدادي',
+          system = 'التربية والتعليم',
+          subject = 'الدراسات الاجتماعية',
+          unit = '',
+          lesson = '',
+          sourceText = '',
+          questionCountPerLevel = 6,
+          questionTypes = ['اختر الإجابة الصحيحة', 'صح وخطأ', 'بم تفسر؟'],
+          totalMarksPerLevel = 12,
+        } = req.body as {
+          stage?: string;
+          grade?: string;
+          system?: string;
+          subject?: string;
+          unit?: string;
+          lesson?: string;
+          sourceText: string;
+          questionCountPerLevel?: number;
+          questionTypes?: string[];
+          totalMarksPerLevel?: number;
+        };
+
+        const cleanSource = String(sourceText || '').trim();
+        if (cleanSource.length < 25) {
+          res.status(400).json({ error: 'النص المصدر قصير جداً — يرجى إدخال نص أو ملخص كافٍ لتوليد 3 مستويات.' });
+          return;
+        }
+
+        const safeCount = Math.min(20, Math.max(3, Number(questionCountPerLevel) || 6));
+        const safeMarks = Math.max(safeCount, Number(totalMarksPerLevel) || safeCount * 2);
+
+        const levelSpecs: Array<{
+          key: 'beginner' | 'intermediate' | 'advanced';
+          label: string;
+          badge: string;
+          difficultySummary: string;
+          durationMinutes: number;
+          difficultyMix: { easy: number; medium: number; hard: number };
+          targetSkills: string[];
+        }> = [
+          {
+            key: 'beginner',
+            label: 'المستوى الأول: تأسيسي مبسط',
+            badge: 'مفاهيم أساسية مباشرة',
+            difficultySummary: '80% سهل · 20% متوسط',
+            durationMinutes: Math.max(10, safeCount * 2),
+            difficultyMix: { easy: 80, medium: 20, hard: 0 },
+            targetSkills: ['التذكر والحفظ', 'الفهم والاستيعاب المباشر'],
+          },
+          {
+            key: 'intermediate',
+            label: 'المستوى الثاني: متوسط (مستوى الامتحان)',
+            badge: 'تطبيق وتدريب متوازن',
+            difficultySummary: '25% سهل · 55% متوسط · 20% صعب',
+            durationMinutes: Math.max(15, safeCount * 2 + 5),
+            difficultyMix: { easy: 25, medium: 55, hard: 20 },
+            targetSkills: ['الفهم والاستيعاب', 'التطبيق والمقارنة', 'التفسير والسببية'],
+          },
+          {
+            key: 'advanced',
+            label: 'المستوى الثالث: متفوقين وتريكات',
+            badge: 'مهارات عليا واستنتاج',
+            difficultySummary: '25% متوسط · 75% متفوقين',
+            durationMinutes: Math.max(15, safeCount * 3),
+            difficultyMix: { easy: 0, medium: 25, hard: 75 },
+            targetSkills: ['الاستنتاج والتحليل', 'تريكات الامتحانات الدقيقة للمتفوقين', 'الربط غير المباشر'],
+          },
+        ];
+
+        const results = await Promise.all(
+          levelSpecs.map(async (spec) => {
+            const generated = await generateStructuredQuestions({
+              stage,
+              grade,
+              system,
+              subject,
+              unit,
+              lesson: lesson ? `${lesson} (${spec.label})` : spec.label,
+              sourceText: cleanSource,
+              questionCount: safeCount,
+              questionTypes,
+              totalMarks: safeMarks,
+              strictSourceOnly: true,
+              difficultyMix: spec.difficultyMix,
+              targetSkills: spec.targetSkills,
+            });
+            return {
+              key: spec.key,
+              label: spec.label,
+              badge: spec.badge,
+              difficultySummary: spec.difficultySummary,
+              durationMinutes: spec.durationMinutes,
+              totalMarks: safeMarks,
+              questions: generated.questions,
+            };
+          })
+        );
+
+        res.json({
+          levels: results,
+          model: 'gemini-4-hydrogen',
+        });
+      } catch (err) {
+        sendAiRouteError(res, err, 'تعذر توليد المستويات الثلاثة للامتحان');
+      }
+    }
+  );
+
+  // 8c. Instant Student & Diploma AI Essay Grading (Evaluates short-answer / essay questions with constructive feedback)
+  app.post(
+    '/api/ai/student-grade-essay',
+    verifyFirebaseBearer,
+    rateLimitApi('student_grade_essay', 35, 60_000),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const token = req.headers.authorization!.slice(7).trim();
+        const access = await verifyPortalOrStaffAccessViaFirestore(token, req.authUser!, {
+          allowParent: false,
+        });
+        if (!access.allowed) {
+          res.status(403).json({ error: access.reason || 'التقييم الفوري متاح للطلاب وأعضاء المنصة المسجلين فقط.' });
+          return;
+        }
+
+        const { subject, grade, items } = req.body as {
+          subject?: string;
+          grade?: string;
+          items: Array<{
+            questionId: string;
+            prompt: string;
+            studentAnswer?: string;
+            modelAnswer?: string;
+            maxPoints?: number;
+          }>;
+        };
+
+        if (!Array.isArray(items) || items.length === 0) {
+          res.status(400).json({ error: 'لا توجد أسئلة مقالية لتقييمها.' });
+          return;
+        }
+
+        const boundedItems = items.slice(0, 15).map((item) => ({
+          questionId: String(item.questionId || ''),
+          prompt: String(item.prompt || '').slice(0, 1500),
+          studentAnswer: String(item.studentAnswer || '').trim().slice(0, 3000) || '(لم يكتب الطالب إجابة)',
+          modelAnswer: String(item.modelAnswer || '').trim().slice(0, 2000),
+          maxPoints: Math.min(50, Math.max(1, Number(item.maxPoints) || 2)),
+        }));
+
+        const ai = getGeminiClient();
+        const resp = await generateContentWithSmartFallback(ai, {
+          contents: `أنت معلم خبير ومصحح تربوي في منصة الأستاذ 𝓜𝓡. 𝒜𝒽𝓂𝑒𝒹 𝒜𝒷𝑜𝑜 (${subject || 'المنهج الدراسي'} — ${grade || 'المرحلة الدراسية'}).
+قيّم إجابات الطالب المقالية التالية بعدالة وتشجيع، وقارنها بالإجابة النموذجية (إن وُجدت) أو بالمنهج الصحيح:
+${JSON.stringify(boundedItems, null, 2)}
+
+لكل سؤال أعد:
+- questionId
+- suggestedScore: رقم عادل من 0 إلى maxPoints
+- verdict: "ممتاز" أو "جيد جداً" أو "يحتاج استكمال" أو "تحتاج مراجعة"
+- feedback: شرح واضح للمتعلم باللغة العربية في سطرين يوضح نقاط القوة وما ينقص الإجابة للدرجة النهائية
+- idealHint: خلاصة الإجابة النموذجية المختصرة في سطر واحد`,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  questionId: { type: Type.STRING },
+                  suggestedScore: { type: Type.NUMBER },
+                  verdict: { type: Type.STRING },
+                  feedback: { type: Type.STRING },
+                  idealHint: { type: Type.STRING },
+                },
+                required: ['questionId', 'suggestedScore', 'verdict', 'feedback', 'idealHint'],
+              },
+            },
+          },
+        });
+
+        const parsed = JSON.parse((resp.text || '[]').trim()) as Array<{
+          questionId: string;
+          suggestedScore: number;
+          verdict: string;
+          feedback: string;
+          idealHint: string;
+        }>;
+
+        const evaluations: Record<
+          string,
+          {
+            suggestedScore: number;
+            maxPoints: number;
+            isCorrect: boolean;
+            verdict: string;
+            feedback: string;
+            idealHint: string;
+          }
+        > = {};
+
+        for (const item of boundedItems) {
+          const match = parsed.find((p) => p.questionId === item.questionId);
+          const hasStudentText =
+            item.studentAnswer && item.studentAnswer !== '(لم يكتب الطالب إجابة)';
+          const rawScore = hasStudentText && match ? Number(match.suggestedScore) || 0 : 0;
+          const clamped = Math.max(0, Math.min(item.maxPoints, Math.round(rawScore * 10) / 10));
+          evaluations[item.questionId] = {
+            suggestedScore: clamped,
+            maxPoints: item.maxPoints,
+            isCorrect: clamped >= item.maxPoints * 0.65,
+            verdict: hasStudentText ? match?.verdict || 'جيد جداً' : 'تحتاج مراجعة',
+            feedback: hasStudentText
+              ? match?.feedback || 'تم التقييم بنجاح — راجع الإجابة النموذجية.'
+              : 'لم تُكتب إجابة لهذا السؤال بعد.',
+            idealHint: match?.idealHint || item.modelAnswer || '',
+          };
+        }
+
+        res.json({ evaluations, model: 'gemini-4-hydrogen' });
+      } catch (err) {
+        sendAiRouteError(res, err, 'تعذر التصحيح الآلي للإجابة المقالية');
+      }
+    }
+  );
 
   // ============================================================================
   // Teacher Private Educational Diploma Hub (الدبلومة التربوية وتطوير المعلم)
@@ -3900,23 +6202,13 @@ ${departmentName ? `القسم / الشعبة التربوية: ${departmentName
 ${customQuestion ? `سؤال المعلم: ${customQuestion}` : ''}
 ${cleanText ? `نص مرفق:\n${cleanText.slice(0, 8000)}` : ''}`;
 
-          const searchResp = await ai.models.generateContent({
-            model: 'gemini-4-hydrogen',
-            contents: searchPrompt,
-            config: {
-              tools: [{ googleSearch: {} }],
-            },
+          const searchOutcome = await searchEducationalContentWithFallback({
+            ai,
+            searchPrompt,
+            fallbackQuery: `${courseName} ${bookName || ''} ${lessonName || ''} تربية`.trim(),
           });
-          groundedNotes = (searchResp.text || '').trim();
-          const rawChunks = searchResp.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
-          citations = rawChunks
-            .map((ch) => (ch as { web?: { uri?: string; title?: string } }).web)
-            .filter((w): w is { uri: string; title?: string } => Boolean(w?.uri))
-            .slice(0, 8)
-            .map((w) => ({
-              title: w.title || w.uri,
-              uri: w.uri,
-            }));
+          groundedNotes = searchOutcome.text;
+          citations = searchOutcome.citations.slice(0, 8);
         } catch (searchErr) {
           console.warn('Diploma grounded search fallback:', searchErr);
         }
@@ -3945,8 +6237,7 @@ ${groundedNotes ? `\nمعلومات مرجعية تربوية إضافية:\n"""
 3. استخرج 5 إلى 7 معلومات تأسيسية لا غنى عنها قبل دخول الدبلومة أو المحاضرة في preDiplomaEssentials.
 4. استخرج 3 إلى 5 مقارنات سريعة (مفهوم أ vs مفهوم ب والفرق الجوهري بينهما) في comparisons لأنها من أشهر أسئلة الاختيار من متعدد في التربوي.`;
 
-      const structuredResp = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+      const structuredResp = await generateContentWithSmartFallback(ai, {
         contents: structuringPrompt,
         config: {
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -4017,13 +6308,8 @@ ${groundedNotes ? `\nمعلومات مرجعية تربوية إضافية:\n"""
         citations,
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
       console.error('Diploma focus-points error:', err);
-      if (msg === 'GEMINI_API_KEY_MISSING') {
-        res.status(503).json({ error: 'مفتاح Gemini API غير مضاف في لوحة الأسرار (Settings > Secrets).' });
-        return;
-      }
-      res.status(500).json({ error: `تعذر استخراج نقط التركيز للدبلومة: ${msg}` });
+      sendAiRouteError(res, err, 'تعذر استخراج نقط التركيز للدبلومة');
     }
   });
 
@@ -4167,8 +6453,7 @@ ${styleRule}
         }> = [];
 
         try {
-          const resp = await ai.models.generateContent({
-            model: 'gemini-4-hydrogen',
+          const resp = await generateContentWithSmartFallback(ai, {
             contents: prompt,
             config: {
               thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -4258,13 +6543,8 @@ ${styleRule}
         includesMistakesCount: selectedMistakeQuestions.length,
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
       console.error('Diploma generate-mcq-exam error:', err);
-      if (msg === 'GEMINI_API_KEY_MISSING') {
-        res.status(503).json({ error: 'مفتاح Gemini API غير مضاف في لوحة الأسرار (Settings > Secrets).' });
-        return;
-      }
-      res.status(500).json({ error: `تعذر توليد امتحان البابل شيت: ${msg}` });
+      sendAiRouteError(res, err, 'تعذر توليد امتحان البابل شيت');
     }
   });
 
@@ -4291,8 +6571,7 @@ ${styleRule}
       }
 
       const ai = getGeminiClient();
-      const resp = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+      const resp = await generateContentWithSmartFallback(ai, {
         contents: `أنت مدرب ذاكرة تربوي للأستاذ 𝓜𝓡. 𝒜𝒽𝓂𝑒𝒹 𝒜𝒷𝑜𝑜 في الدبلومة التربوية.
 المعلم أخطأ في هذا السؤال ونريد تثبيت المعلومة في ذهنه للأبد حتى لا يقع فيها ثانية:
 - المقرر/الكتاب: ${courseName || ''} ${bookName ? `(${bookName})` : ''} ${lessonName ? `- ${lessonName}` : ''}
@@ -4311,12 +6590,7 @@ ${styleRule}
         reinforcementNote: (resp.text || '').trim(),
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg === 'GEMINI_API_KEY_MISSING') {
-        res.status(503).json({ error: 'مفتاح Gemini API غير مضاف في لوحة الأسرار (Settings > Secrets).' });
-        return;
-      }
-      res.status(500).json({ error: `تعذر توليد ملاحظة التثبيت: ${msg}` });
+      sendAiRouteError(res, err, 'تعذر توليد ملاحظة التثبيت');
     }
   });
 
@@ -4667,8 +6941,7 @@ ${cleaned.slice(0, 60000)}
 4. إذا كانت الإجابة الصحيحة مذكورة في النص أو في مفتاح الإجابات بنهايته فاعتمدها بدقة تامة، وإن لم تكن مذكورة فاستنتجها بدقة تربوية واكتب explanation وfocusTip من سطر واحد.
 5. لا تخترع أسئلة غير مرتبطة بالنص.`;
 
-      const resp = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+      const resp = await generateContentWithSmartFallback(ai, {
         contents: prompt,
         config: {
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -4750,12 +7023,7 @@ ${cleaned.slice(0, 60000)}
 
       res.json({ questions });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg === 'GEMINI_API_KEY_MISSING') {
-        res.status(503).json({ error: 'مفتاح Gemini API غير مضاف في لوحة الأسرار.' });
-        return;
-      }
-      res.status(500).json({ error: `تعذر تحويل نص الامتحان: ${msg}` });
+      sendAiRouteError(res, err, 'تعذر تحويل نص الامتحان');
     }
   });
 
@@ -4806,8 +7074,7 @@ ${departmentName ? `- الشعبة التربوية: ${departmentName}\n` : ''}-
 8. evaluationQuestions: أسئلة التقويم البنائي والختامي لقياس تحقق الأهداف.
 9. homework: الواجب المنزلي والنشاط الإثرائي.`;
 
-      const resp = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+      const resp = await generateContentWithSmartFallback(ai, {
         contents: prompt,
         config: {
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -4843,12 +7110,7 @@ ${departmentName ? `- الشعبة التربوية: ${departmentName}\n` : ''}-
       const parsed = safeParseAiJson<Record<string, unknown>>(resp.text, {});
       res.json(parsed);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg === 'GEMINI_API_KEY_MISSING') {
-        res.status(503).json({ error: 'مفتاح Gemini API غير مضاف في لوحة الأسرار.' });
-        return;
-      }
-      res.status(500).json({ error: `تعذر توليد تحضير الدرس بالذكاء الاصطناعي: ${msg}` });
+      sendAiRouteError(res, err, 'تعذر توليد تحضير الدرس بالذكاء الاصطناعي');
     }
   });
 
@@ -4885,8 +7147,7 @@ ${departmentName ? `الشعبة: ${departmentName}\n` : ''}استفسار ال�
 - examTraps: 3 فخاخ امتحانية متكررة في أسئلة البابل شيت (مثل الخلط بينه وبين عالم آخر).
 - keyTerms: قائمة بأهم 5 مصطلحات مفتاحية مرتبطة بالعالم.`;
 
-      const resp = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+      const resp = await generateContentWithSmartFallback(ai, {
         contents: prompt,
         config: {
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -4918,12 +7179,7 @@ ${departmentName ? `الشعبة: ${departmentName}\n` : ''}استفسار ال�
       const parsed = safeParseAiJson<Record<string, unknown>>(resp.text, {});
       res.json(parsed);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg === 'GEMINI_API_KEY_MISSING') {
-        res.status(503).json({ error: 'مفتاح Gemini API غير مضاف في لوحة الأسرار.' });
-        return;
-      }
-      res.status(500).json({ error: `تعذر جلب بطاقة العالم التربوي: ${msg}` });
+      sendAiRouteError(res, err, 'تعذر جلب بطاقة العالم التربوي');
     }
   });
 
@@ -4969,8 +7225,7 @@ ${departmentName ? `الشعبة: ${departmentName}\n` : ''}استفسار ال�
 - topic: المهمة الدقيقة (مذاكرة مذكرة محددة + حل بابل شيت + مراجعة أخطاء)
 - minutes: الرقم التقريبي بالدقائق (حوالي ${minutes})`;
 
-      const resp = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+      const resp = await generateContentWithSmartFallback(ai, {
         contents: prompt,
         config: {
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -5011,12 +7266,7 @@ ${departmentName ? `الشعبة: ${departmentName}\n` : ''}استفسار ال�
 
       res.json({ studyPlanItems: items });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg === 'GEMINI_API_KEY_MISSING') {
-        res.status(503).json({ error: 'مفتاح Gemini API غير مضاف في لوحة الأسرار.' });
-        return;
-      }
-      res.status(500).json({ error: `تعذر توليد جدول المذاكرة الذكي: ${msg}` });
+      sendAiRouteError(res, err, 'تعذر توليد جدول المذاكرة الذكي');
     }
   });
 
@@ -5183,8 +7433,7 @@ ${cleanedMaterials || `موضوعات المقرر الأكاديمية المع
       }> = [];
 
       try {
-        const resp = await ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
+        const resp = await generateContentWithSmartFallback(ai, {
           contents: prompt,
           config: {
             thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -5344,12 +7593,7 @@ ${cleanedMaterials || `موضوعات المقرر الأكاديمية المع
         isPrivate: true,
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg === 'GEMINI_API_KEY_MISSING') {
-        res.status(503).json({ error: 'مفتاح Gemini API غير مضاف في لوحة الأسرار.' });
-        return;
-      }
-      res.status(500).json({ error: `تعذر توليد الامتحان التدريبي الخاص: ${msg}` });
+      sendAiRouteError(res, err, 'تعذر توليد الامتحان التدريبي الخاص');
     }
   });
 
@@ -5397,8 +7641,7 @@ ${cleanedMaterials || `موضوعات المقرر الأكاديمية المع
 - suggestedScore: رقم من 0 إلى ${safeMaxMarks}
 - feedback: نقد بنّاء بالعربية يوضح نقاط القوة والنقاط الناقصة في الإجابة وكيفية تحسينها.`;
 
-      const resp = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+      const resp = await generateContentWithSmartFallback(ai, {
         contents: evalPrompt,
         config: {
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -5432,12 +7675,7 @@ ${cleanedMaterials || `موضوعات المقرر الأكاديمية المع
           'تقييم استرشادي آلي للمساعدة فقط — الدرجة النهائية تُعتمد من مسؤول المقرر أو المراجعة اليدوية',
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg === 'GEMINI_API_KEY_MISSING') {
-        res.status(503).json({ error: 'مفتاح Gemini API غير مضاف في لوحة الأسرار.' });
-        return;
-      }
-      res.status(500).json({ error: `تعذر إجراء التقييم المساعد: ${msg}` });
+      sendAiRouteError(res, err, 'تعذر إجراء التقييم المساعد');
     }
   });
 
@@ -5468,34 +7706,50 @@ ${cleanedMaterials || `موضوعات المقرر الأكاديمية المع
   });
 
   // Server-side exam submission grading & timing verification + rich item breakdown
-  app.post('/api/exams/grade-submission', verifyFirebaseBearer, async (req: AuthenticatedRequest, res: Response) => {
-    try {
-      const {
-        examId,
-        attemptId,
-        studentId,
-        sealedKey,
-        answers,
-        serverStartedMs,
-        durationMinutes,
-        endAt,
-        showAnswersToStudents,
-      } = req.body as {
-        examId: string;
-        attemptId: string;
-        studentId: string;
-        sealedKey: string;
-        answers: Record<string, string>;
-        serverStartedMs: number;
-        durationMinutes: number;
-        endAt?: string;
-        showAnswersToStudents?: boolean;
-      };
+  app.post(
+    '/api/exams/grade-submission',
+    verifyFirebaseBearer,
+    rateLimitApi('exam_grade', 40, 60_000),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const {
+          examId,
+          attemptId,
+          studentId,
+          sealedKey,
+          answers,
+          serverStartedMs,
+          durationMinutes,
+          endAt,
+          showAnswersToStudents,
+        } = req.body as {
+          examId: string;
+          attemptId: string;
+          studentId: string;
+          sealedKey: string;
+          answers: Record<string, string>;
+          serverStartedMs: number;
+          durationMinutes: number;
+          endAt?: string;
+          showAnswersToStudents?: boolean;
+        };
 
-      if (!examId || !attemptId || !sealedKey) {
-        res.status(400).json({ error: 'بيانات تسليم الامتحان غير مكتملة.' });
-        return;
-      }
+        if (!examId || !attemptId || !sealedKey || !studentId) {
+          res.status(400).json({ error: 'بيانات تسليم الامتحان غير مكتملة.' });
+          return;
+        }
+
+        const token = req.headers.authorization!.slice(7).trim();
+        const access = await verifyPortalOrStaffAccessViaFirestore(token, req.authUser!, {
+          allowParent: false,
+          requiredStudentId: studentId,
+        });
+        if (!access.allowed) {
+          res.status(403).json({
+            error: access.reason || 'غير مصرح بتسليم أو تصحيح هذا الامتحان من هذا الحساب.',
+          });
+          return;
+        }
 
       const nowMs = Date.now();
       const allowedWindowMs = (Number(durationMinutes) || 30) * 60 * 1000 + 60 * 1000;
@@ -5609,10 +7863,38 @@ ${cleanedMaterials || `موضوعات المقرر الأكاديمية المع
     }
   });
 
-  app.post('/api/exams/verify-receipt', verifyFirebaseBearer, (req: AuthenticatedRequest, res: Response) => {
-    const { gradingReceipt } = req.body as { gradingReceipt: string };
-    res.json(verifyReceiptSignature(gradingReceipt));
-  });
+  app.post(
+    '/api/exams/verify-receipt',
+    verifyFirebaseBearer,
+    rateLimitApi('verify_receipt', 60, 60_000),
+    async (req: AuthenticatedRequest, res: Response) => {
+      const { gradingReceipt } = req.body as { gradingReceipt?: string };
+      if (!gradingReceipt || typeof gradingReceipt !== 'string') {
+        res.status(400).json({ valid: false, error: 'إيصال التقييم مطلوب.' });
+        return;
+      }
+      const verified = verifyReceiptSignature(gradingReceipt);
+      if (!verified.valid || !verified.payload) {
+        res.json(verified);
+        return;
+      }
+      const payload = verified.payload as { studentUid?: string; studentId?: string };
+      const token = req.headers.authorization!.slice(7).trim();
+      const ctx = await resolveServerUserContext(token, req.authUser!);
+      const isAuthorized =
+        ctx.isOwner ||
+        (ctx.role === 'teacher' && ctx.teacherPermissions.includes('exams')) ||
+        (ctx.emailVerified && payload.studentUid === ctx.uid) ||
+        (ctx.emailVerified &&
+          Boolean(payload.studentId) &&
+          ctx.linkedStudentIds.includes(String(payload.studentId)));
+      if (!isAuthorized) {
+        res.status(403).json({ valid: false, error: 'غير مصرح بالتحقق من إيصال طالب آخر.' });
+        return;
+      }
+      res.json(verified);
+    }
+  );
 
   // Export A4 RTL Arabic Word (.docx) Exam or Answer Key honoring Paper Design Studio config
   app.post('/api/exams/export-docx', verifyFirebaseBearer, async (req: AuthenticatedRequest, res: Response) => {
@@ -5640,6 +7922,8 @@ ${cleanedMaterials || `موضوعات المقرر الأكاديمية المع
             correctAnswer?: string;
             explanation?: string;
             points: number;
+            imageDataUrl?: string;
+            imageCaption?: string;
           }>;
         };
         includeAnswers?: boolean;
@@ -5680,6 +7964,7 @@ ${cleanedMaterials || `موضوعات المقرر الأكاديمية المع
         Document,
         Footer,
         Header,
+        ImageRun,
         Packer,
         PageNumber,
         Paragraph,
@@ -5822,6 +8107,51 @@ ${cleanedMaterials || `موضوعات المقرر الأكاديمية المع
             ],
           })
         );
+
+        if (q.imageDataUrl && /^data:image\/(png|jpeg|jpg|gif|bmp);base64,/.test(q.imageDataUrl)) {
+          try {
+            const imgMatch = q.imageDataUrl.match(/^data:image\/(png|jpeg|jpg|gif|bmp);base64,(.+)$/);
+            if (imgMatch) {
+              const rawType = imgMatch[1] === 'jpeg' ? 'jpg' : imgMatch[1];
+              const imgBuf = Buffer.from(imgMatch[2], 'base64');
+              if (imgBuf.length > 0 && imgBuf.length <= 2_500_000) {
+                children.push(
+                  new Paragraph({
+                    bidirectional: true,
+                    alignment: AlignmentType.CENTER,
+                    spacing: { before: 60, after: 40 },
+                    children: [
+                      new ImageRun({
+                        type: rawType as 'png' | 'jpg' | 'gif' | 'bmp',
+                        data: imgBuf,
+                        transformation: { width: 320, height: 210 },
+                      }),
+                    ],
+                  })
+                );
+              }
+            }
+          } catch {
+            // Keep export resilient if image bytes are malformed
+          }
+        }
+        if (q.imageCaption) {
+          children.push(
+            new Paragraph({
+              bidirectional: true,
+              alignment: AlignmentType.CENTER,
+              spacing: { after: 60 },
+              children: [
+                new TextRun({
+                  text: `(${q.imageCaption})`,
+                  italics: true,
+                  size: Math.max(16, optHalfPt - 2),
+                  color: '475569',
+                }),
+              ],
+            })
+          );
+        }
 
         if (q.options && q.options.length > 0) {
           q.options.forEach((opt, optIdx) => {
@@ -6547,6 +8877,1834 @@ ${cleanedMaterials || `موضوعات المقرر الأكاديمية المع
     }
   });
 
+  // ============================================================================
+  // Smart Curriculum Hub + Design Catalog Unified Endpoints
+  // ============================================================================
+
+  const isPrivateOrReservedIp = (ipRaw: string): boolean => {
+    const ip = ipRaw.trim().toLowerCase();
+    if (!ip) return true;
+    const cleaned = ip.startsWith('::ffff:') ? ip.slice(7) : ip;
+    if (net.isIPv4(cleaned)) {
+      const parts = cleaned.split('.').map(Number);
+      if (parts.length !== 4 || parts.some((n) => Number.isNaN(n))) return true;
+      const [a, b] = parts;
+      if (a === 0 || a === 10 || a === 127) return true;
+      if (a === 169 && b === 254) return true;
+      if (a === 172 && b >= 16 && b <= 31) return true;
+      if (a === 192 && b === 168) return true;
+      if (a === 100 && b >= 64 && b <= 127) return true;
+      if (a >= 224) return true;
+      return false;
+    }
+    if (net.isIPv6(cleaned)) {
+      if (cleaned === '::' || cleaned === '::1') return true;
+      if (cleaned.startsWith('fc') || cleaned.startsWith('fd') || cleaned.startsWith('fe80')) return true;
+      return false;
+    }
+    return true;
+  };
+
+  const validateExternalHttpUrl = async (rawUrl: string): Promise<{ ok: true; url: URL } | { ok: false; reason: string }> => {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl.trim());
+    } catch {
+      return { ok: false, reason: 'رابط غير صالح.' };
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return { ok: false, reason: 'يُسمح فقط بروابط HTTP/HTTPS الرسمية.' };
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (
+      !host ||
+      host === 'localhost' ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      host.endsWith('.localhost') ||
+      host === 'metadata.google.internal'
+    ) {
+      return { ok: false, reason: 'تم حظر النطاق الداخلي لأسباب أمنية.' };
+    }
+    if (net.isIP(host)) {
+      if (isPrivateOrReservedIp(host)) {
+        return { ok: false, reason: 'تم حظر عنوان IP داخلي أو محجوز.' };
+      }
+      return { ok: true, url: parsed };
+    }
+    try {
+      const resolved = await dns.lookup(host, { all: true });
+      if (!resolved || resolved.length === 0) {
+        return { ok: false, reason: 'تعذر الوصول إلى عنوان الخادم (DNS).' };
+      }
+      if (resolved.some((r) => isPrivateOrReservedIp(r.address))) {
+        return { ok: false, reason: 'النطاق يشير إلى عنوان شبكة داخلية محظور.' };
+      }
+    } catch {
+      return { ok: false, reason: 'تعذر حل اسم النطاق الخاص بالرابط.' };
+    }
+    return { ok: true, url: parsed };
+  };
+
+  const classifyEducationalDomain = (domain: string): {
+    tier: 'official_moe' | 'official_azhar' | 'trusted_edu';
+    reliabilityScore: number;
+  } => {
+    const d = domain.toLowerCase();
+    if (d === 'moe.gov.eg' || d.endsWith('.moe.gov.eg')) {
+      return { tier: 'official_moe', reliabilityScore: 96 };
+    }
+    if (d === 'azhar.eg' || d.endsWith('.azhar.eg')) {
+      return { tier: 'official_azhar', reliabilityScore: 95 };
+    }
+    if (d.endsWith('.gov.eg') || d.endsWith('.edu.eg')) {
+      return { tier: 'trusted_edu', reliabilityScore: 88 };
+    }
+    return { tier: 'trusted_edu', reliabilityScore: 70 };
+  };
+
+  async function safeFetchOfficialCurriculumSource(rawUrl: string): Promise<{
+    ok: boolean;
+    url: string;
+    domain: string;
+    tier: 'official_moe' | 'official_azhar' | 'trusted_edu';
+    reliabilityScore: number;
+    fileType: 'pdf' | 'html' | 'docx' | 'text';
+    extractedText: string;
+    excerpt: string;
+    checksum: string;
+    status: 'extracted' | 'missing' | 'failed';
+    missingReason?: string;
+  }> {
+    let currentUrl = rawUrl.trim();
+    const initialCheck = await validateExternalHttpUrl(currentUrl);
+    if (!initialCheck.ok) {
+      return {
+        ok: false,
+        url: currentUrl,
+        domain: '',
+        tier: 'trusted_edu',
+        reliabilityScore: 0,
+        fileType: 'html',
+        extractedText: '',
+        excerpt: '',
+        checksum: '',
+        status: 'failed',
+        missingReason: initialCheck.reason,
+      };
+    }
+
+    const domain = initialCheck.url.hostname.toLowerCase();
+    const { tier, reliabilityScore } = classifyEducationalDomain(domain);
+
+    try {
+      let response: globalThis.Response | null = null;
+      for (let hop = 0; hop < 4; hop++) {
+        const check = await validateExternalHttpUrl(currentUrl);
+        if (!check.ok) {
+          return {
+            ok: false,
+            url: currentUrl,
+            domain,
+            tier,
+            reliabilityScore,
+            fileType: 'html',
+            extractedText: '',
+            excerpt: '',
+            checksum: '',
+            status: 'failed',
+            missingReason: check.reason,
+          };
+        }
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 12_000);
+        try {
+          response = await fetch(check.url.toString(), {
+            method: 'GET',
+            redirect: 'manual',
+            signal: controller.signal,
+            headers: {
+              'User-Agent': 'MR-Ahmed-Aboo-Curriculum-Bot/1.0 (+https://moe.gov.eg)',
+              Accept: 'application/pdf,text/html,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain;q=0.9,*/*;q=0.5',
+            },
+          });
+        } finally {
+          clearTimeout(timer);
+        }
+
+        if (response.status >= 300 && response.status < 400) {
+          const loc = response.headers.get('location');
+          if (!loc) break;
+          currentUrl = new URL(loc, check.url).toString();
+          continue;
+        }
+        break;
+      }
+
+      if (!response || !response.ok) {
+        return {
+          ok: false,
+          url: currentUrl,
+          domain,
+          tier,
+          reliabilityScore,
+          fileType: currentUrl.toLowerCase().includes('.pdf') ? 'pdf' : 'html',
+          extractedText: '',
+          excerpt: '',
+          checksum: '',
+          status: 'missing',
+          missingReason: response
+            ? `تعذر تحميل الملف من المصدر (رمز HTTP ${response.status}).`
+            : 'تعذر الوصول إلى الرابط الرسمي.',
+        };
+      }
+
+      const contentLength = Number(response.headers.get('content-length') || 0);
+      if (contentLength > 10 * 1024 * 1024) {
+        return {
+          ok: false,
+          url: currentUrl,
+          domain,
+          tier,
+          reliabilityScore,
+          fileType: 'pdf',
+          extractedText: '',
+          excerpt: '',
+          checksum: '',
+          status: 'failed',
+          missingReason: 'حجم الملف الرسمي يتجاوز 10 ميجابايت — يرجى رفعه يدوياً.',
+        };
+      }
+
+      const arrayBuf = await response.arrayBuffer();
+      if (arrayBuf.byteLength > 10 * 1024 * 1024) {
+        return {
+          ok: false,
+          url: currentUrl,
+          domain,
+          tier,
+          reliabilityScore,
+          fileType: 'pdf',
+          extractedText: '',
+          excerpt: '',
+          checksum: '',
+          status: 'failed',
+          missingReason: 'حجم الملف المستلم تجاوز الحد الأقصى (10 ميجابايت).',
+        };
+      }
+
+      const buf = Buffer.from(arrayBuf);
+      const checksum = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16);
+      const ctype = (response.headers.get('content-type') || '').toLowerCase();
+      const lowerUrl = currentUrl.toLowerCase();
+
+      let fileType: 'pdf' | 'html' | 'docx' | 'text' = 'html';
+      let extractedText = '';
+
+      if (
+        ctype.includes('pdf') ||
+        lowerUrl.endsWith('.pdf') ||
+        buf.subarray(0, Math.min(buf.length, 4096)).indexOf(Buffer.from('%PDF-')) !== -1
+      ) {
+        fileType = 'pdf';
+        try {
+          extractedText = await extractPdfBufferWithPdfParse(buf);
+        } catch {
+          extractedText = '';
+        }
+      } else if (ctype.includes('wordprocessingml') || lowerUrl.endsWith('.docx')) {
+        fileType = 'docx';
+        try {
+          const mammoth = (await import('mammoth')).default;
+          const result = await mammoth.extractRawText({ buffer: buf });
+          extractedText = (result.value || '').trim();
+        } catch {
+          extractedText = '';
+        }
+      } else if (ctype.includes('text/plain')) {
+        fileType = 'text';
+        extractedText = decodeTextBuffer(buf).trim();
+      } else {
+        fileType = 'html';
+        const rawHtml = decodeTextBuffer(buf);
+        const strippedBody = rawHtml
+          .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+          .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+          .replace(/<nav[\s\S]*?<\/nav>/gi, ' ')
+          .replace(/<footer[\s\S]*?<\/footer>/gi, ' ');
+        extractedText = extractRtfOrHtmlText(strippedBody, '.html');
+      }
+
+      const cleanText = extractedText.replace(/\s+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim().slice(0, 60000);
+      if (cleanText.length < 30) {
+        return {
+          ok: false,
+          url: currentUrl,
+          domain,
+          tier,
+          reliabilityScore,
+          fileType,
+          extractedText: '',
+          excerpt: '',
+          checksum,
+          status: 'missing',
+          missingReason:
+            fileType === 'pdf'
+              ? 'ملف PDF ممسوح ضوئياً أو فارغ من النص القابل للاستخراج — يرجى المراجعة أو الرفع اليدوي.'
+              : 'لم يتم العثور على محتوى نصي كافٍ في الرابط.',
+        };
+      }
+
+      return {
+        ok: true,
+        url: currentUrl,
+        domain,
+        tier,
+        reliabilityScore,
+        fileType,
+        extractedText: cleanText,
+        excerpt: cleanText.slice(0, 600),
+        checksum,
+        status: 'extracted',
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        url: currentUrl,
+        domain,
+        tier,
+        reliabilityScore,
+        fileType: currentUrl.toLowerCase().includes('.pdf') ? 'pdf' : 'html',
+        extractedText: '',
+        excerpt: '',
+        checksum: '',
+        status: 'missing',
+        missingReason: err instanceof Error ? `تعذر جلب الملف: ${err.message}` : 'تعذر الاتصال بالمصدر الرسمي.',
+      };
+    }
+  }
+
+  const computeCurriculumDiffSummary = (
+    oldText: string,
+    oldConcepts: string[],
+    newText: string,
+    newConcepts: string[],
+    prevVersion: number
+  ) => {
+    const normA = normalizeArabicText(oldText || '');
+    const normB = normalizeArabicText(newText || '');
+    const setA = new Set(normA.split(' ').filter((w) => w.length > 2));
+    const setB = new Set(normB.split(' ').filter((w) => w.length > 2));
+    let inter = 0;
+    for (const w of setA) {
+      if (setB.has(w)) inter++;
+    }
+    const union = setA.size + setB.size - inter;
+    const textSimilarityPct = union > 0 ? Math.round((inter / union) * 100) : normA === normB ? 100 : 0;
+
+    const normOldConcepts = new Set(oldConcepts.map((c) => normalizeArabicText(c)));
+    const normNewConcepts = new Set(newConcepts.map((c) => normalizeArabicText(c)));
+    const addedConcepts = newConcepts.filter((c) => !normOldConcepts.has(normalizeArabicText(c)));
+    const removedConcepts = oldConcepts.filter((c) => !normNewConcepts.has(normalizeArabicText(c)));
+
+    const changedFields: string[] = [];
+    if (textSimilarityPct < 92) changedFields.push('النص المستخرج');
+    if (addedConcepts.length > 0 || removedConcepts.length > 0) changedFields.push('المفاهيم والمصطلحات');
+
+    const hasChanges = changedFields.length > 0;
+    const summary = hasChanges
+      ? `تم رصد فروقات عن الإصدار المعتمد v${prevVersion} (تشابه النص ${textSimilarityPct}%، مفاهيم مضافة: ${addedConcepts.length}، مفاهيم محذوفة: ${removedConcepts.length}).`
+      : `متطابق بنسبة ${textSimilarityPct}% مع الإصدار المعتمد v${prevVersion}.`;
+
+    return {
+      previousVersionNumber: prevVersion,
+      hasChanges,
+      addedConcepts: addedConcepts.slice(0, 12),
+      removedConcepts: removedConcepts.slice(0, 12),
+      changedFields,
+      textSimilarityPct,
+      summary,
+    };
+  };
+
+  // Fetch & Extract Official Curriculum File/URL or Uploaded Document
+  app.post(
+    '/api/curriculum/fetch-source',
+    verifyFirebaseBearer,
+    rateLimitApi('curriculum_fetch', 30, 60_000),
+    (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+      if (req.is('multipart/form-data')) {
+        upload.single('file')(req, res, (err) => {
+          if (err) {
+            handleMulterUploadError(err, res);
+            return;
+          }
+          next();
+        });
+        return;
+      }
+      next();
+    },
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const token = req.headers.authorization!.slice(7).trim();
+        const isTeacher = await verifyTeacherViaFirestore(token, req.authUser!, [
+          'library',
+          'exams',
+          'settings',
+        ]);
+        if (!isTeacher) {
+          res.status(403).json({ error: 'إدارة مصادر المناهج مقتصرة على المعلم والمساعدين المصرح لهم.' });
+          return;
+        }
+
+        if (req.file) {
+          const extracted = await extractDocumentTextFromUpload(req.file);
+          const checksum = crypto.createHash('sha256').update(req.file.buffer).digest('hex').slice(0, 16);
+          const ext = path.extname((req.file.originalname || '').trim()).toLowerCase();
+          const hasPdfSig =
+            req.file.buffer.subarray(0, Math.min(req.file.buffer.length, 4096)).indexOf(Buffer.from('%PDF-')) !== -1;
+          const fileType =
+            ext === '.pdf' || hasPdfSig || (req.file.mimetype || '').toLowerCase().includes('pdf')
+              ? 'pdf'
+              : ext === '.docx'
+              ? 'docx'
+              : 'manual';
+          res.json({
+            ok: Boolean(extracted.extractedText),
+            url: '',
+            domain: 'manual_upload',
+            tier: 'manual_upload',
+            reliabilityScore: 100,
+            fileType,
+            checksum,
+            extractedText: extracted.extractedText,
+            excerpt: extracted.extractedText.slice(0, 600),
+            status: extracted.extractedText ? 'extracted' : 'missing',
+            missingReason: extracted.warning || (!extracted.extractedText ? 'تعذر استخراج نص من الملف المرفوع.' : undefined),
+          });
+          return;
+        }
+
+        const { url } = (req.body || {}) as { url?: string };
+        if (!url || !url.trim()) {
+          res.status(400).json({ error: 'يرجى إدخال رابط المصدر أو إرفاق ملف.' });
+          return;
+        }
+
+        const result = await safeFetchOfficialCurriculumSource(url.trim());
+        res.json(result);
+      } catch (err) {
+        sendAiRouteError(res, err, 'تعذر جلب المصدر التعليمي');
+      }
+    }
+  );
+
+  // Discover & Verify Official Curriculum Updates (Google Search Grounding + SSRF-safe Source Fetch + Diff vs Approved)
+  app.post(
+    '/api/curriculum/discover-updates',
+    verifyFirebaseBearer,
+    rateLimitApi('curriculum_discover', 12, 60_000),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const token = req.headers.authorization!.slice(7).trim();
+        const isTeacher = await verifyTeacherViaFirestore(token, req.authUser!, [
+          'library',
+          'exams',
+          'settings',
+        ]);
+        if (!isTeacher) {
+          res.status(403).json({ error: 'تحديث المناهج الدراسية مقتصر على المعلم والمساعدين المصرح لهم.' });
+          return;
+        }
+
+        const defaultAcademicYear = getRealtimeDateContext().academicYearNow;
+        const {
+          academicYear = defaultAcademicYear,
+          educationSystem = 'التعليم العام',
+          branch = 'عام',
+          stage = 'المرحلة الإعدادية',
+          grade = 'الصف الأول الإعدادي',
+          term = 'الترم الأول',
+          subject = 'الدراسات الاجتماعية',
+          customSearchHints = '',
+          customUrls = [],
+          existingEntries = [],
+        } = (req.body || {}) as {
+          academicYear?: string;
+          educationSystem?: string;
+          branch?: string;
+          stage?: string;
+          grade?: string;
+          term?: string;
+          subject?: string;
+          customSearchHints?: string;
+          customUrls?: string[];
+          existingEntries?: Array<{
+            id: string;
+            unit: string;
+            lesson: string;
+            lessonOrder?: number;
+            summary?: string;
+            keyConcepts?: string[];
+            extractedText?: string;
+            approvedForOutputs?: boolean;
+            activeVersionNumber?: number;
+          }>;
+        };
+
+        const ai = getGeminiClient();
+        const isAzhar = educationSystem.includes('الأزهر');
+        const priorityDomains = isAzhar
+          ? 'azhar.eg وموقع قطاع المعاهد الأزهرية الرسمي'
+          : 'moe.gov.eg و elearning.moe.gov.eg و ellibrary.moe.gov.eg والمكتبة الإلكترونية لوزارة التربية والتعليم المصرية';
+
+        // 1. Grounded Official Web Search via Gemini Google Search tool
+        const searchPrompt = `أنت باحث مناهج رسمي للأستاذ "MR. Ahmed Aboo".
+ابحث بدقة وموثوقية تامة عن خريطة الدروس والوحدات الرسمية والمحتوى المعتمد من المصادر الرسمية فقط:
+- العام الدراسي: ${academicYear}
+- النظام التعليمي (مفصول تماماً): ${educationSystem}
+- الشعبة/التخصص: ${branch}
+- المرحلة والصف: ${stage} — ${grade}
+- الفصل الدراسي: ${term}
+- المادة الدراسية: ${subject}
+${customSearchHints ? `- توجيه بحث إضافي من المعلم: ${customSearchHints}` : ''}
+
+تعليمات صارمة للموثوقية:
+1. أعطِ الأولوية القصوى لروابط ${priorityDomains}.
+2. التزم بالنظام التعليمي "${educationSystem}" فقط ولا تخلطه بأي نظام آخر.
+3. إذا لم تتوفر ملفات أو تفاصيل رسمية موثوقة لهذا العام الدراسي (${academicYear}) أو المادة، فاذكر ذلك بوضوح ولا تخترع عناوين دروس غير حقيقية.
+4. اذكر أسماء الوحدات والدروس الحقيقية بالترتيب مع أهم المفاهيم والأهداف وملخص كل درس.`;
+
+        const searchOutcome = await searchEducationalContentWithFallback({
+          ai,
+          searchPrompt,
+          fallbackQuery: `منهج ${subject} ${grade} ${educationSystem} ${academicYear} مصر`,
+          rawQuery: `منهج ${subject} ${grade} ${term} ${academicYear} ${educationSystem}`,
+        });
+
+        const citations = searchOutcome.citations;
+
+        // 2. Attempt SSRF-safe fetching of customUrls + top 2 grounded official URLs
+        const urlsToFetch = Array.from(
+          new Set([
+            ...(Array.isArray(customUrls) ? customUrls : []).filter((u) => typeof u === 'string' && u.trim()),
+            ...citations
+              .filter((c) => {
+                const lower = c.uri.toLowerCase();
+                return lower.includes('moe.gov.eg') || lower.includes('azhar.eg') || lower.endsWith('.pdf');
+              })
+              .slice(0, 2)
+              .map((c) => c.uri),
+          ])
+        ).slice(0, 4);
+
+        const fetchedResults = await Promise.all(
+          urlsToFetch.map((u) => safeFetchOfficialCurriculumSource(u))
+        );
+
+        const fetchedTextBlock = fetchedResults
+          .filter((r) => r.ok && r.extractedText)
+          .map((r) => `المصدر (${r.domain} — موثوقية ${r.reliabilityScore}%):\n${r.extractedText.slice(0, 6000)}`)
+          .join('\n\n---\n\n');
+
+        // 3. Structure candidate curriculum entries honestly without inventing content
+        const structuringPrompt = `حوّل نتائج البحث الرسمية والنصوص المستخرجة أدناه إلى قائمة دروس منظمة بصيغة JSON للمنهج:
+- العام الدراسي: ${academicYear} | النظام: ${educationSystem} | الشعبة: ${branch}
+- المرحلة: ${stage} | الصف: ${grade} | الترم: ${term} | المادة: ${subject}
+
+تقرير البحث الموثوق:
+${searchOutcome.text.slice(0, 12000)}
+
+${fetchedTextBlock ? `نصوص مستخرجة مباشرة من الروابط الرسمية:\n${fetchedTextBlock.slice(0, 12000)}` : 'لم تُسحب ملفات PDF مباشرة في هذه الجلسة.'}
+
+قواعد الإخراج الحاسمة:
+- إذا لم تتوفر معلومات كافية أو موثوقة، أرجع lessons فارغة أو عنصراً واحداً بحالة availability = "missing" مع توضيح missingReason.
+- لا تخترع دروساً وهمية.
+- لكل درس متاح: اكتب unit, unitOrder, lesson, lessonOrder, summary, objectives (3-5 أهداف), keyConcepts (4-8 مفاهيم), contentText (نص الدرس التفصيلي الموثوق), availability ("extracted" | "found_link_only" | "needs_review" | "missing"), missingReason (إن وُجد), sourceTitle, sourceUrl.`;
+
+        const structResp = await generateContentWithSmartFallback(ai, {
+          contents: structuringPrompt,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                overallNote: { type: Type.STRING },
+                lessons: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      unit: { type: Type.STRING },
+                      unitOrder: { type: Type.NUMBER },
+                      lesson: { type: Type.STRING },
+                      lessonOrder: { type: Type.NUMBER },
+                      summary: { type: Type.STRING },
+                      objectives: { type: Type.ARRAY, items: { type: Type.STRING } },
+                      keyConcepts: { type: Type.ARRAY, items: { type: Type.STRING } },
+                      contentText: { type: Type.STRING },
+                      availability: { type: Type.STRING },
+                      missingReason: { type: Type.STRING },
+                      sourceTitle: { type: Type.STRING },
+                      sourceUrl: { type: Type.STRING },
+                    },
+                    required: ['unit', 'lesson', 'summary', 'contentText', 'availability'],
+                  },
+                },
+              },
+              required: ['overallNote', 'lessons'],
+            },
+          },
+        });
+
+        const parsed = safeParseAiJson<{
+          overallNote?: string;
+          lessons?: Array<{
+            unit?: string;
+            unitOrder?: number;
+            lesson?: string;
+            lessonOrder?: number;
+            summary?: string;
+            objectives?: string[];
+            keyConcepts?: string[];
+            contentText?: string;
+            availability?: string;
+            missingReason?: string;
+            sourceTitle?: string;
+            sourceUrl?: string;
+          }>;
+        }>(structResp.text, { overallNote: '', lessons: [] });
+
+        const nowIso = new Date().toISOString();
+        let foundCount = 0;
+        let missingCount = 0;
+        let diffCount = 0;
+
+        const candidates = (parsed.lessons || []).slice(0, 18).map((item, idx) => {
+          const unit = String(item.unit || 'الوحدة الأولى').trim();
+          const lesson = String(item.lesson || `الدرس ${idx + 1}`).trim();
+          const summary = String(item.summary || '').trim();
+          const contentText = String(item.contentText || summary || '').trim();
+          const objectives = Array.isArray(item.objectives) ? item.objectives.map(String).filter(Boolean) : [];
+          const keyConcepts = Array.isArray(item.keyConcepts) ? item.keyConcepts.map(String).filter(Boolean) : [];
+          const availability = String(item.availability || 'needs_review');
+
+          const matchedFetched = fetchedResults.find(
+            (r) => (item.sourceUrl && r.url === item.sourceUrl) || r.ok
+          );
+          const candidateUrl = item.sourceUrl || matchedFetched?.url || citations[0]?.uri || '';
+          let domain = 'google_search';
+          try {
+            if (candidateUrl) domain = new URL(candidateUrl).hostname.toLowerCase();
+          } catch {
+            domain = 'google_search';
+          }
+          const { tier, reliabilityScore } = classifyEducationalDomain(domain);
+
+          const isMissing = availability === 'missing' || contentText.length < 25;
+          const isExtracted = !isMissing && (availability === 'extracted' || Boolean(matchedFetched?.ok));
+          if (isMissing) missingCount++;
+          else foundCount++;
+
+          const sourceItem = {
+            id: `src_${Date.now()}_${idx}`,
+            title: String(item.sourceTitle || citations[0]?.title || `مصدر ${subject} — ${educationSystem}`),
+            url: candidateUrl,
+            domain,
+            tier,
+            fileType: matchedFetched?.fileType || ('html' as const),
+            reliabilityScore: matchedFetched?.reliabilityScore || reliabilityScore,
+            fetchedAt: nowIso,
+            status: isMissing
+              ? ('missing' as const)
+              : isExtracted
+              ? ('extracted' as const)
+              : ('found' as const),
+            checksum: matchedFetched?.checksum,
+            excerpt: (matchedFetched?.excerpt || contentText).slice(0, 500),
+            notes: item.missingReason || undefined,
+          };
+
+          const existingMatch = existingEntries.find(
+            (e) =>
+              normalizeArabicText(e.unit || '') === normalizeArabicText(unit) &&
+              normalizeArabicText(e.lesson || '') === normalizeArabicText(lesson)
+          );
+
+          if (existingMatch && existingMatch.approvedForOutputs) {
+            const diffReport = computeCurriculumDiffSummary(
+              existingMatch.extractedText || existingMatch.summary || '',
+              existingMatch.keyConcepts || [],
+              contentText,
+              keyConcepts,
+              existingMatch.activeVersionNumber || 1
+            );
+            if (diffReport.hasChanges) diffCount++;
+
+            return {
+              actionType: diffReport.hasChanges ? 'update_diff' : 'unchanged_approved',
+              existingEntryId: existingMatch.id,
+              academicYear,
+              educationSystem,
+              branch,
+              stage,
+              grade,
+              term,
+              subject,
+              unit,
+              unitOrder: Number(item.unitOrder) || 1,
+              lesson,
+              lessonOrder: Number(item.lessonOrder) || idx + 1,
+              summary,
+              objectives,
+              keyConcepts,
+              extractedText: contentText,
+              sources: [sourceItem],
+              status: diffReport.hasChanges
+                ? ('توجد اختلافات مع النسخة السابقة' as const)
+                : ('معتمد' as const),
+              approvalStatus: diffReport.hasChanges ? ('pending_review' as const) : ('approved' as const),
+              diffReport,
+              missingReason: item.missingReason || undefined,
+            };
+          }
+
+          return {
+            actionType: existingMatch ? 'update_unapproved' : 'new_entry',
+            existingEntryId: existingMatch?.id,
+            academicYear,
+            educationSystem,
+            branch,
+            stage,
+            grade,
+            term,
+            subject,
+            unit,
+            unitOrder: Number(item.unitOrder) || 1,
+            lesson,
+            lessonOrder: Number(item.lessonOrder) || idx + 1,
+            summary,
+            objectives,
+            keyConcepts,
+            extractedText: contentText,
+            sources: [sourceItem],
+            status: isMissing
+              ? ('تعذر العثور على الملف' as const)
+              : isExtracted
+              ? ('تم استخراج النص' as const)
+              : ('يحتاج مراجعة' as const),
+            approvalStatus: isMissing ? ('needs_revision' as const) : ('pending_review' as const),
+            missingReason: isMissing
+              ? item.missingReason || 'تعذر العثور على ملف رسمي مستخرج لهذا الدرس — يحتاج مراجعة أو رفع يدوي.'
+              : undefined,
+          };
+        });
+
+        const failedUrls = fetchedResults.filter((r) => !r.ok);
+        res.json({
+          candidates,
+          citations,
+          fetchedSources: fetchedResults.map((r) => ({
+            url: r.url,
+            domain: r.domain,
+            status: r.status,
+            reliabilityScore: r.reliabilityScore,
+            missingReason: r.missingReason,
+          })),
+          runSummary: {
+            academicYear,
+            educationSystem,
+            stage,
+            grade,
+            subject,
+            foundCount,
+            missingCount: missingCount + failedUrls.length,
+            diffCount,
+            status:
+              candidates.length === 0
+                ? ('failed' as const)
+                : missingCount > 0 || failedUrls.length > 0
+                ? ('partial' as const)
+                : ('completed' as const),
+            notes: parsed.overallNote || `تم فحص ${citations.length} رابطاً واستخراج ${foundCount} درساً للمراجعة.`,
+            sourcesChecked: Array.from(
+              new Set([...fetchedResults.map((r) => r.domain || r.url), ...citations.map((c) => c.uri)])
+            ).slice(0, 30),
+          },
+        });
+      } catch (err) {
+        sendAiRouteError(res, err, 'تعذر تحديث المناهج الدراسية');
+      }
+    }
+  );
+
+  // One-Click Stage / Subject Library & Curriculum Auto-Populator (Live Google Search Grounding on Official Egyptian Sources)
+  app.post(
+    '/api/curriculum/auto-populate-stage',
+    verifyFirebaseBearer,
+    rateLimitApi('curriculum_autopopulate', 15, 60_000),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const token = req.headers.authorization!.slice(7).trim();
+        const isTeacher = await verifyTeacherViaFirestore(token, req.authUser!, [
+          'library',
+          'exams',
+          'settings',
+        ]);
+        if (!isTeacher) {
+          res.status(403).json({
+            error: 'تعبئة مكتبات المراحل الدراسية مقتصرة على المعلم والمساعدين المصرح لهم.',
+          });
+          return;
+        }
+
+        const defaultPopulateYear = getRealtimeDateContext().academicYearNow;
+        const {
+          academicYear = defaultPopulateYear,
+          educationSystem = 'التعليم العام',
+          branch = 'عام',
+          stage = 'المرحلة الإعدادية',
+          grade = 'الصف الثاني الإعدادي',
+          term = 'الترم الأول',
+          subject = 'الدراسات الاجتماعية',
+          lessonCount = 4,
+          customFocus = '',
+        } = (req.body || {}) as {
+          academicYear?: string;
+          educationSystem?: string;
+          branch?: string;
+          stage?: string;
+          grade?: string;
+          term?: string;
+          subject?: string;
+          lessonCount?: number;
+          customFocus?: string;
+        };
+
+        const safeCount = Math.min(8, Math.max(2, Number(lessonCount) || 4));
+        const ai = getGeminiClientOptional();
+        const isAzhar = educationSystem.includes('الأزهر');
+        const priorityDomains = isAzhar
+          ? 'azhar.eg وموقع قطاع المعاهد الأزهرية الرسمي'
+          : 'moe.gov.eg و elearning.moe.gov.eg و ellibrary.moe.gov.eg وبوابة التعليم الإلكتروني لوزارة التربية والتعليم المصرية و ekb.eg';
+
+        // 1. Live Google Search Grounding against official Egyptian portals
+        const searchPrompt = `ابحث عبر Google عن المنهج الرسمي المصري الفعلي والمعتمد حالياً في المصادر الرسمية التالية (${priorityDomains}):
+- العام الدراسي: ${academicYear}
+- النظام التعليمي (مفصول تماماً ولا يُخلط مع أي نظام آخر): ${educationSystem}
+- الشعبة/التخصص: ${branch}
+- المرحلة والصف: ${stage} — ${grade}
+- الفصل الدراسي: ${term}
+- المادة الدراسية: ${subject}
+${customFocus ? `- تركيز إضافي مطلوب من المعلم: ${customFocus}` : ''}
+
+المطلوب بدقة وموثوقية عالية:
+1. استخرج أسماء الوحدات والدروس الحقيقية المقررة رسمياً لهذه المادة وهذا الصف في المنهج المصري (ولا تخترع دروساً عامة غير موجودة في الكتاب الرسمي).
+2. اذكر عناوين الدروس الفعلية بالترتيب مع الملخص العلمي الدقيق، الأهداف، والمفاهيم الأساسية كما وردت في المصادر الرسمية.`;
+
+        const searchOutcome = await searchEducationalContentWithFallback({
+          ai,
+          searchPrompt,
+          fallbackQuery: `منهج ${subject} ${grade} ${educationSystem} ${academicYear} مصر`,
+          rawQuery: `منهج ${subject} ${grade} ${term} ${academicYear} ${educationSystem}`,
+        });
+
+        const citations = searchOutcome.citations;
+
+        // 2. SSRF-safe fetch of up to 2 grounded official URLs if returned
+        const officialUrls = Array.from(
+          new Set(
+            citations
+              .filter((c) => {
+                const lower = c.uri.toLowerCase();
+                return (
+                  lower.includes('moe.gov.eg') ||
+                  lower.includes('azhar.eg') ||
+                  lower.includes('ekb.eg') ||
+                  lower.endsWith('.pdf')
+                );
+              })
+              .map((c) => c.uri)
+          )
+        ).slice(0, 2);
+
+        const fetchedResults =
+          officialUrls.length > 0
+            ? await Promise.all(officialUrls.map((u) => safeFetchOfficialCurriculumSource(u)))
+            : [];
+
+        const fetchedTextBlock = fetchedResults
+          .filter((r) => r.ok && r.extractedText)
+          .map((r) => `المصدر الرسمي (${r.domain} — موثوقية ${r.reliabilityScore}%):\n${r.extractedText.slice(0, 5000)}`)
+          .join('\n\n---\n\n');
+
+        const citationsContext = citations
+          .slice(0, 8)
+          .map((c, i) => `${i + 1}. ${c.title} => ${c.uri}`)
+          .join('\n');
+
+        // 3. Structure grounded JSON strictly from retrieved search results & fetched texts
+        const structPrompt = `حوّل نتائج البحث الرسمية التالية إلى قائمة من ${safeCount} دروس معتمدة وموثوقة بالضبط كما هي في المنهج المصري (بدون أي اختراع أو خلط أنظمة):
+- العام الدراسي: ${academicYear} | النظام: ${educationSystem} | الشعبة: ${branch}
+- المرحلة: ${stage} | الصف: ${grade} | الترم: ${term} | المادة: ${subject}
+
+نتائج البحث:
+${searchOutcome.text.slice(0, 12000)}
+
+${citationsContext ? `الروابط المستشهد بها:\n${citationsContext}` : 'لا توجد روابط مباشرة في مخرجات البحث.'}
+
+${fetchedTextBlock ? `نصوص مستخرجة مباشرة من الروابط الرسمية:\n${fetchedTextBlock.slice(0, 10000)}` : ''}
+
+شروط الإخراج لكل درس:
+- unit (اسم الوحدة الحقيقي) و unitOrder (رقم الوحدة)
+- lesson (عنوان الدرس المعتمد فعلياً في المنهج المصري لهذا الصف والنظام) و lessonOrder
+- summary (ملخص علمي دقيق 2-3 جمل)
+- objectives (3 أهداف تعليمية محددة)
+- keyConcepts (4 إلى 6 مفاهيم ومصطلحات أصلية من الدرس)
+- extractedText (شرح منسق ومنظم باللغة العربية الفصحى مقسم إلى: أولاً / ثانياً / ثالثاً + أهم النقاط والأسئلة المتوقعة ليصلح لتوليد بوستر أو امتحان)
+- sourceUrl (ضع فقط رابطاً حقيقياً ورد في القائمة أعلاه إن وجد، أو اتركه فارغاً)
+- sourceTitle (عنوان المصدر المرتبط به إن وجد)`;
+
+        let parsed: {
+          packNote?: string;
+          lessons?: Array<{
+            unit?: string;
+            unitOrder?: number;
+            lesson?: string;
+            lessonOrder?: number;
+            summary?: string;
+            objectives?: string[];
+            keyConcepts?: string[];
+            extractedText?: string;
+            sourceUrl?: string;
+            sourceTitle?: string;
+          }>;
+        } = { lessons: [] };
+
+        if (ai) {
+          try {
+            const resp = await generateContentWithSmartFallback(ai, {
+              contents: structPrompt,
+              config: {
+                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+                maxOutputTokens: 8192,
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    packNote: { type: Type.STRING },
+                    lessons: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          unit: { type: Type.STRING },
+                          unitOrder: { type: Type.NUMBER },
+                          lesson: { type: Type.STRING },
+                          lessonOrder: { type: Type.NUMBER },
+                          summary: { type: Type.STRING },
+                          objectives: { type: Type.ARRAY, items: { type: Type.STRING } },
+                          keyConcepts: { type: Type.ARRAY, items: { type: Type.STRING } },
+                          extractedText: { type: Type.STRING },
+                          sourceUrl: { type: Type.STRING },
+                          sourceTitle: { type: Type.STRING },
+                        },
+                        required: ['unit', 'lesson', 'summary', 'objectives', 'keyConcepts', 'extractedText'],
+                      },
+                    },
+                  },
+                  required: ['lessons'],
+                },
+              },
+            });
+
+            parsed = safeParseAiJson<typeof parsed>(resp.text, { lessons: [] });
+          } catch (structErr) {
+            if (!isQuotaOrRateError(structErr) && !isTransientAiError(structErr)) {
+              throw structErr;
+            }
+          }
+        }
+
+        if (!parsed.lessons || parsed.lessons.length === 0) {
+          // Deterministic structuring fallback from fetched official text & Wikipedia Arabic extracts
+          const rawBlocks = (fetchedTextBlock || searchOutcome.text || '')
+            .split(/\n{2,}|(?=###\s)/)
+            .map((b) => b.trim())
+            .filter((b) => b.length >= 40);
+          const fallbackLessons = (rawBlocks.length > 0 ? rawBlocks : [`${subject} — ${grade} (${term})`])
+            .slice(0, safeCount)
+            .map((blk, i) => {
+              const firstLine = blk.split('\n')[0].replace(/^#+\s*/, '').trim().slice(0, 75);
+              return {
+                unit: 'الوحدة الأولى',
+                unitOrder: 1,
+                lesson: firstLine || `درس ${subject} (${i + 1})`,
+                lessonOrder: i + 1,
+                summary: blk.replace(/^#+.*\n?/, '').trim().slice(0, 220) || `محتوى مرجعي لدرس ${subject}`,
+                objectives: [`فهم المحاور الرئيسية في ${subject}`, `تطبيق مفاهيم ${grade}`],
+                keyConcepts: [subject, grade, term].filter(Boolean),
+                extractedText: blk.slice(0, 3500),
+                sourceUrl: citations[i]?.uri || citations[0]?.uri || '',
+                sourceTitle: citations[i]?.title || citations[0]?.title || '',
+              };
+            });
+          parsed = {
+            packNote:
+              searchOutcome.fallbackNotice ||
+              `تم إنشاء ${fallbackLessons.length} دروس مرجعية من المصادر المتاحة في ظل ضغط الحصة المجانية.`,
+            lessons: fallbackLessons,
+          };
+        }
+
+        const nowIso = new Date().toISOString();
+        const validCitationUrls = new Set(citations.map((c) => c.uri));
+
+        const buildGroundedSourcesForLesson = (
+          item: { sourceUrl?: string; sourceTitle?: string; summary?: string },
+          idx: number
+        ) => {
+          const requestedUrl = String(item.sourceUrl || '').trim();
+          const chosenUri =
+            requestedUrl && validCitationUrls.has(requestedUrl)
+              ? requestedUrl
+              : citations[0]?.uri || '';
+          const fetchedMatch = fetchedResults.find((f) => f.ok && f.url === chosenUri);
+          if (chosenUri) {
+            let domain = '';
+            try {
+              domain = new URL(chosenUri).hostname.replace(/^www\./, '').toLowerCase();
+            } catch {
+              domain = 'google.search';
+            }
+            const tier: 'official_moe' | 'official_azhar' | 'trusted_edu' = domain.includes('azhar.eg')
+              ? 'official_azhar'
+              : domain.includes('moe.gov.eg')
+              ? 'official_moe'
+              : 'trusted_edu';
+            const reliabilityScore =
+              tier === 'official_moe' || tier === 'official_azhar'
+                ? fetchedMatch
+                  ? 98
+                  : 92
+                : fetchedMatch
+                ? 85
+                : 78;
+            return [
+              {
+                id: `gs_src_${Date.now()}_${idx}`,
+                title:
+                  String(item.sourceTitle || '').trim() ||
+                  citations.find((c) => c.uri === chosenUri)?.title ||
+                  `نتيجة بحث Google — ${subject}`,
+                url: chosenUri,
+                domain,
+                tier,
+                fileType: (fetchedMatch?.fileType || (chosenUri.toLowerCase().endsWith('.pdf') ? 'pdf' : 'html')) as
+                  | 'html'
+                  | 'pdf',
+                reliabilityScore,
+                fetchedAt: nowIso,
+                status: (fetchedMatch?.ok ? 'extracted' : 'found') as 'extracted' | 'found',
+                excerpt: (fetchedMatch?.excerpt || item.summary || '').slice(0, 350),
+              },
+            ];
+          }
+          return [];
+        };
+
+        const entries = (parsed.lessons || []).slice(0, safeCount).map((item, idx) => {
+          const unit = String(item.unit || 'الوحدة الأولى').trim();
+          const lesson = String(item.lesson || `الدرس ${idx + 1}`).trim();
+          const summary = String(item.summary || '').trim();
+          const objectives = Array.isArray(item.objectives)
+            ? item.objectives.map(String).filter(Boolean)
+            : [];
+          const keyConcepts = Array.isArray(item.keyConcepts)
+            ? item.keyConcepts.map(String).filter(Boolean)
+            : [];
+          const extractedText = String(item.extractedText || summary || '').trim();
+
+          return {
+            unit,
+            unitOrder: Number(item.unitOrder) || 1,
+            lesson,
+            lessonOrder: Number(item.lessonOrder) || idx + 1,
+            summary,
+            objectives,
+            keyConcepts,
+            extractedText,
+            academicYear,
+            educationSystem,
+            branch,
+            stage,
+            grade,
+            term,
+            subject,
+            sources: buildGroundedSourcesForLesson(item, idx),
+          };
+        });
+
+        res.json({
+          entries,
+          lessons: entries,
+          citations,
+          note:
+            parsed.packNote ||
+            `تم البحث عبر Google وجلب ${entries.length} دروس موثقة لـ ${grade} — ${subject} (${educationSystem}).`,
+        });
+      } catch (err) {
+        sendAiRouteError(res, err, 'تعذر تعبئة مكتبة المرحلة');
+      }
+    }
+  );
+
+
+  // Unified Curriculum + Design Catalog Output Generator (All 13 Output Types, Strictly Grounded in Approved Curriculum)
+  app.post(
+    '/api/curriculum/generate-output',
+    verifyFirebaseBearer,
+    rateLimitApi('curriculum_generate', 25, 60_000),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const token = req.headers.authorization!.slice(7).trim();
+        const isAllowed =
+          (await verifyTeacherViaFirestore(token, req.authUser!, ['library', 'exams', 'settings'])) ||
+          (await verifyDiplomaAccessViaFirestore(token, req.authUser!));
+        if (!isAllowed) {
+          res.status(403).json({ error: 'التوليد الموحد للمناهج متاح للمعلم والمصرح لهم فقط.' });
+          return;
+        }
+
+        const {
+          prompt = '',
+          outputType = 'final_revision',
+          academicYear = '',
+          educationSystem = '',
+          branch = '',
+          stage = '',
+          grade = '',
+          term = '',
+          subject = '',
+          unit = '',
+          lesson = '',
+          selectedEntryIds = [],
+          curriculumEntries = [],
+          selectedTemplateId = '',
+          catalogTemplates = [],
+          questionCount = 8,
+          teacherName = 'MR. Ahmed Aboo',
+          phonePrimary = '01069128848',
+          phoneSecondary = '01120296310',
+          density = 'balanced',
+          fidelityMode = 'light_rephrase',
+          targetPages = 0,
+          pageSize = 'a4_portrait',
+          includeIllustrations = true,
+        } = (req.body || {}) as {
+          prompt?: string;
+          outputType?: string;
+          academicYear?: string;
+          educationSystem?: string;
+          branch?: string;
+          stage?: string;
+          grade?: string;
+          term?: string;
+          subject?: string;
+          unit?: string;
+          lesson?: string;
+          selectedEntryIds?: string[];
+          curriculumEntries?: Array<{
+            id: string;
+            academicYear: string;
+            educationSystem: string;
+            branch?: string;
+            stage: string;
+            grade: string;
+            term: string;
+            subject: string;
+            unit: string;
+            lesson: string;
+            summary: string;
+            objectives?: string[];
+            keyConcepts?: string[];
+            extractedText: string;
+            activeVersionNumber: number;
+            approvedForOutputs: boolean;
+            sources?: Array<{ id: string; title: string; domain: string; url?: string }>;
+          }>;
+          selectedTemplateId?: string;
+          catalogTemplates?: Array<{
+            id: string;
+            name: string;
+            outputType: string;
+            engineTarget: string;
+            posterMode?: string;
+            themeId?: string;
+            applicableStages: string[];
+            applicableSystems: string[];
+            applicableSubjects: string[];
+            promptInstructions: string;
+            visualRules?: Record<string, unknown>;
+            enabled: boolean;
+            isDefaultForType: boolean;
+          }>;
+          questionCount?: number;
+          teacherName?: string;
+          phonePrimary?: string;
+          phoneSecondary?: string;
+          density?: PosterDensityMode;
+          fidelityMode?: PosterFidelityMode;
+          targetPages?: number;
+          pageSize?: PosterPageSize;
+          includeIllustrations?: boolean;
+        };
+
+        const ai = getGeminiClient();
+
+        // 1. Parse natural language prompt if structured fields are partially empty
+        let resolved = {
+          outputType,
+          academicYear,
+          educationSystem,
+          branch,
+          stage,
+          grade,
+          term,
+          subject,
+          unit,
+          lesson,
+        };
+
+        if (prompt.trim().length >= 5) {
+          const parsePrompt = `استخرج نية المعلم من الطلب التالي بصيغة JSON:
+"${prompt.trim()}"
+القيم المتاحة حالياً: ${JSON.stringify(resolved)}
+أنواع المخرجات: exam | final_revision | summary | infographic | mind_map | lesson_explanation | qa_cards | drill | worksheet | certificate | report | announcement | educational_design
+أرجع القيم المستخرجة فقط دون مسح القيم المحددة مسبقاً إن وُجدت.`;
+          const parseResp = await generateContentWithSmartFallback(ai, {
+            contents: parsePrompt,
+            config: {
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  outputType: { type: Type.STRING },
+                  academicYear: { type: Type.STRING },
+                  educationSystem: { type: Type.STRING },
+                  stage: { type: Type.STRING },
+                  grade: { type: Type.STRING },
+                  subject: { type: Type.STRING },
+                  unit: { type: Type.STRING },
+                  lesson: { type: Type.STRING },
+                },
+              },
+            },
+          });
+          const pJson = safeParseAiJson<Record<string, string>>(parseResp.text, {});
+          resolved = {
+            outputType: outputType || pJson.outputType || 'final_revision',
+            academicYear: academicYear || pJson.academicYear || '',
+            educationSystem: educationSystem || pJson.educationSystem || '',
+            branch: branch || '',
+            stage: stage || pJson.stage || '',
+            grade: grade || pJson.grade || '',
+            term: term || '',
+            subject: subject || pJson.subject || '',
+            unit: unit || pJson.unit || '',
+            lesson: lesson || pJson.lesson || '',
+          };
+        }
+
+        // 2. Match approved Curriculum Entries strictly within requested System & Year
+        const hasExplicitIds = Array.isArray(selectedEntryIds) && selectedEntryIds.length > 0;
+        const matchedEntries = curriculumEntries.filter((e) => {
+          if (hasExplicitIds) return selectedEntryIds.includes(e.id);
+          if (!e.approvedForOutputs) return false;
+          if (resolved.academicYear && !e.academicYear.includes(resolved.academicYear) && !resolved.academicYear.includes(e.academicYear)) {
+            return false;
+          }
+          if (resolved.educationSystem && normalizeArabicText(e.educationSystem) !== normalizeArabicText(resolved.educationSystem)) {
+            return false;
+          }
+          if (resolved.grade && normalizeArabicText(e.grade) !== normalizeArabicText(resolved.grade)) {
+            return false;
+          }
+          if (resolved.subject && normalizeArabicText(e.subject) !== normalizeArabicText(resolved.subject)) {
+            return false;
+          }
+          if (resolved.unit && !normalizeArabicText(e.unit).includes(normalizeArabicText(resolved.unit))) {
+            return false;
+          }
+          if (resolved.lesson && !normalizeArabicText(e.lesson).includes(normalizeArabicText(resolved.lesson))) {
+            return false;
+          }
+          return true;
+        });
+
+        if (matchedEntries.length === 0) {
+          res.status(422).json({
+            ok: false,
+            noApprovedCurriculum: true,
+            resolvedQuery: resolved,
+            error:
+              'لا توجد دروس معتمدة في مركز المناهج تطابق هذا الصف/النظام/العام الدراسي. يرجى اعتماد الدروس المطلوبة أولاً في طابور المراجعة أو تحديدها يدوياً.',
+          });
+          return;
+        }
+
+        const primaryEntry = matchedEntries[0];
+        resolved.academicYear = resolved.academicYear || primaryEntry.academicYear;
+        resolved.educationSystem = resolved.educationSystem || primaryEntry.educationSystem;
+        resolved.stage = resolved.stage || primaryEntry.stage;
+        resolved.grade = resolved.grade || primaryEntry.grade;
+        resolved.subject = resolved.subject || primaryEntry.subject;
+        resolved.term = resolved.term || primaryEntry.term;
+
+        // 3. Select Design Catalog Template
+        const enabledTemplates = catalogTemplates.filter((t) => t.enabled !== false);
+        let selectedTemplate =
+          enabledTemplates.find((t) => selectedTemplateId && t.id === selectedTemplateId) || null;
+        if (!selectedTemplate) {
+          const sameType = enabledTemplates.filter((t) => t.outputType === resolved.outputType);
+          const candidates = sameType.length > 0 ? sameType : enabledTemplates;
+          selectedTemplate =
+            candidates.sort((a, b) => {
+              const scoreTpl = (t: typeof candidates[0]) => {
+                let sc = t.isDefaultForType ? 2 : 0;
+                if (t.applicableSubjects.includes(resolved.subject)) sc += 20;
+                if (t.applicableSystems.includes(resolved.educationSystem)) sc += 15;
+                if (t.applicableStages.includes(resolved.stage)) sc += 10;
+                return sc;
+              };
+              return scoreTpl(b) - scoreTpl(a);
+            })[0] || null;
+        }
+
+        const curriculumContextText = matchedEntries
+          .map(
+            (e, i) =>
+              `### درس ${i + 1}: ${e.unit} — ${e.lesson} (الإصدار المعتمد v${e.activeVersionNumber})
+الأهداف: ${(e.objectives || []).join(' • ')}
+المفاهيم: ${(e.keyConcepts || []).join(' • ')}
+الملخص المعتمد: ${e.summary}
+النص المعتمد:\n${e.extractedText || ''}`
+          )
+          .join('\n\n====================\n\n');
+
+        const sourceIds = Array.from(
+          new Set(matchedEntries.flatMap((e) => (e.sources || []).map((s) => s.id)))
+        ).slice(0, 30);
+
+        const lineage = {
+          academicYear: resolved.academicYear,
+          educationSystem: resolved.educationSystem,
+          curriculumId: primaryEntry.id,
+          curriculumVersionId: primaryEntry.activeVersionNumber,
+          curriculumSourceIds: sourceIds,
+          designTemplateId: selectedTemplate?.id || '',
+          designTemplateName: selectedTemplate?.name || 'القالب الافتراضي',
+          matchedEntryCount: matchedEntries.length,
+        };
+
+        const tplPromptGuide = selectedTemplate
+          ? `قواعد التصميم والتوليد من كتالوج التصميم (${selectedTemplate.name}):
+${selectedTemplate.promptInstructions}`
+          : '';
+
+        // 4. Generate exact format based on outputType
+        if (['exam', 'drill', 'worksheet'].includes(resolved.outputType)) {
+          const safeCount = Math.min(25, Math.max(4, Number(questionCount) || 8));
+          const examPrompt = `أنت خبير وضع الامتحانات للأستاذ "${teacherName}".
+${tplPromptGuide}
+التزم التزاماً صارماً بالنصوص المعتمدة التالية من مركز المناهج الدراسية ولا تخرج عنها:
+- العام الدراسي: ${resolved.academicYear} | النظام: ${resolved.educationSystem}
+- الصف: ${resolved.grade} | المادة: ${resolved.subject}
+
+المحتوى المعتمد:
+${curriculumContextText.slice(0, 26000)}
+
+أنشئ ${safeCount} سؤالاً متنوعاً (اختر الإجابة الصحيحة، صح وخطأ، أكمل، بم تفسر؟، أسئلة مقالية) مع الإجابة النموذجية والشرح والدرجة والمهارة والوحدة والدرس.`;
+
+          const qResp = await generateContentWithSmartFallback(ai, {
+            contents: examPrompt,
+            config: {
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  title: { type: Type.STRING },
+                  instructions: { type: Type.STRING },
+                  questions: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        type: { type: Type.STRING },
+                        prompt: { type: Type.STRING },
+                        options: { type: Type.ARRAY, items: { type: Type.STRING } },
+                        correctAnswer: { type: Type.STRING },
+                        explanation: { type: Type.STRING },
+                        difficulty: { type: Type.STRING },
+                        points: { type: Type.NUMBER },
+                        skill: { type: Type.STRING },
+                        unit: { type: Type.STRING },
+                        lesson: { type: Type.STRING },
+                      },
+                      required: ['type', 'prompt', 'correctAnswer', 'difficulty', 'points'],
+                    },
+                  },
+                },
+                required: ['title', 'questions'],
+              },
+            },
+          });
+
+          const qData = safeParseAiJson<{
+            title?: string;
+            instructions?: string;
+            questions?: Array<Record<string, unknown>>;
+          }>(qResp.text, { questions: [] });
+
+          const questions = (qData.questions || []).map((q, idx) => ({
+            id: `q_cur_${Date.now()}_${idx}`,
+            type: String(q.type || 'اختر الإجابة الصحيحة'),
+            prompt: String(q.prompt || ''),
+            options: Array.isArray(q.options) ? q.options.map(String) : [],
+            correctAnswer: String(q.correctAnswer || ''),
+            explanation: String(q.explanation || ''),
+            difficulty: (['easy', 'medium', 'hard'].includes(String(q.difficulty))
+              ? String(q.difficulty)
+              : 'medium') as 'easy' | 'medium' | 'hard',
+            points: Number(q.points) || 2,
+            skill: String(q.skill || 'الفهم والتطبيق'),
+            unit: String(q.unit || primaryEntry.unit),
+            lesson: String(q.lesson || primaryEntry.lesson),
+          }));
+
+          res.json({
+            ok: true,
+            outputType: resolved.outputType,
+            resolvedQuery: resolved,
+            matchedEntries: matchedEntries.map((e) => ({
+              id: e.id,
+              unit: e.unit,
+              lesson: e.lesson,
+              activeVersionNumber: e.activeVersionNumber,
+            })),
+            matchedTemplate: selectedTemplate,
+            title: qData.title || `${resolved.subject} — ${resolved.grade}`,
+            instructions: qData.instructions || '',
+            examQuestions: questions,
+            lineage,
+          });
+          return;
+        }
+
+        if (resolved.outputType === 'mind_map') {
+          const mapPrompt = `أنت مصمم خرائط ذهنية تعليمية للأستاذ "${teacherName}".
+${tplPromptGuide}
+أنشئ خريطة ذهنية شاملة وهرمية معتمدة فقط على الدروس المعتمدة التالية (${resolved.academicYear} — ${resolved.educationSystem} — ${resolved.grade} — ${resolved.subject}):
+${curriculumContextText.slice(0, 26000)}
+
+رتب الخريطة في جذر مركزي وفروع رئيسية ملونة (4 إلى 6 فروع) وتحت كل فرع عقد فرعية ونقاط مركزة واضحة للحفظ والفهم.`;
+
+          const mResp = await generateContentWithSmartFallback(ai, {
+            contents: mapPrompt,
+            config: {
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  title: { type: Type.STRING },
+                  subtitle: { type: Type.STRING },
+                  rootLabel: { type: Type.STRING },
+                  markdownSummary: { type: Type.STRING },
+                  branches: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        title: { type: Type.STRING },
+                        color: { type: Type.STRING },
+                        summary: { type: Type.STRING },
+                        nodes: {
+                          type: Type.ARRAY,
+                          items: {
+                            type: Type.OBJECT,
+                            properties: {
+                              title: { type: Type.STRING },
+                              details: { type: Type.STRING },
+                              children: { type: Type.ARRAY, items: { type: Type.STRING } },
+                            },
+                            required: ['title'],
+                          },
+                        },
+                      },
+                      required: ['title', 'nodes'],
+                    },
+                  },
+                },
+                required: ['title', 'rootLabel', 'branches'],
+              },
+            },
+          });
+
+          const mData = safeParseAiJson<Record<string, unknown>>(mResp.text, {});
+          res.json({
+            ok: true,
+            outputType: 'mind_map',
+            resolvedQuery: resolved,
+            matchedEntries: matchedEntries.map((e) => ({
+              id: e.id,
+              unit: e.unit,
+              lesson: e.lesson,
+              activeVersionNumber: e.activeVersionNumber,
+            })),
+            matchedTemplate: selectedTemplate,
+            mindMap: mData,
+            markdownSummary: String(mData.markdownSummary || ''),
+            lineage,
+          });
+          return;
+        }
+
+        // Infographic / Final Revision / Summary / Cards / Certificate / Report / Announcement / Explanation
+        const themeId = selectedTemplate?.themeId || 'royal_navy_gold';
+        const posterMode =
+          selectedTemplate?.posterMode ||
+          (resolved.outputType === 'final_revision'
+            ? 'final_revision'
+            : resolved.outputType === 'lesson_explanation' || resolved.outputType === 'qa_cards'
+            ? 'lesson_cards'
+            : 'infographic_split');
+        const composedCur = await composeMultiPagePosterBlueprint({
+          ai,
+          generateSmart: generateContentWithSmartFallback,
+          combinedText: curriculumContextText,
+          mode: posterMode,
+          titleInput: `${resolved.subject} — ${resolved.grade}`,
+          subject: resolved.subject,
+          grade: resolved.grade,
+          stage: resolved.stage,
+          term: resolved.term || resolved.academicYear,
+          teacherName,
+          teacherSubtitle: `معلم ${resolved.subject} (${resolved.educationSystem})`,
+          phonePrimary,
+          phoneSecondary,
+          themeId,
+          includeAnswerKey: true,
+          targetPagesRaw: Number(targetPages) || 0,
+          density,
+          fidelityMode,
+          pageSize,
+          includeIllustrations,
+          catalogTemplateId: selectedTemplate?.id,
+          catalogTemplateName: selectedTemplate?.name,
+          extraTemplateGuide: `${tplPromptGuide}\nنوع المخرج المطلوب: ${resolved.outputType} (${resolved.academicYear} — ${resolved.educationSystem}). التزم بالمحتوى المعتمد كاملاً دون حذف.`,
+        });
+
+        res.json({
+          ok: true,
+          outputType: resolved.outputType,
+          resolvedQuery: resolved,
+          matchedEntries: matchedEntries.map((e) => ({
+            id: e.id,
+            unit: e.unit,
+            lesson: e.lesson,
+            activeVersionNumber: e.activeVersionNumber,
+          })),
+          matchedTemplate: selectedTemplate,
+          posterBlueprint: {
+            title: composedCur.title || `${resolved.subject} — ${resolved.grade}`,
+            subject: resolved.subject,
+            grade: resolved.grade,
+            stage: resolved.stage,
+            term: resolved.term || resolved.academicYear,
+            teacherName,
+            teacherSubtitle: `معلم ${resolved.subject} (${resolved.educationSystem})`,
+            phonePrimary,
+            phoneSecondary,
+            themeId,
+            includeAnswerKey: true,
+            pageSize,
+            includeIllustrations,
+            fidelityMode,
+            density,
+            catalogTemplateId: selectedTemplate?.id,
+            catalogTemplateName: selectedTemplate?.name,
+            auditReport: composedCur.auditReport,
+            extractionManifest: composedCur.extractionManifest,
+            pages: composedCur.pages,
+          },
+          markdownSummary: composedCur.markdownSummary || '',
+          extractionManifest: composedCur.extractionManifest,
+          auditReport: composedCur.auditReport,
+          lineage,
+        });
+      } catch (err) {
+        sendAiRouteError(res, err, 'تعذر توليد المخرج المعتمد');
+      }
+    }
+  );
+
+  // ───────────────────────────────────────────────────────────────────────────
+  // Smart Central Library, Master Notebooks, 15-Product Factory & Free-Tier Monitor
+  // ───────────────────────────────────────────────────────────────────────────
+
+  app.get('/api/ai/usage-status', verifyFirebaseBearer, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const token = req.headers.authorization!.slice(7).trim();
+      const allowed = await verifyTeacherViaFirestore(token, req.authUser!, ['library', 'exams', 'settings']);
+      if (!allowed) {
+        res.status(403).json({ error: 'هذا القسم مخصص للمعلم فقط.' });
+        return;
+      }
+      res.json({ ok: true, status: getGeminiQuotaStatus() });
+    } catch (err) {
+      sendAiRouteError(res, err, 'تعذر قراءة حالة الحصة المجانية');
+    }
+  });
+
+  app.post('/api/library/smart-classify-merge', verifyFirebaseBearer, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const token = req.headers.authorization!.slice(7).trim();
+      const allowed = await verifyTeacherViaFirestore(token, req.authUser!, ['library', 'exams']);
+      if (!allowed) {
+        res.status(403).json({ error: 'التحليل الذكي للمكتبة مخصص للمعلم فقط.' });
+        return;
+      }
+      const { rawText = '', titleHint = '', preferences = [], existingEntries = [] } = req.body as {
+        rawText?: string;
+        titleHint?: string;
+        preferences?: ClassificationPreference[];
+        existingEntries?: Array<{
+          id: string;
+          academicYear: string;
+          educationSystem: string;
+          stage: string;
+          grade: string;
+          term: string;
+          subject: string;
+          unit: string;
+          lesson: string;
+          approvedForOutputs: boolean;
+          activeVersionNumber: number;
+        }>;
+      };
+      if (!String(rawText).trim()) {
+        res.status(400).json({ error: 'يرجى إرسال النص المراد تحليله وتصنيفه.' });
+        return;
+      }
+
+      const ai = getGeminiClientOptional();
+      const suggestion = await analyzeContentForSmartLibrary({
+        ai,
+        runWithFallback: async (r) =>
+          ai ? generateContentWithSmartFallback(ai, r) : { text: '{}' },
+        rawText: String(rawText),
+        titleHint: String(titleHint || ''),
+        preferences: Array.isArray(preferences) ? preferences : [],
+        existingEntries: Array.isArray(existingEntries) ? existingEntries : [],
+      });
+      res.json({ ok: true, suggestion, quotaStatus: getGeminiQuotaStatus() });
+    } catch (err) {
+      sendAiRouteError(res, err, 'تعذر تحليل النص وتصنيفه للمكتبة المركزية');
+    }
+  });
+
+  app.post('/api/curriculum/notebook/build', verifyFirebaseBearer, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const token = req.headers.authorization!.slice(7).trim();
+      const allowed = await verifyTeacherViaFirestore(token, req.authUser!, ['library', 'exams']);
+      if (!allowed) {
+        res.status(403).json({ error: 'بناء المذكرة الرئيسية مخصص للمعلم فقط.' });
+        return;
+      }
+      const body = req.body as {
+        curriculumKey: string;
+        title?: string;
+        academicYear: string;
+        educationSystem: string;
+        branch?: string;
+        stage: string;
+        grade: string;
+        term: string;
+        subject: string;
+        entries: CurriculumEntry[];
+        existingNotebook?: CurriculumNotebook | null;
+        designTemplate?: DesignCatalogTemplate | null;
+        libraryItemsCount?: number;
+        forceRebuildAll?: boolean;
+      };
+
+      if (!body.subject || !body.grade || !Array.isArray(body.entries)) {
+        res.status(400).json({ error: 'بيانات المنهج والدروس مطلوبة لبناء المذكرة.' });
+        return;
+      }
+
+      const ai = getGeminiClientOptional();
+      const notebook = await buildLivingMasterNotebookServer({
+        ai,
+        runWithFallback: async (r) =>
+          ai ? generateContentWithSmartFallback(ai, r) : { text: '{}' },
+        curriculumKey: body.curriculumKey,
+        title: body.title,
+        academicYear: body.academicYear || '2026-2027',
+        educationSystem: body.educationSystem || 'عام',
+        branch: body.branch,
+        stage: body.stage || 'المرحلة الإعدادية',
+        grade: body.grade,
+        term: body.term || 'الترم الأول',
+        subject: body.subject,
+        entries: body.entries,
+        existingNotebook: body.existingNotebook,
+        designTemplate: body.designTemplate,
+        libraryItemsCount: body.libraryItemsCount,
+        forceRebuildAll: Boolean(body.forceRebuildAll),
+      });
+      res.json({ ok: true, notebook, quotaStatus: getGeminiQuotaStatus() });
+    } catch (err) {
+      sendAiRouteError(res, err, 'تعذر بناء أو تحديث المذكرة الرئيسية');
+    }
+  });
+
+  app.post('/api/production/generate', verifyFirebaseBearer, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const token = req.headers.authorization!.slice(7).trim();
+      const allowed = await verifyTeacherViaFirestore(token, req.authUser!, ['library', 'exams']);
+      if (!allowed) {
+        res.status(403).json({ error: 'توليد المخرجات التعليمية مخصص للمعلم فقط.' });
+        return;
+      }
+      const body = req.body as {
+        productType: ProductionProductType;
+        title: string;
+        stage: string;
+        grade: string;
+        educationSystem: string;
+        subject: string;
+        unit?: string;
+        lesson?: string;
+        combinedSourceText: string;
+        designTemplate?: DesignCatalogTemplate | null;
+        posterDensity?: PosterDensityMode;
+        posterFidelity?: PosterFidelityMode;
+      };
+
+      if (!body.productType || !String(body.combinedSourceText || '').trim()) {
+        res.status(400).json({ error: 'نوع المخرج والمحتوى المصدري مطلوبان لإتمام الإنتاج.' });
+        return;
+      }
+
+      const ai = getGeminiClientOptional();
+      const result = await generateUnifiedEducationalProduct({
+        ai,
+        runWithFallback: async (r) =>
+          ai ? generateContentWithSmartFallback(ai, r) : { text: '{}' },
+        productType: body.productType,
+        title: body.title || `مخرج ${body.subject}`,
+        stage: body.stage || 'المرحلة الإعدادية',
+        grade: body.grade || 'الصف الثالث الإعدادي',
+        educationSystem: body.educationSystem || 'عام',
+        subject: body.subject || 'المادة',
+        unit: body.unit,
+        lesson: body.lesson,
+        combinedSourceText: String(body.combinedSourceText),
+        designTemplate: body.designTemplate,
+        posterDensity: body.posterDensity,
+        posterFidelity: body.posterFidelity,
+      });
+
+      res.json({ ok: true, ...result, quotaStatus: getGeminiQuotaStatus() });
+    } catch (err) {
+      sendAiRouteError(res, err, 'تعذر توليد المخرج التعليمي المطلوب');
+    }
+  });
+
+  app.post('/api/design-catalog/analyze-image', verifyFirebaseBearer, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const token = req.headers.authorization!.slice(7).trim();
+      const allowed = await verifyTeacherViaFirestore(token, req.authUser!, ['library', 'exams', 'settings']);
+      if (!allowed) {
+        res.status(403).json({ error: 'تحليل قوالب التصميم مخصص للمعلم فقط.' });
+        return;
+      }
+      const { imageDataUrl = '', templateName = '' } = req.body as {
+        imageDataUrl?: string;
+        templateName?: string;
+      };
+      if (typeof imageDataUrl !== 'string' || !/^data:image\/[a-zA-Z0-9+.-]+;base64,/.test(imageDataUrl) || imageDataUrl.length > 600_000) {
+        res.status(400).json({ error: 'يرجى إرسال صورة قالب صالحة بحجم مضغوط.' });
+        return;
+      }
+      const ai = getGeminiClientOptional();
+      const tokens = await analyzeTemplateReferenceImage({
+        ai,
+        runWithFallback: async (r) =>
+          ai ? generateContentWithSmartFallback(ai, r) : { text: '{}' },
+        imageDataUrl,
+        templateName,
+      });
+      res.json({ ok: true, tokens, quotaStatus: getGeminiQuotaStatus() });
+    } catch (err) {
+      sendAiRouteError(res, err, 'تعذر استخراج خصائص التنسيق من صورة القالب');
+    }
+  });
+
+  app.post('/api/production/export-docx', verifyFirebaseBearer, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const token = req.headers.authorization!.slice(7).trim();
+      const allowed = await verifyTeacherViaFirestore(token, req.authUser!, ['library', 'exams']);
+      if (!allowed) {
+        res.status(403).json({ error: 'تصدير ملفات Word مخصص للمعلم فقط.' });
+        return;
+      }
+      const body = req.body as {
+        title: string;
+        subtitle?: string;
+        stage?: string;
+        grade?: string;
+        subject?: string;
+        academicYear?: string;
+        tocItems?: string[];
+        sections: Array<{
+          heading: string;
+          body: string;
+          keyPoints?: string[];
+          tableHeaders?: string[];
+          tableRows?: string[][];
+        }>;
+        identity?: IdentityPrintConfig;
+        primaryHex?: string;
+        accentHex?: string;
+      };
+
+      if (!body.title || !Array.isArray(body.sections)) {
+        res.status(400).json({ error: 'العنوان والأقسام مطلوبة لتصدير ملف Word.' });
+        return;
+      }
+
+      const buffer = await buildCustomProductionDocxBuffer(body);
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+      );
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="mr-ahmed-aboo-${Date.now()}.docx"`
+      );
+      res.send(buffer);
+    } catch (err) {
+      sendAiRouteError(res, err, 'تعذر إنشاء ملف Word القابل للتعديل');
+    }
+  });
+
   const httpServer = http.createServer(app);
 
   // Real-Time Live Classroom Quiz Arena WebSocket (/ws/live-quiz)
@@ -6681,6 +10839,7 @@ ${cleanedMaterials || `موضوعات المقرر الأكاديمية المع
 
   wssLiveQuiz.on('connection', (ws) => {
     let boundUser: VerifiedUser | null = null;
+    let boundToken = '';
     let boundPin: string | null = null;
     let boundStudentId: string | null = null;
     let isRoomHost = false;
@@ -6705,6 +10864,7 @@ ${cleanedMaterials || `موضوعات المقرر الأكاديمية المع
         if (msg.token && !boundUser) {
           const decoded = await adminAuth.verifyIdToken(msg.token);
           const email = (decoded.email || '').toLowerCase();
+          boundToken = msg.token;
           boundUser = {
             uid: decoded.uid,
             email,
@@ -6719,7 +10879,7 @@ ${cleanedMaterials || `موضوعات المقرر الأكاديمية المع
         }
 
         if (msg.type === 'teacher_create_room') {
-          const token = msg.token || '';
+          const token = msg.token || boundToken;
           const allowed = await verifyTeacherViaFirestore(token, boundUser, 'exams');
           if (!allowed) {
             ws.send(JSON.stringify({ type: 'error', message: 'إنشاء مسابقة الحصة مخصص للمعلم فقط.' }));
@@ -6768,7 +10928,29 @@ ${cleanedMaterials || `موضوعات المقرر الأكاديمية المع
             ws.send(JSON.stringify({ type: 'error', message: 'لقد انتهى هذا التحدي بالفعل.' }));
             return;
           }
-          const sid = msg.studentId || boundUser.uid;
+          const token = msg.token || boundToken;
+          const userCtx = await resolveServerUserContext(token, boundUser);
+          if (!userCtx.emailVerified || userCtx.role === 'unlinked' || userCtx.role === 'parent') {
+            ws.send(JSON.stringify({
+              type: 'error',
+              message:
+                userCtx.role === 'parent'
+                  ? 'المسابقة الحية متاحة للطلاب المسجلين فقط وليس لحساب ولي الأمر.'
+                  : 'يجب تأكيد البريد وربط حسابك بالطالب أولاً قبل دخول المسابقة الحية.',
+            }));
+            return;
+          }
+          let sid = String(msg.studentId || '').trim();
+          if (userCtx.role === 'student') {
+            if (!sid) {
+              sid = userCtx.linkedStudentId || boundUser.uid;
+            } else if (!userCtx.linkedStudentIds.includes(sid) && sid !== boundUser.uid) {
+              ws.send(JSON.stringify({ type: 'error', message: 'معرف الطالب لا يطابق حسابك المسجل.' }));
+              return;
+            }
+          } else {
+            sid = sid || boundUser.uid;
+          }
           boundPin = pin;
           boundStudentId = sid;
           const existing = room.participants.get(sid);

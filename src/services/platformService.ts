@@ -8,6 +8,7 @@ import {
   onSnapshot,
   orderBy,
   query,
+  runTransaction,
   setDoc,
   updateDoc,
   where,
@@ -22,7 +23,7 @@ import {
   OperationType,
   OWNER_EMAIL,
 } from '../lib/firebase';
-import { getShareableAppOrigin } from '../lib/clipboard';
+import { getShareableAppOrigin, safeParseJsonResponse } from '../lib/clipboard';
 import { normalizePhoneDigits } from '../lib/whatsapp';
 import {
   enqueuePendingSync,
@@ -43,6 +44,35 @@ import {
   saveIdbSnapshot,
   upsertOfflineSnapshotRecord,
 } from '../lib/offlineSync';
+import type { PublishedPosterDeck } from '../types/poster';
+import type {
+  CurriculumEntry,
+  CurriculumSyncRun,
+  CurriculumVersionSnapshot,
+} from '../types/curriculum';
+import {
+  DEFAULT_AI_WORKFLOW_CONFIG,
+  DEFAULT_IDENTITY_PRINT_CONFIG,
+  type ClassificationPreference,
+  type CurriculumNotebook,
+  type GeneratedContentProduct,
+  type LegacyAuditIssue,
+  type LegacyAuditReport,
+  type NotebookChapter,
+  type NotebookCompletenessReport,
+  type ProductionJob,
+  type UnifiedSearchHit,
+} from '../types/productionCenter';
+import {
+  DEFAULT_DESIGN_CATALOG_TEMPLATES,
+  type DesignCatalogTemplate,
+} from '../types/designCatalog';
+import {
+  buildTemplateWithNewVersion,
+  mergeCatalogWithSeedDefaults,
+  restoreTemplateFromVersion,
+} from './designCatalogEngine';
+import { buildEgyptianStarterPack } from '../data/egyptianCurriculumStarterPack';
 import {
   DEFAULT_DIPLOMA_COHORT,
   DEFAULT_DIPLOMA_DEPARTMENTS,
@@ -129,6 +159,9 @@ import {
   type ExamTemplate,
   type Group,
   type GroupLeaderboardEntry,
+  type HallBookingEntry,
+  type HallBookingSession,
+  type HallSeatCount,
   type HomeworkSubmission,
   type InteractiveActivity,
   type InviteVerificationResult,
@@ -140,8 +173,10 @@ import {
   type MasterySummaryItem,
   type Payment,
   type PaymentTransferRequest,
+  type PinnedLessonFaq,
   type PlatformExpense,
   type PlatformInvite,
+  type StageType,
   type PlatformInviteType,
   type PlatformSettings,
   type PointReward,
@@ -214,6 +249,8 @@ export const DEFAULT_PLATFORM_SETTINGS: PlatformSettings = {
   diplomaUniversities: [...DEFAULT_DIPLOMA_UNIVERSITIES],
   diplomaEligibilityConfig: DEFAULT_DIPLOMA_ELIGIBILITY_CONFIG,
   whatsappTemplates: [...DEFAULT_WHATSAPP_TEMPLATES],
+  aiWorkflowConfig: DEFAULT_AI_WORKFLOW_CONFIG,
+  identityPrintConfig: DEFAULT_IDENTITY_PRINT_CONFIG,
   updatedAt: new Date().toISOString(),
 };
 
@@ -573,6 +610,97 @@ function stripUndefinedFields<T extends object>(data: T): T {
   return cleanUndefinedDeep(data) as T;
 }
 
+const SQL_MIRROR_COLLECTIONS = new Set<string>([
+  'settings',
+  'groups',
+  'students',
+  'attendance',
+  'payments',
+  'expenses',
+  'exams',
+  'questionBank',
+  'libraryItems',
+  'curriculumEntries',
+  'curriculumNotebooks',
+  'generatedProducts',
+  'productionJobs',
+  'classificationPreferences',
+  'designCatalogTemplates',
+  'publishedPosterDecks',
+  'scheduleSlots',
+  'announcements',
+  'evaluations',
+  'videoLessons',
+  'interactiveActivities',
+  'backupSnapshots',
+]);
+
+let cachedSqlMirrorEligibility: { uid: string; allowed: boolean } | null = null;
+
+async function canCurrentUserMirrorToSql(): Promise<boolean> {
+  if (!navigator.onLine) return false;
+  const user = auth.currentUser;
+  if (!user || !user.emailVerified) return false;
+  if ((user.email || '').trim().toLowerCase() === OWNER_EMAIL.toLowerCase()) {
+    return true;
+  }
+  if (cachedSqlMirrorEligibility && cachedSqlMirrorEligibility.uid === user.uid) {
+    return cachedSqlMirrorEligibility.allowed;
+  }
+  try {
+    const headers = await getAuthHeader();
+    const resp = await fetch('/api/auth/verify-scope', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...headers },
+      body: JSON.stringify({ requiredRole: 'teacher' }),
+    });
+    if (!resp.ok) {
+      cachedSqlMirrorEligibility = { uid: user.uid, allowed: false };
+      return false;
+    }
+    const data = (await resp.json()) as { allowed?: boolean };
+    const allowed = Boolean(data.allowed);
+    cachedSqlMirrorEligibility = { uid: user.uid, allowed };
+    return allowed;
+  } catch {
+    return false;
+  }
+}
+
+async function mirrorPlatformWriteToSql(
+  collectionName: string,
+  docId: string,
+  payload: Record<string, unknown>
+): Promise<void> {
+  if (!SQL_MIRROR_COLLECTIONS.has(collectionName)) return;
+  if (!(await canCurrentUserMirrorToSql())) return;
+  try {
+    const headers = await getAuthHeader();
+    await fetch('/api/sql/platform/upsert', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...headers },
+      body: JSON.stringify({ collectionName, docId, payload }),
+    });
+  } catch {
+    // Silent non-blocking SQL mirror
+  }
+}
+
+async function mirrorPlatformDeleteToSql(collectionName: string, docId: string): Promise<void> {
+  if (!SQL_MIRROR_COLLECTIONS.has(collectionName)) return;
+  if (!(await canCurrentUserMirrorToSql())) return;
+  try {
+    const headers = await getAuthHeader();
+    await fetch('/api/sql/platform/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...headers },
+      body: JSON.stringify({ collectionName, docId }),
+    });
+  } catch {
+    // Silent non-blocking SQL mirror
+  }
+}
+
 async function persistDoc(
   collectionName: string,
   docId: string,
@@ -590,6 +718,7 @@ async function persistDoc(
   try {
     await setDoc(doc(db, collectionName, docId), cleanData);
     recordCloudOp('write');
+    void mirrorPlatformWriteToSql(collectionName, docId, cleanData);
     return { synced: true };
   } catch (error) {
     if (error instanceof Error && error.message.toLowerCase().includes('permission')) {
@@ -611,6 +740,7 @@ async function removeDoc(collectionName: string, docId: string, label: string) {
   try {
     await deleteDoc(doc(db, collectionName, docId));
     recordCloudOp('write');
+    void mirrorPlatformDeleteToSql(collectionName, docId);
     return { synced: true };
   } catch (error) {
     if (error instanceof Error && error.message.toLowerCase().includes('permission')) {
@@ -2509,6 +2639,23 @@ export async function updateExamAttemptGrade(
   }
 }
 
+export async function savePaperGradedAttempt(attempt: ExamAttempt) {
+  const res = await persistDoc(
+    'examAttempts',
+    attempt.id,
+    attempt as unknown as Record<string, unknown>,
+    `تصحيح ورقة بالكاميرا: ${attempt.studentName || attempt.studentId}`
+  );
+  await syncStudentPortal(attempt.studentId);
+  await logAudit(
+    'رصد درجة ورقة بالكاميرا',
+    `تم اعتماد درجة ${attempt.totalScore ?? 0}/${attempt.maxScore ?? 0} للطالب ${attempt.studentName || attempt.studentId}`,
+    'examAttempts',
+    attempt.id
+  );
+  return res;
+}
+
 export async function saveRemedialAssignment(assignment: RemedialAssignment) {
   const res = await persistDoc(
     'remedialAssignments',
@@ -2875,7 +3022,25 @@ export async function saveAnnouncement(ann: Announcement) {
 }
 
 export async function deleteAnnouncementById(id: string) {
-  return removeDoc('announcements', id, 'حذف إعلان');
+  let title = 'إعلان دراسي';
+  try {
+    const snap = await getDoc(doc(db, 'announcements', id));
+    if (snap.exists()) {
+      const payload = snap.data() as Record<string, unknown>;
+      title = String(payload.title || title);
+      await snapshotToRecycleBin({
+        entityType: 'announcement',
+        entityId: id,
+        title,
+        subtitle: String(payload.category || 'إعلان المنصة'),
+        sourceCollection: 'announcements',
+        payload,
+      });
+    }
+  } catch {
+    // ignore recycle snapshot warning
+  }
+  return removeDoc('announcements', id, `حذف إعلان: ${title}`);
 }
 
 async function syncAssistantDiplomaMemberRecord(
@@ -3095,7 +3260,15 @@ export async function saveHomeworkSubmission(sub: HomeworkSubmission) {
 
 export async function reviewHomeworkSubmission(
   sub: HomeworkSubmission,
-  patch: { score: number; maxScore: number; teacherFeedback: string; aiFeedback?: string }
+  patch: {
+    score: number;
+    maxScore: number;
+    teacherFeedback: string;
+    aiFeedback?: string;
+    aiRecognizedText?: string;
+    aiStrengths?: string[];
+    aiImprovements?: string[];
+  }
 ) {
   const reviewed: HomeworkSubmission = {
     ...sub,
@@ -3103,7 +3276,7 @@ export async function reviewHomeworkSubmission(
     status: 'reviewed',
     reviewedAt: new Date().toISOString(),
   };
-  await setDoc(doc(db, 'homeworkSubmissions', sub.id), reviewed);
+  await setDoc(doc(db, 'homeworkSubmissions', sub.id), stripUndefinedFields(reviewed));
   if (patch.maxScore > 0 && patch.score >= patch.maxScore) {
     await grantExcellencePoints({
       studentId: sub.studentId,
@@ -3143,6 +3316,11 @@ export async function updateJoinRequestStatus(req: JoinRequest, status: 'approve
   await logAudit('مراجعة طلب انضمام', `${status === 'approved' ? 'قبول' : 'رفض'} طلب انضمام ${req.studentName}`, 'joinRequests', req.id);
 }
 
+export function getStudentReferralCode(student: Pick<Student, 'id' | 'studentCode'>): string {
+  const base = (student.studentCode || student.id.slice(-6) || 'STD').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+  return base.startsWith('REF-') ? base : `REF-${base}`;
+}
+
 export async function approveJoinRequestAutomatically(params: {
   req: JoinRequest;
   matchedGroupIds: string[];
@@ -3153,10 +3331,14 @@ export async function approveJoinRequestAutomatically(params: {
   directCodeUrl: string;
   directPortalUrl: string;
   mergedWithExisting: boolean;
+  referralRewardedStudentName?: string;
 }> {
   const { req, matchedGroupIds, monthlyFee } = params;
   const reqSubjects = req.subjects && req.subjects.length > 0 ? req.subjects : [req.subject];
   const nowIso = new Date().toISOString();
+  const baseNotes =
+    req.notes || (req.diplomaDepartmentName ? `شعبة: ${req.diplomaDepartmentName}` : 'تم القبول من طلبات الانضمام');
+  const referralTag = req.referredByCode?.trim() ? ` · كود دعوة: ${req.referredByCode.trim().toUpperCase()}` : '';
   const newStu: Student = {
     id: makeId('stu'),
     fullName: req.studentName,
@@ -3170,7 +3352,7 @@ export async function approveJoinRequestAutomatically(params: {
     groupIds: matchedGroupIds,
     monthlyFee,
     enrolledAt: nowIso.slice(0, 10),
-    notes: req.notes || (req.diplomaDepartmentName ? `شعبة: ${req.diplomaDepartmentName}` : 'تم القبول من طلبات الانضمام'),
+    notes: `${baseNotes}${referralTag}`.trim(),
     isArchived: false,
     createdAt: nowIso,
   };
@@ -3215,6 +3397,37 @@ export async function approveJoinRequestAutomatically(params: {
 
   const linkInfo = await ensureStudentDirectInviteLink(saved.student);
 
+  // Award +25 referral points to referring student if valid referral code provided
+  let referralRewardedStudentName: string | undefined;
+  const cleanRef = req.referredByCode?.trim().toUpperCase();
+  if (cleanRef && navigator.onLine && !saved.mergedWithExisting) {
+    try {
+      const allStusSnap = await getDocs(collection(db, 'students'));
+      const referrerDoc = allStusSnap.docs
+        .map((d) => d.data() as Student)
+        .find(
+          (st) =>
+            !st.isArchived &&
+            st.id !== saved.student.id &&
+            (getStudentReferralCode(st) === cleanRef ||
+              (st.studentCode || '').trim().toUpperCase() === cleanRef)
+        );
+      if (referrerDoc) {
+        await grantExcellencePoints({
+          studentId: referrerDoc.id,
+          studentName: referrerDoc.fullName,
+          points: 25,
+          reason: 'custom',
+          reasonLabel: `مكافأة دعوة صديق: ${saved.student.fullName}`,
+          sourceId: `ref_${saved.student.id}`,
+        });
+        referralRewardedStudentName = referrerDoc.fullName;
+      }
+    } catch (err) {
+      console.warn('Referral reward warning:', err);
+    }
+  }
+
   // Auto-link requester's Firebase UID immediately if signed in & not yet linked,
   // while keeping the CODE_ONLY invite hash unclaimed for one-step code login on any device.
   if (req.uid && navigator.onLine) {
@@ -3242,6 +3455,7 @@ export async function approveJoinRequestAutomatically(params: {
     directCodeUrl: linkInfo.codeUrl,
     directPortalUrl: linkInfo.url,
     mergedWithExisting: Boolean(saved.mergedWithExisting),
+    referralRewardedStudentName,
   };
 }
 
@@ -3864,6 +4078,128 @@ export async function answerStudentQuestion(q: StudentQuestion, teacherAnswer: s
 
 export async function markStudentQuestionConverted(qId: string) {
   await updateDoc(doc(db, 'studentQuestions', qId), { convertedToBank: true }).catch(() => {});
+}
+
+// ---------- Pinned Lesson FAQs (Student Q&A Classmate Sharing) ----------
+export async function savePinnedLessonFaqsToSettings(faqs: PinnedLessonFaq[]) {
+  const now = new Date().toISOString();
+  await updateDoc(doc(db, 'settings', 'platform'), {
+    pinnedLessonFaqs: faqs,
+    updatedAt: now,
+  });
+}
+
+// ---------- Hall Sessions & Seat Reservations (QR Tickets) ----------
+export async function saveHallSessionsToSettings(sessions: HallBookingSession[]) {
+  const now = new Date().toISOString();
+  await updateDoc(doc(db, 'settings', 'platform'), {
+    hallSessions: sessions,
+    updatedAt: now,
+  });
+  await logAudit('تحديث قاعات الحجز', `تحديث قائمة القاعات (${sessions.length} قاعة)`, 'settings', 'platform');
+}
+
+export async function reserveHallSeat(params: {
+  session: HallBookingSession;
+  student: { id: string; fullName: string; grade: string };
+  studentUid: string;
+}): Promise<HallBookingEntry> {
+  const { session, student, studentUid } = params;
+  const bookingId = `${session.id}__${student.id}`.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const bookingRef = doc(db, 'hallBookings', bookingId);
+  const countRef = doc(db, 'hallSeatCounts', session.id);
+  const now = new Date().toISOString();
+
+  const created = await runTransaction(db, async (tx) => {
+    const existingBookingSnap = await tx.get(bookingRef);
+    if (existingBookingSnap.exists()) {
+      const existingData = existingBookingSnap.data() as HallBookingEntry;
+      if (existingData.status !== 'cancelled') {
+        return existingData;
+      }
+    }
+
+    const countSnap = await tx.get(countRef);
+    const currentCount = countSnap.exists()
+      ? Number((countSnap.data() as HallSeatCount).bookedCount) || 0
+      : 0;
+    if (currentCount >= session.maxSeats) {
+      throw new Error('اكتمل عدد المقاعد المتاحة في هذه القاعة.');
+    }
+
+    const nextCount = currentCount + 1;
+    const ticketSuffix = Math.random().toString(36).slice(2, 6).toUpperCase();
+    const ticketCode = `HALL-${session.id.slice(-4).toUpperCase()}-${nextCount}-${ticketSuffix}`;
+    const entry: HallBookingEntry = {
+      id: bookingId,
+      sessionId: session.id,
+      sessionTitle: session.title,
+      hallName: session.hallName,
+      sessionDate: session.sessionDate,
+      startTime: session.startTime,
+      studentId: student.id,
+      studentName: student.fullName,
+      studentUid,
+      grade: student.grade,
+      seatNumber: nextCount,
+      ticketCode,
+      status: 'reserved',
+      createdAt: now,
+    };
+
+    tx.set(countRef, {
+      sessionId: session.id,
+      bookedCount: nextCount,
+      updatedAt: now,
+    } satisfies HallSeatCount);
+    tx.set(bookingRef, stripUndefinedFields(entry));
+    return entry;
+  });
+
+  return created;
+}
+
+export async function checkInHallBooking(
+  booking: HallBookingEntry,
+  studentGroupId?: string
+): Promise<void> {
+  const now = new Date().toISOString();
+  await updateDoc(doc(db, 'hallBookings', booking.id), {
+    status: 'checked_in',
+    checkedInAt: now,
+  });
+  if (studentGroupId) {
+    const attId = `hall_att_${booking.sessionId}_${booking.studentId}`;
+    await setDoc(doc(db, 'attendanceRecords', attId), {
+      id: attId,
+      studentId: booking.studentId,
+      studentName: booking.studentName,
+      groupId: studentGroupId,
+      date: booking.sessionDate,
+      lessonTitle: `حجز قاعة: ${booking.sessionTitle}`,
+      status: 'present',
+      earlyArrival: true,
+      notes: `دخول عبر تذكرة QR رقم ${booking.ticketCode} (مقعد #${booking.seatNumber})`,
+      createdAt: now,
+    });
+  }
+  await logAudit('تسجيل دخول قاعة بالـ QR', `تحضير ${booking.studentName} — مقعد #${booking.seatNumber}`, 'hallBookings', booking.id);
+}
+
+export async function cancelHallBooking(booking: HallBookingEntry): Promise<void> {
+  const now = new Date().toISOString();
+  await updateDoc(doc(db, 'hallBookings', booking.id), { status: 'cancelled' });
+  const countRef = doc(db, 'hallSeatCounts', booking.sessionId);
+  await runTransaction(db, async (tx) => {
+    const snap = await tx.get(countRef);
+    if (!snap.exists()) return;
+    const prev = Number((snap.data() as HallSeatCount).bookedCount) || 0;
+    tx.set(countRef, {
+      sessionId: booking.sessionId,
+      bookedCount: Math.max(0, prev - 1),
+      updatedAt: now,
+    });
+  }).catch(() => {});
 }
 
 // ---------- Live Quiz Sessions & Winners ----------
@@ -7529,13 +7865,13 @@ export async function generateStudentSelfExamWithAi(payload: {
     headers: { 'Content-Type': 'application/json', ...headers },
     body: JSON.stringify(payload),
   });
-  const data = (await resp.json()) as {
+  const data = await safeParseJsonResponse<{
     error?: string;
     questions?: DiplomaExam['questions'];
     richQuestions?: DiplomaBankQuestion[];
     examOrigin?: 'student_self';
     isPrivate?: boolean;
-  };
+  }>(resp);
   if (!resp.ok) {
     throw new Error(data.error || 'تعذر توليد الامتحان التدريبي الخاص.');
   }
@@ -7567,14 +7903,14 @@ export async function evaluateDiplomaEssayWithAi(payload: {
     headers: { 'Content-Type': 'application/json', ...headers },
     body: JSON.stringify(payload),
   });
-  const data = (await resp.json()) as {
+  const data = await safeParseJsonResponse<{
     error?: string;
     suggestedScore?: number;
     maxMarks?: number;
     feedback?: string;
     isAdvisory?: true;
     advisoryNote?: string;
-  };
+  }>(resp);
   if (!resp.ok) {
     throw new Error(data.error || 'تعذر تقييم الإجابة استرشادياً.');
   }
@@ -7867,14 +8203,14 @@ export async function fetchDiplomaFocusPoints(payload: {
     headers: { 'Content-Type': 'application/json', ...headers },
     body: JSON.stringify(payload),
   });
-  const data = (await resp.json()) as {
+  const data = await safeParseJsonResponse<{
     error?: string;
     summary?: string;
     focusPoints?: DiplomaFocusPoint[];
     preDiplomaEssentials?: string[];
     comparisons?: DiplomaComparisonItem[];
     citations?: Array<{ title: string; uri: string }>;
-  };
+  }>(resp);
   if (!resp.ok) {
     throw new Error(data.error || 'تعذر استخراج نقط التركيز.');
   }
@@ -7894,6 +8230,9 @@ export async function extractDiplomaSourceTextFromFile(file: File): Promise<{
   fileName?: string;
   fileMime?: string;
 }> {
+  if (file.size > 50 * 1024 * 1024) {
+    throw new Error('حجم الملف يتجاوز الحد المسموح (50 ميجابايت). يرجى ضغط الملف والمحاولة مرة أخرى.');
+  }
   const formData = new FormData();
   formData.append('file', file);
   const headers = await getAuthHeader();
@@ -7902,14 +8241,24 @@ export async function extractDiplomaSourceTextFromFile(file: File): Promise<{
     headers,
     body: formData,
   });
-  const data = (await resp.json()) as {
+  const rawBody = await resp.text();
+  let data: {
     extractedText?: string;
     extractionMethod?: string;
     warning?: string;
     error?: string;
     fileName?: string;
     fileMime?: string;
-  };
+  } = {};
+  try {
+    data = JSON.parse(rawBody) as typeof data;
+  } catch {
+    data = {
+      error: !resp.ok
+        ? `تعذر قراءة استجابة الخادم للملف (HTTP ${resp.status}).`
+        : undefined,
+    };
+  }
   if (!resp.ok) {
     throw new Error(data.error || 'تعذر قراءة الملف واستخراج النص.');
   }
@@ -7979,11 +8328,11 @@ export async function generateDiplomaMcqExam(payload: {
     headers: { 'Content-Type': 'application/json', ...headers },
     body: JSON.stringify(payload),
   });
-  const data = (await resp.json()) as {
+  const data = await safeParseJsonResponse<{
     error?: string;
     questions?: DiplomaExam['questions'];
     includesMistakesCount?: number;
-  };
+  }>(resp);
   if (!resp.ok) {
     throw new Error(data.error || 'تعذر توليد امتحان البابل شيت.');
   }
@@ -8004,7 +8353,7 @@ export async function parseDiplomaExamTextWithAi(payload: {
     headers: { 'Content-Type': 'application/json', ...headers },
     body: JSON.stringify(payload),
   });
-  const data = (await resp.json()) as { error?: string; questions?: DiplomaExam['questions'] };
+  const data = await safeParseJsonResponse<{ error?: string; questions?: DiplomaExam['questions'] }>(resp);
   if (!resp.ok) {
     throw new Error(data.error || 'تعذر تحويل نص الأسئلة.');
   }
@@ -8034,9 +8383,20 @@ export async function generateDiplomaLessonPrepWithAi(payload: {
     headers: { 'Content-Type': 'application/json', ...headers },
     body: JSON.stringify(payload),
   });
-  const data = await resp.json();
+  const data = await safeParseJsonResponse<{
+    error?: string;
+    cognitiveObjectives: string[];
+    skillObjectives: string[];
+    affectiveObjectives: string[];
+    warmUp: string;
+    teachingStrategies: string[];
+    teachingAids: string[];
+    mainContentSteps: string;
+    evaluationQuestions: string;
+    homework: string;
+  }>(resp);
   if (!resp.ok) {
-    throw new Error((data as { error?: string }).error || 'تعذر توليد تحضير الدرس.');
+    throw new Error(data.error || 'تعذر توليد تحضير الدرس.');
   }
   return data;
 }
@@ -8061,11 +8421,11 @@ export async function lookupDiplomaTheoristWithAi(payload: {
     headers: { 'Content-Type': 'application/json', ...headers },
     body: JSON.stringify(payload),
   });
-  const data = await resp.json();
+  const data = await safeParseJsonResponse<DiplomaTheoristCard & { error?: string }>(resp);
   if (!resp.ok) {
-    throw new Error((data as { error?: string }).error || 'تعذر جلب بطاقة العالم التربوي.');
+    throw new Error(data.error || 'تعذر جلب بطاقة العالم التربوي.');
   }
-  return data as DiplomaTheoristCard;
+  return data;
 }
 
 export async function generateDiplomaStudyPlanWithAi(payload: {
@@ -8082,7 +8442,7 @@ export async function generateDiplomaStudyPlanWithAi(payload: {
     headers: { 'Content-Type': 'application/json', ...headers },
     body: JSON.stringify(payload),
   });
-  const data = (await resp.json()) as { error?: string; studyPlanItems?: DiplomaStudyPlanItem[] };
+  const data = await safeParseJsonResponse<{ error?: string; studyPlanItems?: DiplomaStudyPlanItem[] }>(resp);
   if (!resp.ok) {
     throw new Error(data.error || 'تعذر توليد جدول المذاكرة.');
   }
@@ -8104,7 +8464,7 @@ export async function reinforceDiplomaMistakeWithAi(mistake: DiplomaMistake): Pr
       explanation: mistake.explanation,
     }),
   });
-  const data = (await resp.json()) as { error?: string; reinforcementNote?: string };
+  const data = await safeParseJsonResponse<{ error?: string; reinforcementNote?: string }>(resp);
   if (!resp.ok) {
     throw new Error(data.error || 'تعذر توليد ملاحظة التثبيت.');
   }
@@ -8175,7 +8535,7 @@ export async function ingestCurriculumWithAi(payload: {
     headers: { 'Content-Type': 'application/json', ...headers },
     body: JSON.stringify(payload),
   });
-  const data = (await resp.json()) as import('../types').CurriculumIngestionResult & { error?: string };
+  const data = await safeParseJsonResponse<import('../types').CurriculumIngestionResult & { error?: string }>(resp);
   if (!resp.ok) {
     throw new Error(data.error || 'تعذر تصنيف المحتوى بالذكاء الاصطناعي.');
   }
@@ -8609,12 +8969,23 @@ export async function saveVerifiedCertificate(cert: VerifiedCertificate): Promis
 export async function fetchVerifiedCertificate(certCode: string): Promise<VerifiedCertificate | null> {
   const cleanCode = certCode.trim().replace(/[^a-zA-Z0-9_-]/g, '_');
   if (!cleanCode) return null;
-  try {
-    const snap = await getDoc(doc(db, 'verifiedCertificates', cleanCode));
-    return snap.exists() ? (snap.data() as VerifiedCertificate) : null;
-  } catch {
-    return null;
+  const candidates = Array.from(
+    new Set([
+      cleanCode,
+      cleanCode.startsWith('CERT_') ? cleanCode.slice(5) : `CERT_${cleanCode}`,
+    ].filter(Boolean))
+  );
+  for (const candidate of candidates) {
+    try {
+      const snap = await getDoc(doc(db, 'verifiedCertificates', candidate));
+      if (snap.exists()) {
+        return snap.data() as VerifiedCertificate;
+      }
+    } catch {
+      // continue to next candidate
+    }
   }
+  return null;
 }
 
 // ---------- Cross-Section Content Cloning ----------
@@ -9333,6 +9704,41 @@ export async function acknowledgeSecurityAlert(alertId: string): Promise<void> {
   recordCloudOp('write');
 }
 
+type FirestoreAllowedDeletedType =
+  | 'student'
+  | 'group'
+  | 'exam'
+  | 'libraryItem'
+  | 'diplomaMember'
+  | 'diplomaSource'
+  | 'diplomaTask';
+
+function mapToFirestoreDeletedType(entityType: DeletedRecordEntityType): FirestoreAllowedDeletedType {
+  switch (entityType) {
+    case 'student':
+      return 'student';
+    case 'group':
+      return 'group';
+    case 'exam':
+      return 'exam';
+    case 'diploma_member':
+      return 'diplomaMember';
+    case 'diploma_source':
+      return 'diplomaSource';
+    case 'diploma_task':
+      return 'diplomaTask';
+    case 'library_item':
+    case 'libraryItem':
+    case 'curriculum_entry':
+    case 'curriculum_notebook':
+    case 'generated_product':
+    case 'poster_deck':
+    case 'announcement':
+    default:
+      return 'libraryItem';
+  }
+}
+
 export async function snapshotToRecycleBin(params: {
   entityType: DeletedRecordEntityType;
   entityId: string;
@@ -9340,6 +9746,8 @@ export async function snapshotToRecycleBin(params: {
   subtitle?: string;
   sourceCollection: string;
   payload: Record<string, unknown>;
+  isCascadeBundle?: boolean;
+  linkedRecordsCount?: number;
 }): Promise<DeletedRecordEntry | null> {
   const user = auth.currentUser;
   if (!user) return null;
@@ -9347,45 +9755,119 @@ export async function snapshotToRecycleBin(params: {
   const now = new Date(nowMs).toISOString();
   const expiresAt = new Date(nowMs + 30 * 24 * 60 * 60 * 1000).toISOString();
   const cleanedPayload = stripUndefinedFields({ ...params.payload });
-  // Keep fileDataUrl trimmed if abnormally large so snapshot stays comfortably under Firestore 1MB doc limit
-  if (typeof cleanedPayload.fileDataUrl === 'string' && cleanedPayload.fileDataUrl.length > 400000) {
+  if (typeof cleanedPayload.fileDataUrl === 'string' && cleanedPayload.fileDataUrl.length > 350000) {
     cleanedPayload.fileDataUrl = '';
   }
-  const rawJson = JSON.stringify(cleanedPayload);
+  let rawJson = JSON.stringify(cleanedPayload);
+  if (rawJson.length > 700000 && Array.isArray(cleanedPayload.linkedSnapshots)) {
+    cleanedPayload.linkedSnapshots = (cleanedPayload.linkedSnapshots as Array<unknown>).slice(0, 60);
+    rawJson = JSON.stringify(cleanedPayload);
+  }
   if (rawJson.length > 740000) {
     return null;
   }
+
+  const entryId = makeId('del');
+  const cleanTitle = (params.title || params.entityId).trim().slice(0, 220);
+  const deletedByName = (user.displayName || user.email || 'مسؤول المنصة').trim().slice(0, 150);
+
+  // Strictly match firestore.rules isValidDeletedRecord allowed keys & types
+  const firestoreDoc = {
+    id: entryId,
+    entityType: mapToFirestoreDeletedType(params.entityType),
+    entityId: params.entityId.slice(0, 128),
+    title: cleanTitle,
+    deletedByUid: user.uid,
+    deletedByName,
+    deletedAt: now,
+    payload: stripUndefinedFields({
+      entityTypeOriginal: params.entityType,
+      sourceCollection: params.sourceCollection,
+      subtitle: params.subtitle?.trim() ? params.subtitle.trim().slice(0, 220) : '',
+      expiresAt,
+      payloadJson: rawJson,
+      isCascadeBundle: Boolean(params.isCascadeBundle),
+      linkedRecordsCount: Number(params.linkedRecordsCount) || 0,
+    }),
+  };
+
   const entry: DeletedRecordEntry = stripUndefinedFields({
-    id: makeId('del'),
+    id: entryId,
     entityType: params.entityType,
     entityId: params.entityId,
-    title: (params.title || params.entityId).trim().slice(0, 220),
+    title: cleanTitle,
     subtitle: params.subtitle?.trim() ? params.subtitle.trim().slice(0, 220) : undefined,
     sourceCollection: params.sourceCollection,
     payloadJson: rawJson,
     deletedByUid: user.uid,
-    deletedByName: (user.displayName || user.email || 'مسؤول المنصة').trim().slice(0, 150),
+    deletedByName,
     deletedAt: now,
     expiresAt,
+    isCascadeBundle: Boolean(params.isCascadeBundle),
+    linkedRecordsCount: Number(params.linkedRecordsCount) || 0,
   });
+
   try {
-    await persistDoc('deletedRecords', entry.id, entry as unknown as Record<string, unknown>, `سلة المحذوفات: ${entry.title}`);
+    await persistDoc('deletedRecords', entryId, firestoreDoc, `سلة المحذوفات: ${entry.title}`);
     return entry;
   } catch {
     return null;
   }
 }
 
+function normalizeDeletedRecordDoc(raw: Record<string, unknown>): DeletedRecordEntry {
+  const inner = (raw.payload && typeof raw.payload === 'object'
+    ? (raw.payload as Record<string, unknown>)
+    : null);
+  const origType = (inner?.entityTypeOriginal || raw.entityType || 'library_item') as DeletedRecordEntityType;
+  const sourceCol = String(
+    inner?.sourceCollection ||
+      raw.sourceCollection ||
+      (origType === 'student'
+        ? 'students'
+        : origType === 'group'
+        ? 'groups'
+        : origType === 'exam'
+        ? 'exams'
+        : 'libraryItems')
+  );
+  const payloadJson =
+    typeof raw.payloadJson === 'string'
+      ? raw.payloadJson
+      : typeof inner?.payloadJson === 'string'
+      ? inner.payloadJson
+      : JSON.stringify(inner || {});
+
+  return {
+    id: String(raw.id || ''),
+    entityType: origType,
+    entityId: String(raw.entityId || ''),
+    title: String(raw.title || raw.entityId || ''),
+    subtitle: typeof inner?.subtitle === 'string' && inner.subtitle ? inner.subtitle : (raw.subtitle as string | undefined),
+    sourceCollection: sourceCol,
+    payloadJson,
+    deletedByUid: String(raw.deletedByUid || ''),
+    deletedByName: String(raw.deletedByName || 'مسؤول المنصة'),
+    deletedAt: String(raw.deletedAt || ''),
+    expiresAt: typeof inner?.expiresAt === 'string' ? inner.expiresAt : (raw.expiresAt as string | undefined),
+    restoredAt: typeof raw.restoredAt === 'string' ? raw.restoredAt : undefined,
+    isCascadeBundle: Boolean(inner?.isCascadeBundle),
+    linkedRecordsCount: Number(inner?.linkedRecordsCount) || 0,
+  };
+}
+
 export async function loadDeletedRecordsAsOwner(): Promise<DeletedRecordEntry[]> {
   assertOwnerAccess('استعراض سلة المحذوفات السحابية');
   if (!navigator.onLine) {
     const cached = await loadIdbSnapshot<DeletedRecordEntry[]>('deletedRecords');
-    return Array.isArray(cached?.data) ? cached.data : [];
+    return Array.isArray(cached?.data)
+      ? cached.data.map((r) => normalizeDeletedRecordDoc(r as unknown as Record<string, unknown>))
+      : [];
   }
   const snap = await getDocs(collection(db, 'deletedRecords'));
   recordCloudOp('read');
   const list = snap.docs
-    .map((d) => d.data() as DeletedRecordEntry)
+    .map((d) => normalizeDeletedRecordDoc(d.data() as Record<string, unknown>))
     .sort((a, b) => (b.deletedAt || '').localeCompare(a.deletedAt || ''));
   void saveIdbSnapshot('deletedRecords', list);
   return list;
@@ -9393,13 +9875,55 @@ export async function loadDeletedRecordsAsOwner(): Promise<DeletedRecordEntry[]>
 
 export async function restoreDeletedRecordAsOwner(
   record: DeletedRecordEntry
-): Promise<{ collection: string; id: string }> {
+): Promise<{ collection: string; id: string; restoredLinkedCount: number }> {
   assertOwnerAccess('استعادة سجل من سلة المحذوفات');
   const parsed = JSON.parse(record.payloadJson) as Record<string, unknown>;
+  const now = new Date().toISOString();
+  let restoredLinkedCount = 0;
+
+  if (parsed && typeof parsed === 'object' && parsed.__cascadeBundle === true && parsed.primary) {
+    const primaryData: Record<string, unknown> = stripUndefinedFields({
+      ...(parsed.primary as Record<string, unknown>),
+      updatedAt: now,
+    });
+    const docId = String(primaryData['id'] || primaryData['uid'] || record.entityId);
+    await persistDoc(
+      record.sourceCollection,
+      docId,
+      primaryData,
+      `استعادة من المحذوفات: ${record.title}`
+    );
+    const linkedList = Array.isArray(parsed.linkedSnapshots)
+      ? (parsed.linkedSnapshots as Array<{ collection: string; id: string; data: Record<string, unknown> }>)
+      : [];
+    for (const linked of linkedList) {
+      if (!linked?.collection || !linked?.id || !linked?.data) continue;
+      try {
+        await persistDoc(
+          linked.collection,
+          linked.id,
+          stripUndefinedFields(linked.data),
+          `استعادة سجل مرتبط (${linked.collection})`
+        );
+        restoredLinkedCount += 1;
+      } catch {
+        // best effort for optional child records
+      }
+    }
+    await removeDoc('deletedRecords', record.id, `إزالة من سلة المحذوفات: ${record.title}`);
+    await logAudit(
+      'استعادة حزمة من سلة المحذوفات',
+      `تمت استعادة "${record.title}" مع ${restoredLinkedCount} سجل مرتبط`,
+      record.sourceCollection,
+      docId
+    );
+    return { collection: record.sourceCollection, id: docId, restoredLinkedCount };
+  }
+
   const docId = String(parsed.id || parsed.uid || record.entityId);
   const restoredPayload = stripUndefinedFields({
     ...parsed,
-    updatedAt: new Date().toISOString(),
+    updatedAt: now,
   });
   await persistDoc(
     record.sourceCollection,
@@ -9421,12 +9945,318 @@ export async function restoreDeletedRecordAsOwner(
     details: `أعيد السجل إلى (${record.sourceCollection}) بواسطة المالك.`,
     targetId: docId,
   }).catch(() => {});
-  return { collection: record.sourceCollection, id: docId };
+  return { collection: record.sourceCollection, id: docId, restoredLinkedCount: 0 };
 }
 
 export async function permanentlyDeleteTrashRecordAsOwner(recordId: string, title: string): Promise<void> {
   assertOwnerAccess('مسح نهائي من سلة المحذوفات');
   await removeDoc('deletedRecords', recordId, `مسح نهائي: ${title}`);
+}
+
+export async function permanentlyDeleteTrashRecordsBatchAsOwner(
+  records: Array<{ id: string; title: string }>
+): Promise<number> {
+  assertOwnerAccess('مسح جماعي نهائي من سلة المحذوفات');
+  let count = 0;
+  for (const r of records) {
+    await removeDoc('deletedRecords', r.id, `مسح نهائي: ${r.title}`);
+    count += 1;
+  }
+  await logAudit(
+    'تفريغ سجل المحذوفات',
+    `تم المسح النهائي لعدد ${count} سجل من سلة المحذوفات السحابية`,
+    'deletedRecords'
+  ).catch(() => {});
+  return count;
+}
+
+export type RootPurgeEntityType =
+  | 'student'
+  | 'group'
+  | 'exam'
+  | 'library_item'
+  | 'curriculum_entry'
+  | 'curriculum_notebook'
+  | 'generated_product'
+  | 'announcement'
+  | 'diploma_member';
+
+export interface RootDependencyPreview {
+  entityType: RootPurgeEntityType;
+  entityId: string;
+  sourceCollection: string;
+  breakdown: Array<{ collection: string; label: string; count: number }>;
+  totalLinkedDocs: number;
+  unlinksNeeded: number;
+}
+
+const COLLECTION_ARABIC_LABELS: Record<string, string> = {
+  studentPortals: 'بوابة الطالب السحابية',
+  studentAchievements: 'إنجازات وشهادات الطالب',
+  attendanceRecords: 'سجلات الحضور والغياب',
+  evaluations: 'سجلات التقييمات',
+  payments: 'المدفوعات والإيصالات المالية',
+  paymentTransferRequests: 'طلبات التحويل الإلكتروني',
+  remedialAssignments: 'الخطط والواجبات العلاجية',
+  examAttempts: 'محاولات ودرجات الامتحانات',
+  homeworkSubmissions: 'تسليمات الواجبات المصورة',
+  pointRewards: 'نقاط التميز والمكافآت',
+  portalInvites: 'دعوات وأكواد الدخول',
+  userLinks: 'ربط الحسابات الشخصية',
+  scheduleSlots: 'حصص الجدول الأسبوعي',
+  groupLeaderboards: 'ترتيب الصدارة للمجموعة',
+  examAnswerKeys: 'نماذج الإجابة السرية',
+  diplomaAttempts: 'محاولات اختبارات الدبلومة',
+  diplomaJoinRequests: 'طلبات الالتحاق بالدبلومة',
+};
+
+function getPrimaryCollectionForRootType(entityType: RootPurgeEntityType): string {
+  switch (entityType) {
+    case 'student':
+      return 'students';
+    case 'group':
+      return 'groups';
+    case 'exam':
+      return 'exams';
+    case 'library_item':
+      return 'libraryItems';
+    case 'curriculum_entry':
+      return 'curriculumEntries';
+    case 'curriculum_notebook':
+      return 'curriculumNotebooks';
+    case 'generated_product':
+      return 'generatedProducts';
+    case 'announcement':
+      return 'announcements';
+    case 'diploma_member':
+      return 'diplomaMembers';
+  }
+}
+
+async function collectRootLinkedDocs(
+  entityType: RootPurgeEntityType,
+  entityId: string
+): Promise<{
+  sourceCollection: string;
+  primaryData: Record<string, unknown> | null;
+  linkedDocs: Array<{ collection: string; id: string; ref: ReturnType<typeof doc>; data: Record<string, unknown> }>;
+  studentGroupUnlinks: Array<{ studentId: string; nextGroupIds: string[] }>;
+}> {
+  const sourceCollection = getPrimaryCollectionForRootType(entityType);
+  let primaryData: Record<string, unknown> | null = null;
+  const linkedDocs: Array<{ collection: string; id: string; ref: ReturnType<typeof doc>; data: Record<string, unknown> }> = [];
+  const studentGroupUnlinks: Array<{ studentId: string; nextGroupIds: string[] }> = [];
+
+  if (!navigator.onLine) {
+    return { sourceCollection, primaryData, linkedDocs, studentGroupUnlinks };
+  }
+
+  try {
+    const primarySnap = await getDoc(doc(db, sourceCollection, entityId));
+    if (primarySnap.exists()) {
+      primaryData = primarySnap.data() as Record<string, unknown>;
+    }
+  } catch {
+    // ignore missing doc
+  }
+
+  const queryAndPush = async (col: string, field: string, value: string) => {
+    try {
+      const snap = await getDocs(query(collection(db, col), where(field, '==', value)));
+      snap.docs.forEach((d) => {
+        linkedDocs.push({
+          collection: col,
+          id: d.id,
+          ref: d.ref,
+          data: d.data() as Record<string, unknown>,
+        });
+      });
+    } catch {
+      // ignore unavailable collection or rule mismatch
+    }
+  };
+
+  const tryDirectDoc = async (col: string, id: string) => {
+    try {
+      const ref = doc(db, col, id);
+      const snap = await getDoc(ref);
+      if (snap.exists()) {
+        linkedDocs.push({
+          collection: col,
+          id: snap.id,
+          ref,
+          data: snap.data() as Record<string, unknown>,
+        });
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  if (entityType === 'student') {
+    await Promise.all([
+      tryDirectDoc('studentPortals', entityId),
+      tryDirectDoc('studentAchievements', entityId),
+      queryAndPush('attendanceRecords', 'studentId', entityId),
+      queryAndPush('evaluations', 'studentId', entityId),
+      queryAndPush('payments', 'studentId', entityId),
+      queryAndPush('paymentTransferRequests', 'studentId', entityId),
+      queryAndPush('remedialAssignments', 'studentId', entityId),
+      queryAndPush('examAttempts', 'studentId', entityId),
+      queryAndPush('homeworkSubmissions', 'studentId', entityId),
+      queryAndPush('pointRewards', 'studentId', entityId),
+      queryAndPush('portalInvites', 'studentId', entityId),
+      queryAndPush('userLinks', 'studentId', entityId),
+    ]);
+  } else if (entityType === 'group') {
+    await Promise.all([
+      tryDirectDoc('groupLeaderboards', entityId),
+      queryAndPush('scheduleSlots', 'groupId', entityId),
+      queryAndPush('attendanceRecords', 'groupId', entityId),
+      queryAndPush('pointRewards', 'groupId', entityId),
+    ]);
+    try {
+      const stuSnap = await getDocs(collection(db, 'students'));
+      stuSnap.docs.forEach((d) => {
+        const stu = d.data() as Student;
+        if (Array.isArray(stu.groupIds) && stu.groupIds.includes(entityId)) {
+          studentGroupUnlinks.push({
+            studentId: stu.id,
+            nextGroupIds: stu.groupIds.filter((gid) => gid !== entityId),
+          });
+        }
+      });
+    } catch {
+      // ignore
+    }
+  } else if (entityType === 'exam') {
+    await Promise.all([
+      tryDirectDoc('examAnswerKeys', entityId),
+      queryAndPush('examAttempts', 'examId', entityId),
+      queryAndPush('remedialAssignments', 'sourceExamId', entityId),
+    ]);
+  } else if (entityType === 'diploma_member') {
+    await Promise.all([
+      queryAndPush('diplomaAttempts', 'memberUid', entityId),
+      queryAndPush('diplomaJoinRequests', 'uid', entityId),
+    ]);
+  }
+
+  return { sourceCollection, primaryData, linkedDocs, studentGroupUnlinks };
+}
+
+export async function previewRootDependenciesAsOwner(
+  entityType: RootPurgeEntityType,
+  entityId: string
+): Promise<RootDependencyPreview> {
+  assertOwnerAccess('فحص الارتباطات الجذرية قبل الحذف');
+  const { sourceCollection, linkedDocs, studentGroupUnlinks } = await collectRootLinkedDocs(
+    entityType,
+    entityId
+  );
+  const countsMap = new Map<string, number>();
+  for (const item of linkedDocs) {
+    countsMap.set(item.collection, (countsMap.get(item.collection) || 0) + 1);
+  }
+  const breakdown = Array.from(countsMap.entries()).map(([col, count]) => ({
+    collection: col,
+    label: COLLECTION_ARABIC_LABELS[col] || col,
+    count,
+  }));
+  return {
+    entityType,
+    entityId,
+    sourceCollection,
+    breakdown,
+    totalLinkedDocs: linkedDocs.length,
+    unlinksNeeded: studentGroupUnlinks.length,
+  };
+}
+
+export async function purgeEntityFromRootsAsOwner(params: {
+  entityType: RootPurgeEntityType;
+  entityId: string;
+  title: string;
+  subtitle?: string;
+  keepUnifiedBackup: boolean;
+}): Promise<{ deletedCount: number; unlinkedStudentsCount: number; backedUpToTrash: boolean }> {
+  assertOwnerAccess('الحذف والإزالة من الجذور');
+  const { sourceCollection, primaryData, linkedDocs, studentGroupUnlinks } =
+    await collectRootLinkedDocs(params.entityType, params.entityId);
+
+  let backedUpToTrash = false;
+  if (params.keepUnifiedBackup) {
+    const bundlePayload: Record<string, unknown> = {
+      __cascadeBundle: true,
+      primary: primaryData || { id: params.entityId, title: params.title },
+      linkedSnapshots: linkedDocs.slice(0, 120).map((d) => ({
+        collection: d.collection,
+        id: d.id,
+        data: d.data,
+      })),
+    };
+    const saved = await snapshotToRecycleBin({
+      entityType: params.entityType,
+      entityId: params.entityId,
+      title: params.title,
+      subtitle: params.subtitle,
+      sourceCollection,
+      payload: bundlePayload,
+      isCascadeBundle: linkedDocs.length > 0,
+      linkedRecordsCount: linkedDocs.length,
+    });
+    backedUpToTrash = Boolean(saved);
+  }
+
+  // Delete primary + all linked child documents in safe chunks
+  const allRefs = [doc(db, sourceCollection, params.entityId), ...linkedDocs.map((d) => d.ref)];
+  if (navigator.onLine) {
+    for (let i = 0; i < allRefs.length; i += 400) {
+      const chunk = allRefs.slice(i, i + 400);
+      const batch = writeBatch(db);
+      chunk.forEach((r) => batch.delete(r));
+      await batch.commit();
+      recordCloudOp('write');
+    }
+    for (const unlink of studentGroupUnlinks) {
+      try {
+        await updateDoc(doc(db, 'students', unlink.studentId), {
+          groupIds: unlink.nextGroupIds,
+          updatedAt: new Date().toISOString(),
+        });
+      } catch {
+        // ignore individual unlink warning
+      }
+    }
+  } else {
+    enqueuePendingSync({
+      collection: sourceCollection,
+      docId: params.entityId,
+      action: 'delete',
+      label: `إزالة جذرية: ${params.title}`,
+    });
+  }
+
+  await removeOfflineSnapshotRecord(sourceCollection, params.entityId);
+  await logAudit(
+    'حذف وإزالة من الجذور',
+    `تمت إزالة "${params.title}" (${sourceCollection}) مع ${linkedDocs.length} سجل مرتبط${backedUpToTrash ? ' مع نسخة في السلة الموحدة' : ' نهائياً دون نسخة'}`,
+    sourceCollection,
+    params.entityId
+  ).catch(() => {});
+  await logSecurityAlert({
+    category: 'bulk_delete',
+    severity: params.keepUnifiedBackup ? 'medium' : 'high',
+    title: `حذف جذري: ${params.title}`,
+    details: `أزيل السجل (${sourceCollection}) و${linkedDocs.length} سجل تابع بواسطة المالك.`,
+    targetId: params.entityId,
+  }).catch(() => {});
+
+  return {
+    deletedCount: 1 + linkedDocs.length,
+    unlinkedStudentsCount: studentGroupUnlinks.length,
+    backedUpToTrash,
+  };
 }
 
 export async function registerCurrentDeviceSession(params: {
@@ -9651,6 +10481,29 @@ export async function createAndVerifyBackupSnapshot(params: {
   if (navigator.onLine) {
     await setDoc(doc(db, 'backupSnapshots', meta.id), meta).catch(() => {});
     recordCloudOp('write');
+    try {
+      const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+      const sqlCols: Record<string, Array<Record<string, unknown>>> = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        if (SQL_MIRROR_COLLECTIONS.has(k) && Array.isArray(v)) {
+          sqlCols[k] = v.filter((row): row is Record<string, unknown> => Boolean(row && typeof row === 'object'));
+        }
+      }
+      if (Object.keys(sqlCols).length > 0) {
+        const headers = await getAuthHeader();
+        void fetch('/api/sql/platform/sync-batch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...headers },
+          body: JSON.stringify({
+            collections: sqlCols,
+            saveSnapshot: true,
+            snapshotLabel: `نسخة ${params.trigger === 'auto' ? 'تلقائية' : 'يدوية'} (${scope})`,
+          }),
+        }).catch(() => {});
+      }
+    } catch {
+      // Non-blocking SQL backup mirror
+    }
   }
 
   if (!check.valid) {
@@ -9664,6 +10517,42 @@ export async function createAndVerifyBackupSnapshot(params: {
   }
 
   return { rawJson, meta };
+}
+
+export async function syncAllCollectionsToSqlDatabase(): Promise<{
+  totalUpserted: number;
+  snapshotId: number | null;
+}> {
+  assertOwnerAccess('مزامنة بيانات المنصة مع قاعدة PostgreSQL');
+  const rawJson = await exportFullBackupJson('all');
+  const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+  const sqlCols: Record<string, Array<Record<string, unknown>>> = {};
+  for (const [k, v] of Object.entries(parsed)) {
+    if (SQL_MIRROR_COLLECTIONS.has(k) && Array.isArray(v)) {
+      sqlCols[k] = v.filter((row): row is Record<string, unknown> => Boolean(row && typeof row === 'object'));
+    }
+  }
+  const headers = await getAuthHeader();
+  const resp = await fetch('/api/sql/platform/sync-batch', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify({
+      collections: sqlCols,
+      saveSnapshot: true,
+      snapshotLabel: 'مزامنة شاملة يدوية إلى PostgreSQL',
+    }),
+  });
+  const data = await safeParseJsonResponse<{
+    ok?: boolean;
+    totalUpserted?: number;
+    snapshotId?: number | null;
+    error?: string;
+  }>(resp);
+  if (!resp.ok) throw new Error(data.error || 'تعذر مزامنة البيانات مع قاعدة SQL.');
+  return {
+    totalUpserted: data.totalUpserted || 0,
+    snapshotId: data.snapshotId ?? null,
+  };
 }
 
 export async function runAutoBackupIfDue(
@@ -9802,8 +10691,1809 @@ export async function fetchWhatsappDispatchLogs(limitCount = 40): Promise<Whatsa
   }
 }
 
+export async function savePublishedPosterDeck(deck: PublishedPosterDeck): Promise<PublishedPosterDeck> {
+  const user = auth.currentUser;
+  const now = new Date().toISOString();
+  const cleanDeck = JSON.parse(
+    JSON.stringify({
+      ...deck,
+      id: deck.id || makeId('poster'),
+      pageCount: deck.blueprint?.pages?.length || deck.pageCount || 1,
+      createdByUid: deck.createdByUid || user?.uid || undefined,
+      createdByName: deck.createdByName || user?.displayName || deck.blueprint?.teacherName || undefined,
+      createdAt: deck.createdAt || now,
+      updatedAt: now,
+    })
+  ) as PublishedPosterDeck;
+  await setDoc(doc(db, 'publishedPosters', cleanDeck.id), cleanDeck);
+  await logAudit(
+    'نشر بوستر مصوّر',
+    `تم نشر "${cleanDeck.title}" (${cleanDeck.pageCount} صفحة) للطلاب/الدبلومة`,
+    'publishedPosters',
+    cleanDeck.id
+  ).catch(() => {});
+  return cleanDeck;
+}
 
+export async function fetchPublishedPosterDecks(
+  scope: 'all' | 'students' | 'diploma' = 'all'
+): Promise<PublishedPosterDeck[]> {
+  if (!navigator.onLine) return [];
+  try {
+    const colRef = collection(db, 'publishedPosters');
+    const qRef =
+      scope === 'students'
+        ? query(colRef, where('sharedWithStudents', '==', true))
+        : scope === 'diploma'
+        ? query(colRef, where('sharedWithDiploma', '==', true))
+        : colRef;
+    const snap = await getDocs(qRef);
+    return snap.docs
+      .map((d) => d.data() as PublishedPosterDeck)
+      .sort((a, b) => (b.updatedAt || b.createdAt || '').localeCompare(a.updatedAt || a.createdAt || ''));
+  } catch {
+    return [];
+  }
+}
 
+export async function deletePublishedPosterDeck(posterId: string, title: string): Promise<void> {
+  await removeDoc('publishedPosters', posterId, `حذف بوستر: ${title}`);
+  await logAudit('حذف بوستر مصوّر', `تم حذف "${title}" من البوسترات المنشورة`, 'publishedPosters', posterId).catch(() => {});
+}
+
+export type ServerAuthRole =
+  | 'owner'
+  | 'teacher'
+  | 'diploma_member'
+  | 'student'
+  | 'parent'
+  | 'unlinked';
+
+export interface ServerAuthSession {
+  authenticated: boolean;
+  serverTimeMs: number;
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+  isOwner: boolean;
+  role: ServerAuthRole;
+  active: boolean;
+  teacherPermissions: TeacherPermission[];
+  allowDiplomaAccess: boolean;
+  scopedStages: string[];
+  scopedDivisionIds: string[];
+  scopedSubjects: string[];
+  linkedStudentId: string | null;
+  linkedStudentIds: string[];
+  diplomaRole: string | null;
+  diplomaAdminPermissions: DiplomaAdminPermission[];
+  departmentId?: string;
+  assignedDepartmentIds: string[];
+  assignedCourseIds: string[];
+}
+
+export async function verifyServerAuthSession(): Promise<
+  | { ok: true; session: ServerAuthSession }
+  | { ok: false; networkError: boolean; status?: number }
+> {
+  try {
+    let authHeader = await getAuthHeader();
+    if (!authHeader.Authorization) {
+      return { ok: false, networkError: false, status: 401 };
+    }
+    let resp = await fetch('/api/auth/session', {
+      method: 'GET',
+      headers: { ...authHeader },
+      cache: 'no-store',
+    });
+    if (resp.status === 401 && auth.currentUser) {
+      try {
+        const freshToken = await auth.currentUser.getIdToken(true);
+        if (freshToken) {
+          authHeader = { Authorization: `Bearer ${freshToken}` };
+          resp = await fetch('/api/auth/session', {
+            method: 'GET',
+            headers: { ...authHeader },
+            cache: 'no-store',
+          });
+        }
+      } catch {
+        // keep original 401 response
+      }
+    }
+    if (!resp.ok) {
+      return {
+        ok: false,
+        networkError: resp.status >= 500,
+        status: resp.status,
+      };
+    }
+    const session = (await resp.json()) as ServerAuthSession;
+    return { ok: true, session };
+  } catch {
+    return { ok: false, networkError: true };
+  }
+}
+
+// ============================================================
+// مركز المناهج الدراسية الذكي (Curriculum Hub)
+// ============================================================
+
+export async function saveCurriculumEntry(entry: CurriculumEntry): Promise<CurriculumEntry> {
+  const user = auth.currentUser;
+  const now = new Date().toISOString();
+  const clean: CurriculumEntry = stripUndefinedFields({
+    ...entry,
+    id: entry.id || makeId('cur'),
+    objectives: Array.isArray(entry.objectives) ? entry.objectives : [],
+    keyConcepts: Array.isArray(entry.keyConcepts) ? entry.keyConcepts : [],
+    sources: Array.isArray(entry.sources) ? entry.sources.slice(0, 30) : [],
+    versions: Array.isArray(entry.versions) ? entry.versions.slice(-30) : [],
+    activeVersionNumber: Number(entry.activeVersionNumber) || 1,
+    createdByUid: entry.createdByUid || user?.uid,
+    createdAt: entry.createdAt || now,
+    updatedAt: now,
+  });
+  await persistDoc(
+    'curriculumEntries',
+    clean.id,
+    clean as unknown as Record<string, unknown>,
+    `منهج: ${clean.lesson} (${clean.grade})`
+  );
+  await logAudit(
+    'حفظ درس بالمنهج',
+    `تم حفظ "${clean.lesson}" (${clean.academicYear} — ${clean.educationSystem} — ${clean.grade})`,
+    'curriculumEntries',
+    clean.id
+  ).catch(() => {});
+  return clean;
+}
+
+export async function saveMultipleCurriculumEntries(
+  entries: CurriculumEntry[]
+): Promise<CurriculumEntry[]> {
+  const saved: CurriculumEntry[] = [];
+  for (const entry of entries) {
+    const res = await saveCurriculumEntry(entry);
+    saved.push(res);
+  }
+  return saved;
+}
+
+export async function approveCurriculumEntry(
+  entry: CurriculumEntry,
+  reviewNotes?: string
+): Promise<CurriculumEntry> {
+  const user = auth.currentUser;
+  const now = new Date().toISOString();
+  const draft = entry.pendingDraft;
+
+  const snapshotBefore: CurriculumVersionSnapshot = {
+    versionNumber: entry.activeVersionNumber || 1,
+    academicYear: entry.academicYear,
+    educationSystem: entry.educationSystem,
+    branch: entry.branch,
+    stage: entry.stage,
+    grade: entry.grade,
+    term: entry.term,
+    subject: entry.subject,
+    unit: entry.unit,
+    lesson: entry.lesson,
+    summary: entry.summary || '',
+    objectives: entry.objectives || [],
+    keyConcepts: entry.keyConcepts || [],
+    extractedText: entry.extractedText || '',
+    sourcesCount: (entry.sources || []).length,
+    diffSummary: entry.diffReport?.summary,
+    createdAt: entry.updatedAt || now,
+    createdByUid: user?.uid,
+    createdByName: user?.displayName || user?.email || 'المعلم',
+    isApprovedSnapshot: entry.approvedForOutputs,
+  };
+
+  const hasExistingContent = Boolean((entry.extractedText || entry.summary || '').trim());
+  const nextVersionNumber =
+    draft && hasExistingContent ? (entry.activeVersionNumber || 1) + 1 : entry.activeVersionNumber || 1;
+  const nextVersions =
+    draft && hasExistingContent
+      ? [...(entry.versions || []), snapshotBefore].slice(-30)
+      : [...(entry.versions || [])];
+
+  const approvedSummary = draft ? draft.summary : entry.summary;
+  const approvedObjectives = draft ? draft.objectives : entry.objectives;
+  const approvedConcepts = draft ? draft.keyConcepts : entry.keyConcepts;
+  const approvedText = draft ? draft.extractedText : entry.extractedText;
+  const approvedSources = draft ? draft.sources : entry.sources;
+
+  const approvedSnapshot: CurriculumVersionSnapshot = {
+    versionNumber: nextVersionNumber,
+    academicYear: entry.academicYear,
+    educationSystem: entry.educationSystem,
+    branch: entry.branch,
+    stage: entry.stage,
+    grade: entry.grade,
+    term: entry.term,
+    subject: entry.subject,
+    unit: entry.unit,
+    lesson: entry.lesson,
+    summary: approvedSummary || '',
+    objectives: approvedObjectives || [],
+    keyConcepts: approvedConcepts || [],
+    extractedText: approvedText || '',
+    sourcesCount: (approvedSources || []).length,
+    diffSummary: draft ? 'تم اعتماد التحديث المكتشف وتفعيله للمخرجات' : 'اعتماد المنهج للمخرجات',
+    createdAt: now,
+    createdByUid: user?.uid,
+    createdByName: user?.displayName || user?.email || 'المعلم',
+    isApprovedSnapshot: true,
+  };
+
+  const mergedVersions = [
+    ...nextVersions.filter((v) => v.versionNumber !== nextVersionNumber),
+    approvedSnapshot,
+  ].slice(-30);
+
+  const updated: CurriculumEntry = stripUndefinedFields({
+    ...entry,
+    summary: approvedSummary,
+    objectives: approvedObjectives,
+    keyConcepts: approvedConcepts,
+    extractedText: approvedText,
+    sources: approvedSources,
+    pendingDraft: undefined,
+    diffReport: undefined,
+    status: 'معتمد',
+    approvalStatus: 'approved',
+    approvedForOutputs: true,
+    activeVersionNumber: nextVersionNumber,
+    versions: mergedVersions,
+    reviewNotes: reviewNotes ?? entry.reviewNotes,
+    missingReason: undefined,
+    approvedAt: now,
+    approvedByUid: user?.uid,
+    approvedByName: user?.displayName || user?.email || 'المعلم',
+    updatedAt: now,
+  });
+
+  await persistDoc(
+    'curriculumEntries',
+    updated.id,
+    updated as unknown as Record<string, unknown>,
+    `اعتماد منهج: ${updated.lesson}`
+  );
+  await syncCurriculumEntryToLibrary(updated).catch(() => {});
+  await logAudit(
+    'اعتماد منهج دراسي',
+    `تم اعتماد "${updated.lesson}" (${updated.academicYear} — ${updated.educationSystem}) إصدار v${nextVersionNumber}`,
+    'curriculumEntries',
+    updated.id
+  ).catch(() => {});
+  return updated;
+}
+
+export async function restoreCurriculumVersion(
+  entry: CurriculumEntry,
+  versionNumber: number
+): Promise<CurriculumEntry> {
+  const target = (entry.versions || []).find((v) => v.versionNumber === versionNumber);
+  if (!target) {
+    throw new Error(`الإصدار رقم ${versionNumber} غير موجود في سجل هذا الدرس.`);
+  }
+  const user = auth.currentUser;
+  const now = new Date().toISOString();
+  const nextVer = (entry.activeVersionNumber || 1) + 1;
+
+  const restoredSnapshot: CurriculumVersionSnapshot = {
+    ...target,
+    versionNumber: nextVer,
+    diffSummary: `استعادة من الإصدار v${versionNumber}`,
+    createdAt: now,
+    createdByUid: user?.uid,
+    createdByName: user?.displayName || user?.email || 'المعلم',
+    isApprovedSnapshot: true,
+  };
+
+  const updated: CurriculumEntry = stripUndefinedFields({
+    ...entry,
+    unit: target.unit,
+    lesson: target.lesson,
+    summary: target.summary,
+    objectives: target.objectives,
+    keyConcepts: target.keyConcepts,
+    extractedText: target.extractedText,
+    pendingDraft: undefined,
+    diffReport: undefined,
+    status: 'معتمد',
+    approvalStatus: 'approved',
+    approvedForOutputs: true,
+    activeVersionNumber: nextVer,
+    versions: [...(entry.versions || []), restoredSnapshot].slice(-30),
+    approvedAt: now,
+    approvedByUid: user?.uid,
+    approvedByName: user?.displayName || user?.email || 'المعلم',
+    updatedAt: now,
+  });
+
+  await persistDoc(
+    'curriculumEntries',
+    updated.id,
+    updated as unknown as Record<string, unknown>,
+    `استعادة إصدار منهج: ${updated.lesson}`
+  );
+  await logAudit(
+    'استعادة إصدار منهج',
+    `تمت استعادة الإصدار v${versionNumber} للدرس "${updated.lesson}" كإصدار v${nextVer}`,
+    'curriculumEntries',
+    updated.id
+  ).catch(() => {});
+  return updated;
+}
+
+export async function deleteCurriculumEntryById(entryId: string, title: string): Promise<void> {
+  try {
+    const snap = await getDoc(doc(db, 'curriculumEntries', entryId));
+    const payload = snap.exists() ? (snap.data() as Record<string, unknown>) : { id: entryId, lesson: title };
+    await snapshotToRecycleBin({
+      entityType: 'curriculum_entry',
+      entityId: entryId,
+      title,
+      subtitle: `${String(payload.grade || '')} — ${String(payload.subject || 'منهج')}`.trim(),
+      sourceCollection: 'curriculumEntries',
+      payload,
+    });
+  } catch {
+    // ignore recycle snapshot warning
+  }
+  await removeDoc('curriculumEntries', entryId, `حذف درس منهج: ${title}`);
+  await logAudit('حذف درس من مركز المناهج', `تم حذف "${title}"`, 'curriculumEntries', entryId).catch(
+    () => {}
+  );
+}
+
+export async function saveCurriculumSyncRun(run: CurriculumSyncRun): Promise<CurriculumSyncRun> {
+  const user = auth.currentUser;
+  const clean: CurriculumSyncRun = stripUndefinedFields({
+    ...run,
+    id: run.id || makeId('syncrun'),
+    createdByUid: run.createdByUid || user?.uid,
+    createdAt: run.createdAt || new Date().toISOString(),
+  });
+  await persistDoc(
+    'curriculumSyncRuns',
+    clean.id,
+    clean as unknown as Record<string, unknown>,
+    `سجل تحديث مناهج: ${clean.educationSystem}`
+  );
+  return clean;
+}
+
+// ============================================================
+// الكتالوج الذكي للتصميم والإنفوجرافيك (Design Catalog)
+// ============================================================
+
+export async function ensureDesignCatalogSeeded(
+  existing: DesignCatalogTemplate[]
+): Promise<DesignCatalogTemplate[]> {
+  const merged = mergeCatalogWithSeedDefaults(existing);
+  const existingIds = new Set(existing.map((t) => t.id));
+  const missingSeeds = merged.filter((t) => !existingIds.has(t.id));
+  if (missingSeeds.length > 0 && auth.currentUser && navigator.onLine) {
+    for (const seed of missingSeeds) {
+      await setDoc(doc(db, 'designCatalog', seed.id), stripUndefinedFields(seed)).catch(() => {});
+    }
+  }
+  await saveIdbSnapshot(
+    'designCatalog',
+    merged as unknown as Record<string, unknown>[]
+  ).catch(() => {});
+  return merged;
+}
+
+export async function saveDesignCatalogTemplate(
+  tpl: DesignCatalogTemplate,
+  existingCatalog: DesignCatalogTemplate[],
+  options?: { changeSummary?: string; isNew?: boolean }
+): Promise<DesignCatalogTemplate[]> {
+  const user = auth.currentUser;
+  const now = new Date().toISOString();
+
+  const existingItem = existingCatalog.find((t) => t.id === tpl.id);
+  const prepared: DesignCatalogTemplate =
+    existingItem && !options?.isNew
+      ? buildTemplateWithNewVersion(existingItem, tpl, {
+          summary: options?.changeSummary || 'تحديث إعدادات القالب',
+          createdByUid: user?.uid,
+        })
+      : stripUndefinedFields({
+          ...tpl,
+          id: tpl.id || makeId('cat'),
+          createdByUid: tpl.createdByUid || user?.uid,
+          createdAt: tpl.createdAt || now,
+          updatedAt: now,
+          versionNumber: tpl.versionNumber || 1,
+          versionHistory:
+            tpl.versionHistory && tpl.versionHistory.length > 0
+              ? tpl.versionHistory
+              : [
+                  {
+                    versionNumber: 1,
+                    name: tpl.name,
+                    outputType: tpl.outputType,
+                    engineTarget: tpl.engineTarget,
+                    posterMode: tpl.posterMode,
+                    themeId: tpl.themeId,
+                    paperDesign: tpl.paperDesign,
+                    promptInstructions: tpl.promptInstructions,
+                    visualRules: tpl.visualRules,
+                    summary: 'إنشاء القالب لأول مرة',
+                    createdAt: now,
+                    createdByUid: user?.uid,
+                  },
+                ],
+        });
+
+  const nextCatalog: DesignCatalogTemplate[] = [];
+  for (const item of existingCatalog) {
+    if (item.id === prepared.id) continue;
+    if (prepared.isDefaultForType && item.outputType === prepared.outputType && item.isDefaultForType) {
+      const demoted: DesignCatalogTemplate = { ...item, isDefaultForType: false, updatedAt: now };
+      await persistDoc(
+        'designCatalog',
+        demoted.id,
+        demoted as unknown as Record<string, unknown>,
+        `تحديث افتراضي الكتالوج: ${demoted.name}`
+      );
+      nextCatalog.push(demoted);
+    } else {
+      nextCatalog.push(item);
+    }
+  }
+
+  await persistDoc(
+    'designCatalog',
+    prepared.id,
+    prepared as unknown as Record<string, unknown>,
+    `حفظ قالب تصميم: ${prepared.name}`
+  );
+  nextCatalog.unshift(prepared);
+
+  await logAudit(
+    'حفظ قالب في كتالوج التصميم',
+    `تم حفظ القالب "${prepared.name}" (${prepared.outputType}) إصدار v${prepared.versionNumber}`,
+    'designCatalog',
+    prepared.id
+  ).catch(() => {});
+
+  return nextCatalog;
+}
+
+export async function duplicateDesignCatalogTemplate(
+  source: DesignCatalogTemplate,
+  existingCatalog: DesignCatalogTemplate[]
+): Promise<DesignCatalogTemplate[]> {
+  const now = new Date().toISOString();
+  const copy: DesignCatalogTemplate = stripUndefinedFields({
+    ...source,
+    id: makeId('cat'),
+    name: `${source.name} (نسخة مخصصة)`,
+    isDefaultForType: false,
+    isSystemPreset: false,
+    versionNumber: 1,
+    versionHistory: [
+      {
+        versionNumber: 1,
+        name: `${source.name} (نسخة مخصصة)`,
+        outputType: source.outputType,
+        engineTarget: source.engineTarget,
+        posterMode: source.posterMode,
+        themeId: source.themeId,
+        paperDesign: source.paperDesign,
+        promptInstructions: source.promptInstructions,
+        visualRules: source.visualRules,
+        summary: `نسخة مكررة من "${source.name}"`,
+        createdAt: now,
+      },
+    ],
+    createdAt: now,
+    updatedAt: now,
+  });
+  return saveDesignCatalogTemplate(copy, existingCatalog, { isNew: true });
+}
+
+export async function restoreDesignCatalogTemplateVersion(
+  tpl: DesignCatalogTemplate,
+  versionNumber: number,
+  existingCatalog: DesignCatalogTemplate[]
+): Promise<DesignCatalogTemplate[]> {
+  const restored = restoreTemplateFromVersion(tpl, versionNumber, auth.currentUser?.uid);
+  await persistDoc(
+    'designCatalog',
+    restored.id,
+    restored as unknown as Record<string, unknown>,
+    `استعادة إصدار قالب: ${restored.name}`
+  );
+  return existingCatalog.map((item) => (item.id === restored.id ? restored : item));
+}
+
+export async function deleteDesignCatalogTemplateById(
+  templateId: string,
+  name: string
+): Promise<void> {
+  assertOwnerAccess('حذف قالب من كتالوج التصميم');
+  await removeDoc('designCatalog', templateId, `حذف قالب: ${name}`);
+  await logAudit('حذف قالب تصميم', `تم حذف القالب "${name}" من الكتالوج`, 'designCatalog', templateId).catch(
+    () => {}
+  );
+}
+
+export const DESIGN_CATALOG_SEED_COUNT = DEFAULT_DESIGN_CATALOG_TEMPLATES.length;
+
+// ============================================================
+// مزامنة المنهج مع المكتبة + التعبئة الافتتاحية المضمونة مرة واحدة
+// ============================================================
+
+const STARTER_LIBS_LOCAL_FLAG = 'mr_aboo_starter_libs_v1';
+const STARTER_LIBS_SENTINEL_ID = 'starter_libraries_seeded_v1';
+
+function sanitizeSyncId(raw: string): string {
+  return raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+}
+
+export async function syncCurriculumEntryToLibrary(
+  entry: CurriculumEntry
+): Promise<LibraryItem> {
+  const safeId = sanitizeSyncId(`lib_sync_${entry.id}`);
+  const conceptsLine =
+    entry.keyConcepts && entry.keyConcepts.length > 0
+      ? `أهم المفاهيم: ${entry.keyConcepts.join(' · ')}`
+      : '';
+  const desc = [entry.summary, conceptsLine].filter(Boolean).join('\n').slice(0, 1200);
+  const fullBody = [
+    entry.summary ? `ملخص الدرس:\n${entry.summary}` : '',
+    entry.objectives && entry.objectives.length > 0
+      ? `الأهداف التعليمية:\n${entry.objectives.map((o, i) => `${i + 1}. ${o}`).join('\n')}`
+      : '',
+    entry.extractedText || '',
+  ]
+    .filter(Boolean)
+    .join('\n\n')
+    .slice(0, 240000);
+
+  const synced: LibraryItem = stripUndefinedFields({
+    id: safeId,
+    title: `${entry.lesson} — ${entry.subject}`,
+    stage: (entry.stage || 'المرحلة الإعدادية') as StageType,
+    grade: entry.grade,
+    system: entry.educationSystem || 'التعليم العام',
+    subject: entry.subject,
+    unit: entry.unit,
+    lesson: entry.lesson,
+    contentType: 'ملخص',
+    folder: `مناهج ${entry.educationSystem || 'التعليم العام'}`,
+    description: desc,
+    extractedText: fullBody || entry.summary || entry.lesson,
+    sharedWithStudents: true,
+    targetGroupIds: [],
+    academicYear: entry.academicYear,
+    curriculumId: entry.id,
+    curriculumVersionId: entry.activeVersionNumber || 1,
+    curriculumSourceIds: (entry.sources || []).map((s) => s.id),
+    createdAt: entry.createdAt || new Date().toISOString(),
+  });
+
+  await persistDoc(
+    'libraryItems',
+    synced.id,
+    synced as unknown as Record<string, unknown>,
+    `مزامنة درس بالمكتبة: ${synced.title}`
+  );
+  return synced;
+}
+
+export async function populateStarterLibrariesExplicitly(params: {
+  existingCurriculum: CurriculumEntry[];
+  existingLibrary: LibraryItem[];
+  teacherName?: string;
+}): Promise<{
+  curriculumEntries: CurriculumEntry[];
+  libraryItems: LibraryItem[];
+  addedCount: number;
+}> {
+  const pack = buildEgyptianStarterPack(params.teacherName || 'MR. Ahmed Aboo');
+  const existingCurIds = new Set(params.existingCurriculum.map((c) => c.id));
+  const existingLibIds = new Set(params.existingLibrary.map((l) => l.id));
+
+  const missingCur = pack.curriculumEntries.filter((c) => !existingCurIds.has(c.id));
+  const missingLib = pack.libraryItems.filter((l) => !existingLibIds.has(l.id));
+
+  if (auth.currentUser && navigator.onLine) {
+    await Promise.all([
+      ...missingCur.map((c) =>
+        persistDoc(
+          'curriculumEntries',
+          c.id,
+          stripUndefinedFields(c) as unknown as Record<string, unknown>,
+          `تهيئة منهج: ${c.lesson}`
+        ).catch(() => {})
+      ),
+      ...missingLib.map((l) =>
+        persistDoc(
+          'libraryItems',
+          l.id,
+          stripUndefinedFields(l) as unknown as Record<string, unknown>,
+          `تهيئة مكتبة: ${l.title}`
+        ).catch(() => {})
+      ),
+    ]);
+  }
+
+  const nextCur = [...missingCur, ...params.existingCurriculum];
+  const nextLib = [...missingLib, ...params.existingLibrary];
+
+  await Promise.all([
+    saveIdbSnapshot('curriculumEntries', nextCur as unknown as Record<string, unknown>[]).catch(() => {}),
+    saveIdbSnapshot('libraryItems', nextLib as unknown as Record<string, unknown>[]).catch(() => {}),
+  ]);
+
+  try {
+    localStorage.setItem(STARTER_LIBS_LOCAL_FLAG, 'done');
+  } catch {
+    // ignore storage errors
+  }
+
+  return {
+    curriculumEntries: nextCur,
+    libraryItems: nextLib,
+    addedCount: missingCur.length + missingLib.length,
+  };
+}
+
+export function isStarterPlaceholderId(id: string): boolean {
+  return (
+    id.startsWith('starter_cur_') ||
+    id.startsWith('starter_lib_') ||
+    id.startsWith('cur_starter_') ||
+    id.startsWith('lib_sync_starter_cur_') ||
+    id.startsWith('lib_sync_cur_starter_')
+  );
+}
+
+export async function purgeStarterPlaceholderRecords(params: {
+  existingCurriculum: CurriculumEntry[];
+  existingLibrary: LibraryItem[];
+}): Promise<{
+  curriculumEntries: CurriculumEntry[];
+  libraryItems: LibraryItem[];
+  removedCount: number;
+}> {
+  const curToRemove = params.existingCurriculum.filter((c) => isStarterPlaceholderId(c.id));
+  const libToRemove = params.existingLibrary.filter((l) => isStarterPlaceholderId(l.id));
+
+  if (auth.currentUser && navigator.onLine) {
+    await Promise.all([
+      ...curToRemove.map((c) => removeDoc('curriculumEntries', c.id, `تنظيف منهج تجريبي قديم: ${c.lesson}`).catch(() => {})),
+      ...libToRemove.map((l) => removeDoc('libraryItems', l.id, `تنظيف مصدر تجريبي قديم: ${l.title}`).catch(() => {})),
+    ]);
+  }
+
+  const nextCur = params.existingCurriculum.filter((c) => !isStarterPlaceholderId(c.id));
+  const nextLib = params.existingLibrary.filter((l) => !isStarterPlaceholderId(l.id));
+
+  await Promise.all([
+    saveIdbSnapshot('curriculumEntries', nextCur as unknown as Record<string, unknown>[]).catch(() => {}),
+    saveIdbSnapshot('libraryItems', nextLib as unknown as Record<string, unknown>[]).catch(() => {}),
+  ]);
+
+  try {
+    localStorage.setItem(STARTER_LIBS_LOCAL_FLAG, 'purged');
+  } catch {
+    // ignore storage errors
+  }
+
+  return {
+    curriculumEntries: nextCur,
+    libraryItems: nextLib,
+    removedCount: curToRemove.length + libToRemove.length,
+  };
+}
+
+export async function seedStarterLibrariesIfEmptyOnce(params: {
+  existingCurriculum: CurriculumEntry[];
+  existingLibrary: LibraryItem[];
+  teacherName?: string;
+  isOwner: boolean;
+}): Promise<{
+  seeded: boolean;
+  curriculumEntries: CurriculumEntry[];
+  libraryItems: LibraryItem[];
+}> {
+  // Disabled silent seeding of static mock placeholder curriculum items:
+  // real official curricula are fetched directly via Google Search Grounding or uploaded by the teacher.
+  return {
+    seeded: false,
+    curriculumEntries: params.existingCurriculum,
+    libraryItems: params.existingLibrary,
+  };
+}
+
+// ============================================================
+// مركز صناعة المحتوى والمكتبة الذكية (Production Center & Living Notebooks)
+// ============================================================
+
+export function normalizeArabicSearchText(raw?: string): string {
+  return String(raw || '')
+    .trim()
+    .replace(/[\u064B-\u065F\u0670]/g, '')
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .toLowerCase();
+}
+
+export function buildCurriculumKey(params: {
+  academicYear: string;
+  educationSystem: string;
+  stage: string;
+  grade: string;
+  term: string;
+  subject: string;
+  branch?: string;
+}): string {
+  return [
+    params.academicYear,
+    params.educationSystem,
+    params.stage,
+    params.grade,
+    params.term,
+    params.subject,
+    params.branch || 'عام',
+  ]
+    .map((p) => normalizeArabicSearchText(p).replace(/\s+/g, '_'))
+    .join('__');
+}
+
+export function computeNotebookCompleteness(params: {
+  notebook: CurriculumNotebook | null;
+  track?: {
+    academicYear?: string;
+    educationSystem?: string;
+    stage?: string;
+    grade?: string;
+    subject?: string;
+  };
+  curriculumEntries: CurriculumEntry[];
+  libraryItems: LibraryItem[];
+}): { pct: number; report: NotebookCompletenessReport } {
+  const { notebook, track, curriculumEntries, libraryItems } = params;
+  const stage = notebook?.stage || track?.stage || '';
+  const grade = notebook?.grade || track?.grade || '';
+  const subject = notebook?.subject || track?.subject || '';
+  const educationSystem = notebook?.educationSystem || track?.educationSystem || '';
+  const academicYear = notebook?.academicYear || track?.academicYear || '';
+
+  const matchingEntries = curriculumEntries.filter(
+    (e) =>
+      (!stage || normalizeArabicSearchText(e.stage) === normalizeArabicSearchText(stage)) &&
+      (!grade || normalizeArabicSearchText(e.grade) === normalizeArabicSearchText(grade)) &&
+      (!subject || normalizeArabicSearchText(e.subject) === normalizeArabicSearchText(subject)) &&
+      (!educationSystem ||
+        normalizeArabicSearchText(e.educationSystem) ===
+          normalizeArabicSearchText(educationSystem)) &&
+      (!academicYear || e.academicYear === academicYear)
+  );
+
+  const approvedEntries = matchingEntries.filter(
+    (e) => e.approvedForOutputs || e.approvalStatus === 'approved'
+  );
+  const targetPool = approvedEntries.length > 0 ? approvedEntries : matchingEntries;
+
+  const coveredIds = new Set(
+    (notebook?.chapters || []).map((c) => c.curriculumEntryId).filter(Boolean)
+  );
+  const coveredNormLessons = new Set(
+    (notebook?.chapters || []).map(
+      (c) => `${normalizeArabicSearchText(c.unit)}::${normalizeArabicSearchText(c.lesson)}`
+    )
+  );
+
+  const missingLessons: NotebookCompletenessReport['missingLessons'] = [];
+  const conflictWarnings: string[] = [];
+
+  for (const entry of targetPool) {
+    const key = `${normalizeArabicSearchText(entry.unit)}::${normalizeArabicSearchText(entry.lesson)}`;
+    const existingChapter = (notebook?.chapters || []).find(
+      (c) =>
+        c.curriculumEntryId === entry.id ||
+        `${normalizeArabicSearchText(c.unit)}::${normalizeArabicSearchText(c.lesson)}` === key
+    );
+    if (!existingChapter) {
+      missingLessons.push({
+        id: entry.id,
+        unit: entry.unit,
+        lesson: entry.lesson,
+        reason: 'الدرس غير مدرج بعد في المذكرة الرئيسية.',
+      });
+    } else if ((entry.activeVersionNumber || 1) > (existingChapter.sourceVersionNumber || 1)) {
+      conflictWarnings.push(
+        `الدرس "${entry.lesson}" تم تحديثه إلى إصدار v${entry.activeVersionNumber} بينما المذكرة تستخدم v${existingChapter.sourceVersionNumber}.`
+      );
+    }
+  }
+
+  const relatedLibrary = libraryItems.filter(
+    (item) =>
+      (!grade || normalizeArabicSearchText(item.grade) === normalizeArabicSearchText(grade)) &&
+      (!subject || normalizeArabicSearchText(item.subject) === normalizeArabicSearchText(subject))
+  );
+  const unprocessedLibraryItems = relatedLibrary
+    .filter((item) => {
+      if (!item.lesson) return true;
+      const key = `${normalizeArabicSearchText(item.unit || '')}::${normalizeArabicSearchText(item.lesson)}`;
+      return !coveredNormLessons.has(key) && !coveredIds.has(item.curriculumId || '');
+    })
+    .slice(0, 25)
+    .map((item) => ({
+      id: item.id,
+      title: item.title,
+      unit: item.unit,
+      lesson: item.lesson,
+    }));
+
+  const seenNames = new Map<string, number>();
+  const duplicateWarnings: string[] = [];
+  for (const ch of notebook?.chapters || []) {
+    const sig = `${normalizeArabicSearchText(ch.unit)}::${normalizeArabicSearchText(ch.lesson)}`;
+    seenNames.set(sig, (seenNames.get(sig) || 0) + 1);
+  }
+  seenNames.forEach((cnt, sig) => {
+    if (cnt > 1) {
+      duplicateWarnings.push(`تكرار محتمل في فصول المذكرة: ${sig.replace('::', ' / ')} (${cnt} مرات)`);
+    }
+  });
+
+  const totalApproved = targetPool.length;
+  const coveredCount = Math.max(0, totalApproved - missingLessons.length);
+  const rawPct = totalApproved === 0 ? 0 : Math.round((coveredCount / totalApproved) * 100);
+  const verifiedComplete =
+    totalApproved > 0 &&
+    missingLessons.length === 0 &&
+    conflictWarnings.length === 0 &&
+    duplicateWarnings.length === 0;
+  const safePct = verifiedComplete ? 100 : Math.min(99, rawPct);
+
+  return {
+    pct: safePct,
+    report: {
+      totalApprovedLessons: totalApproved,
+      coveredLessons: coveredCount,
+      missingLessons,
+      unprocessedLibraryItems,
+      duplicateWarnings,
+      conflictWarnings,
+      checkedAt: new Date().toISOString(),
+      verifiedComplete,
+    },
+  };
+}
+
+export async function saveCurriculumNotebook(
+  notebook: CurriculumNotebook,
+  options?: { summaryNote?: string }
+): Promise<CurriculumNotebook> {
+  const user = auth.currentUser;
+  const now = new Date().toISOString();
+  const nextVer = (notebook.activeVersionNumber || 1) + (notebook.versions?.length ? 1 : 0);
+  const prevVersions = notebook.versions || [];
+  const shouldPushSnapshot =
+    prevVersions.length === 0 ||
+    options?.summaryNote ||
+    (notebook.chapters || []).length !== prevVersions[0]?.chaptersCount;
+
+  const versions = shouldPushSnapshot
+    ? [
+        {
+          versionNumber: prevVersions.length === 0 ? 1 : nextVer,
+          chaptersCount: (notebook.chapters || []).length,
+          completenessPct: notebook.completenessPct || 0,
+          summaryNote: options?.summaryNote || `تحديث المذكرة (${(notebook.chapters || []).length} فصلاً)`,
+          chaptersSnapshot: (notebook.chapters || []).slice(0, 60),
+          createdAt: now,
+          createdByUid: user?.uid,
+        },
+        ...prevVersions,
+      ].slice(0, 15)
+    : prevVersions;
+
+  const clean = stripUndefinedFields<CurriculumNotebook>({
+    ...notebook,
+    id: notebook.id || makeId('notebook'),
+    activeVersionNumber: versions[0]?.versionNumber || notebook.activeVersionNumber || 1,
+    versions,
+    createdByUid: notebook.createdByUid || user?.uid,
+    createdAt: notebook.createdAt || now,
+    updatedAt: now,
+  });
+
+  await persistDoc(
+    'curriculumNotebooks',
+    clean.id,
+    clean as unknown as Record<string, unknown>,
+    `حفظ المذكرة الرئيسية: ${clean.title}`
+  );
+  return clean;
+}
+
+export async function approveCurriculumNotebook(
+  notebook: CurriculumNotebook
+): Promise<CurriculumNotebook> {
+  const user = auth.currentUser;
+  const now = new Date().toISOString();
+  const approved: CurriculumNotebook = stripUndefinedFields({
+    ...notebook,
+    status: 'approved',
+    approvedAt: now,
+    approvedByUid: user?.uid,
+    updatedAt: now,
+  });
+  await persistDoc(
+    'curriculumNotebooks',
+    approved.id,
+    approved as unknown as Record<string, unknown>,
+    `اعتماد المذكرة الرئيسية: ${approved.title}`
+  );
+  return approved;
+}
+
+export async function deleteCurriculumNotebookById(
+  notebookId: string,
+  title: string
+): Promise<void> {
+  try {
+    const snap = await getDoc(doc(db, 'curriculumNotebooks', notebookId));
+    const payload = snap.exists() ? (snap.data() as Record<string, unknown>) : { id: notebookId, title };
+    await snapshotToRecycleBin({
+      entityType: 'curriculum_notebook',
+      entityId: notebookId,
+      title,
+      subtitle: 'مذكرة رئيسية موحدة',
+      sourceCollection: 'curriculumNotebooks',
+      payload,
+    });
+  } catch {
+    // ignore recycle snapshot warning
+  }
+  await removeDoc('curriculumNotebooks', notebookId, `حذف مذكرة رئيسية: ${title}`);
+}
+
+export async function saveGeneratedProduct(
+  product: GeneratedContentProduct,
+  options?: { summaryNote?: string }
+): Promise<GeneratedContentProduct> {
+  const user = auth.currentUser;
+  const now = new Date().toISOString();
+  const prevVersions = product.versions || [];
+  const nextVer =
+    prevVersions.length === 0 ? 1 : Math.max(product.activeVersionNumber || 1, prevVersions[0]?.versionNumber || 1) + (options?.summaryNote ? 1 : 0);
+
+  const versions =
+    prevVersions.length === 0 || options?.summaryNote
+      ? [
+          {
+            versionNumber: nextVer,
+            title: product.title,
+            markdownBody: (product.markdownBody || '').slice(0, 40000),
+            summaryNote: options?.summaryNote || 'حفظ نسخة المخرج التعليمي',
+            createdAt: now,
+            createdByUid: user?.uid,
+          },
+          ...prevVersions,
+        ].slice(0, 12)
+      : prevVersions;
+
+  const clean = stripUndefinedFields<GeneratedContentProduct>({
+    ...product,
+    id: product.id || makeId('prod'),
+    activeVersionNumber: nextVer,
+    versions,
+    createdByUid: product.createdByUid || user?.uid,
+    createdAt: product.createdAt || now,
+    updatedAt: now,
+  });
+
+  await persistDoc(
+    'generatedProducts',
+    clean.id,
+    clean as unknown as Record<string, unknown>,
+    `حفظ مخرج تعليمي: ${clean.title}`
+  );
+  return clean;
+}
+
+export async function approveGeneratedProduct(
+  product: GeneratedContentProduct,
+  shareWithStudents = false
+): Promise<GeneratedContentProduct> {
+  const user = auth.currentUser;
+  const now = new Date().toISOString();
+  const updated: GeneratedContentProduct = stripUndefinedFields({
+    ...product,
+    status: 'approved',
+    needsUpdate: false,
+    sharedWithStudents: shareWithStudents,
+    approvedAt: now,
+    approvedByUid: user?.uid,
+    updatedAt: now,
+  });
+  await persistDoc(
+    'generatedProducts',
+    updated.id,
+    updated as unknown as Record<string, unknown>,
+    `اعتماد مخرج تعليمي: ${updated.title}`
+  );
+  return updated;
+}
+
+export async function deleteGeneratedProductById(
+  productId: string,
+  title: string
+): Promise<void> {
+  try {
+    const snap = await getDoc(doc(db, 'generatedProducts', productId));
+    const payload = snap.exists() ? (snap.data() as Record<string, unknown>) : { id: productId, title };
+    await snapshotToRecycleBin({
+      entityType: 'generated_product',
+      entityId: productId,
+      title,
+      subtitle: 'مخرج إنتاج تعليمي',
+      sourceCollection: 'generatedProducts',
+      payload,
+    });
+  } catch {
+    // ignore recycle snapshot warning
+  }
+  await removeDoc('generatedProducts', productId, `حذف مخرج تعليمي: ${title}`);
+}
+
+export async function flagDependentOutputsOnLessonUpdate(params: {
+  updatedEntry: CurriculumEntry;
+  notebooks: CurriculumNotebook[];
+  products: GeneratedContentProduct[];
+}): Promise<{
+  flaggedNotebooks: CurriculumNotebook[];
+  flaggedProducts: GeneratedContentProduct[];
+}> {
+  const now = new Date().toISOString();
+  const flaggedNotebooks: CurriculumNotebook[] = [];
+  const flaggedProducts: GeneratedContentProduct[] = [];
+
+  for (const nb of params.notebooks) {
+    const matchesCurriculum =
+      normalizeArabicSearchText(nb.stage) === normalizeArabicSearchText(params.updatedEntry.stage) &&
+      normalizeArabicSearchText(nb.grade) === normalizeArabicSearchText(params.updatedEntry.grade) &&
+      normalizeArabicSearchText(nb.subject) === normalizeArabicSearchText(params.updatedEntry.subject);
+    if (!matchesCurriculum) continue;
+    const nextNb: CurriculumNotebook = stripUndefinedFields({
+      ...nb,
+      status: 'needs_update',
+      updatedAt: now,
+    });
+    await persistDoc(
+      'curriculumNotebooks',
+      nextNb.id,
+      nextNb as unknown as Record<string, unknown>,
+      `تنبيه تحديث مذكرة رئيسية: ${nextNb.title}`
+    ).catch(() => {});
+    flaggedNotebooks.push(nextNb);
+  }
+
+  for (const prod of params.products) {
+    if (!prod.sourceLessonIds.includes(params.updatedEntry.id)) continue;
+    const nextProd: GeneratedContentProduct = stripUndefinedFields({
+      ...prod,
+      needsUpdate: true,
+      impactReason: `تم تعديل المصدر الأساسي للدرس "${params.updatedEntry.lesson}" (الإصدار v${params.updatedEntry.activeVersionNumber}). يوصى بمراجعة هذا المخرج أو إعادة توليده.`,
+      impactDetectedAt: now,
+      updatedAt: now,
+    });
+    await persistDoc(
+      'generatedProducts',
+      nextProd.id,
+      nextProd as unknown as Record<string, unknown>,
+      `رصد تأثير تحديث درس على مخرج: ${nextProd.title}`
+    ).catch(() => {});
+    flaggedProducts.push(nextProd);
+  }
+
+  return { flaggedNotebooks, flaggedProducts };
+}
+
+export async function saveProductionJob(job: ProductionJob): Promise<ProductionJob> {
+  const user = auth.currentUser;
+  const now = new Date().toISOString();
+  const clean = stripUndefinedFields<ProductionJob>({
+    ...job,
+    id: job.id || makeId('job'),
+    createdByUid: job.createdByUid || user?.uid,
+    createdAt: job.createdAt || now,
+    updatedAt: now,
+  });
+  await persistDoc(
+    'productionJobs',
+    clean.id,
+    clean as unknown as Record<string, unknown>,
+    `تحديث مهمة إنتاج: ${clean.title}`
+  );
+  return clean;
+}
+
+export async function deleteProductionJobById(jobId: string, title: string): Promise<void> {
+  await removeDoc('productionJobs', jobId, `حذف مهمة إنتاج: ${title}`);
+}
+
+export async function saveClassificationPreference(params: {
+  keywordSignature: string;
+  stage: string;
+  grade: string;
+  system: string;
+  subject: string;
+  unit?: string;
+  lesson?: string;
+  contentType?: string;
+  existingPrefs: ClassificationPreference[];
+}): Promise<ClassificationPreference> {
+  const user = auth.currentUser;
+  const now = new Date().toISOString();
+  const normSig = normalizeArabicSearchText(params.keywordSignature).slice(0, 140);
+  const existing = params.existingPrefs.find(
+    (p) => normalizeArabicSearchText(p.keywordSignature) === normSig
+  );
+  const record: ClassificationPreference = stripUndefinedFields({
+    id: existing?.id || makeId('pref'),
+    keywordSignature: params.keywordSignature.trim().slice(0, 180),
+    stage: params.stage,
+    grade: params.grade,
+    system: params.system,
+    subject: params.subject,
+    unit: params.unit,
+    lesson: params.lesson,
+    contentType: params.contentType,
+    usageCount: (existing?.usageCount || 0) + 1,
+    createdByUid: existing?.createdByUid || user?.uid,
+    createdAt: existing?.createdAt || now,
+    updatedAt: now,
+  });
+  await persistDoc(
+    'classificationPreferences',
+    record.id,
+    record as unknown as Record<string, unknown>,
+    `حفظ تفضيل تصنيف تلقائي: ${record.subject}`
+  );
+  return record;
+}
+
+export async function applyIncrementalCurriculumMerge(params: {
+  incoming: {
+    academicYear: string;
+    educationSystem: string;
+    branch?: string;
+    stage: string;
+    grade: string;
+    term: string;
+    subject: string;
+    unit: string;
+    unitOrder?: number;
+    lesson: string;
+    lessonOrder?: number;
+    summary: string;
+    objectives: string[];
+    keyConcepts: string[];
+    extractedText: string;
+    topic?: string;
+    contentType: string;
+    sourceTitle: string;
+    fileName?: string;
+    fileMime?: string;
+    confidenceScore?: number;
+    classificationSource?: 'ai' | 'manual' | 'preference';
+  };
+  overwriteExistingApproved: boolean;
+  existingCurriculum: CurriculumEntry[];
+  existingLibrary: LibraryItem[];
+  notebooks: CurriculumNotebook[];
+  products: GeneratedContentProduct[];
+}): Promise<{
+  entry: CurriculumEntry;
+  libraryItem: LibraryItem;
+  mergeAction: 'created_new' | 'merged_append' | 'queued_pending_overwrite' | 'overwritten';
+  flaggedNotebooks: CurriculumNotebook[];
+  flaggedProducts: GeneratedContentProduct[];
+}> {
+  const { incoming, existingCurriculum, overwriteExistingApproved } = params;
+  const user = auth.currentUser;
+  const now = new Date().toISOString();
+
+  const match = existingCurriculum.find(
+    (e) =>
+      normalizeArabicSearchText(e.academicYear) === normalizeArabicSearchText(incoming.academicYear) &&
+      normalizeArabicSearchText(e.educationSystem) ===
+        normalizeArabicSearchText(incoming.educationSystem) &&
+      normalizeArabicSearchText(e.stage) === normalizeArabicSearchText(incoming.stage) &&
+      normalizeArabicSearchText(e.grade) === normalizeArabicSearchText(incoming.grade) &&
+      normalizeArabicSearchText(e.subject) === normalizeArabicSearchText(incoming.subject) &&
+      normalizeArabicSearchText(e.unit) === normalizeArabicSearchText(incoming.unit) &&
+      normalizeArabicSearchText(e.lesson) === normalizeArabicSearchText(incoming.lesson)
+  );
+
+  let savedEntry: CurriculumEntry;
+  let mergeAction: 'created_new' | 'merged_append' | 'queued_pending_overwrite' | 'overwritten';
+
+  const newSourceItem = {
+    id: makeId('src'),
+    title: incoming.sourceTitle || incoming.lesson,
+    url: '',
+    domain: 'manual_or_paste',
+    tier: 'manual_upload' as const,
+    fileType: 'text' as const,
+    reliabilityScore: incoming.confidenceScore || 92,
+    fetchedAt: now,
+    status: 'extracted' as const,
+    excerpt: (incoming.extractedText || incoming.summary || '').slice(0, 350),
+  };
+
+  if (!match) {
+    const newEntry: CurriculumEntry = {
+      id: makeId('cur'),
+      academicYear: incoming.academicYear,
+      educationSystem: incoming.educationSystem,
+      branch: incoming.branch || 'عام',
+      stage: incoming.stage,
+      grade: incoming.grade,
+      term: incoming.term,
+      subject: incoming.subject,
+      unit: incoming.unit,
+      unitOrder: incoming.unitOrder || 1,
+      lesson: incoming.lesson,
+      lessonOrder: incoming.lessonOrder || 1,
+      summary: incoming.summary,
+      objectives: incoming.objectives,
+      keyConcepts: incoming.keyConcepts,
+      extractedText: incoming.extractedText,
+      sources: [newSourceItem],
+      status: 'معتمد',
+      approvalStatus: 'approved',
+      approvedForOutputs: true,
+      activeVersionNumber: 1,
+      versions: [
+        {
+          versionNumber: 1,
+          academicYear: incoming.academicYear,
+          educationSystem: incoming.educationSystem,
+          branch: incoming.branch || 'عام',
+          stage: incoming.stage,
+          grade: incoming.grade,
+          term: incoming.term,
+          subject: incoming.subject,
+          unit: incoming.unit,
+          lesson: incoming.lesson,
+          summary: incoming.summary,
+          objectives: incoming.objectives,
+          keyConcepts: incoming.keyConcepts,
+          extractedText: incoming.extractedText,
+          sourcesCount: 1,
+          diffSummary: 'إضافة درس جديد عبر الدمج التراكمي للمنهج',
+          createdAt: now,
+          createdByUid: user?.uid,
+          createdByName: user?.displayName || 'المعلم',
+          isApprovedSnapshot: true,
+        },
+      ],
+      approvedAt: now,
+      approvedByUid: user?.uid,
+      createdByUid: user?.uid,
+      createdAt: now,
+      updatedAt: now,
+    };
+    savedEntry = await saveCurriculumEntry(newEntry);
+    mergeAction = 'created_new';
+  } else if (match.approvedForOutputs && !overwriteExistingApproved) {
+    // Preserve approved content, attach as pendingDraft for teacher review & append source reference
+    const pendingEntry: CurriculumEntry = {
+      ...match,
+      status: 'توجد اختلافات مع النسخة السابقة',
+      pendingDraft: {
+        summary: incoming.summary || match.summary,
+        objectives: Array.from(new Set([...(match.objectives || []), ...incoming.objectives])),
+        keyConcepts: Array.from(new Set([...(match.keyConcepts || []), ...incoming.keyConcepts])),
+        extractedText: [match.extractedText, incoming.extractedText].filter(Boolean).join('\n\n---\n\n'),
+        sources: [...(match.sources || []), newSourceItem].slice(0, 25),
+        detectedAt: now,
+        searchNotes: `محتوى جديد مضاف للدرس المعتمد (${incoming.sourceTitle}) بانتظار تأكيد الدمج من المعلم.`,
+      },
+      updatedAt: now,
+    };
+    savedEntry = await saveCurriculumEntry(pendingEntry);
+    mergeAction = 'queued_pending_overwrite';
+  } else {
+    const mergedText = overwriteExistingApproved
+      ? incoming.extractedText
+      : [match.extractedText, incoming.extractedText].filter(Boolean).join('\n\n---\n\n');
+    const nextVerNum = (match.activeVersionNumber || 1) + 1;
+    const prevSnapshot: CurriculumVersionSnapshot = {
+      versionNumber: match.activeVersionNumber || 1,
+      academicYear: match.academicYear,
+      educationSystem: match.educationSystem,
+      branch: match.branch,
+      stage: match.stage,
+      grade: match.grade,
+      term: match.term,
+      subject: match.subject,
+      unit: match.unit,
+      lesson: match.lesson,
+      summary: match.summary,
+      objectives: match.objectives || [],
+      keyConcepts: match.keyConcepts || [],
+      extractedText: match.extractedText || '',
+      sourcesCount: (match.sources || []).length,
+      diffSummary: `نسخة محفوظة قبل الدمج التراكمي v${nextVerNum}`,
+      createdAt: match.updatedAt || now,
+      isApprovedSnapshot: Boolean(match.approvedForOutputs),
+    };
+
+    const mergedEntry: CurriculumEntry = {
+      ...match,
+      summary: incoming.summary || match.summary,
+      objectives: Array.from(new Set([...(match.objectives || []), ...incoming.objectives])),
+      keyConcepts: Array.from(new Set([...(match.keyConcepts || []), ...incoming.keyConcepts])),
+      extractedText: mergedText,
+      sources: [...(match.sources || []), newSourceItem].slice(0, 25),
+      activeVersionNumber: nextVerNum,
+      versions: [prevSnapshot, ...(match.versions || [])].slice(0, 15),
+      updatedAt: now,
+    };
+    savedEntry = await saveCurriculumEntry(mergedEntry);
+    mergeAction = overwriteExistingApproved ? 'overwritten' : 'merged_append';
+  }
+
+  const libItem = stripUndefinedFields<LibraryItem>({
+    id: makeId('lib'),
+    title: incoming.sourceTitle || `${incoming.unit} — ${incoming.lesson}`,
+    stage: incoming.stage,
+    grade: incoming.grade,
+    system: incoming.educationSystem,
+    subject: incoming.subject,
+    unit: incoming.unit,
+    lesson: incoming.lesson,
+    topic: incoming.topic,
+    contentType: incoming.contentType || 'شرح',
+    description: (incoming.summary || '').slice(0, 800),
+    extractedText: incoming.extractedText,
+    fileName: incoming.fileName,
+    fileMime: incoming.fileMime,
+    sharedWithStudents: false,
+    academicYear: incoming.academicYear,
+    curriculumId: savedEntry.id,
+    curriculumVersionId: savedEntry.activeVersionNumber,
+    curriculumSourceIds: (savedEntry.sources || []).map((s) => s.id),
+    confidenceScore: incoming.confidenceScore,
+    classificationSource: incoming.classificationSource || 'ai',
+    updatedAt: now,
+    createdAt: now,
+  });
+
+  await persistDoc(
+    'libraryItems',
+    libItem.id,
+    libItem as unknown as Record<string, unknown>,
+    `إضافة مصدر ذكي للمكتبة: ${libItem.title}`
+  );
+
+  const { flaggedNotebooks, flaggedProducts } = await flagDependentOutputsOnLessonUpdate({
+    updatedEntry: savedEntry,
+    notebooks: params.notebooks,
+    products: params.products,
+  });
+
+  return {
+    entry: savedEntry,
+    libraryItem: libItem,
+    mergeAction,
+    flaggedNotebooks,
+    flaggedProducts,
+  };
+}
+
+export function searchUnifiedLibrary(params: {
+  queryText: string;
+  libraryItems: LibraryItem[];
+  curriculumEntries: CurriculumEntry[];
+  curriculumNotebooks: CurriculumNotebook[];
+  generatedProducts: GeneratedContentProduct[];
+  questionBank: QuestionBankItem[];
+  exams: Exam[];
+  publishedPosterDecks: PublishedPosterDeck[];
+}): UnifiedSearchHit[] {
+  const q = normalizeArabicSearchText(params.queryText);
+  if (!q) return [];
+  const tokens = q.split(/\s+/).filter((t) => t.length >= 2);
+  const scoreField = (text?: string, weight = 10): number => {
+    const norm = normalizeArabicSearchText(text);
+    if (!norm) return 0;
+    let s = norm.includes(q) ? weight * 3 : 0;
+    for (const tok of tokens) {
+      if (norm.includes(tok)) s += weight;
+    }
+    return s;
+  };
+
+  const hits: UnifiedSearchHit[] = [];
+
+  for (const item of params.libraryItems) {
+    const s =
+      scoreField(item.title, 15) +
+      scoreField(item.unit, 10) +
+      scoreField(item.lesson, 12) +
+      scoreField(item.subject, 8) +
+      scoreField(item.extractedText, 4);
+    if (s > 0) {
+      hits.push({
+        id: item.id,
+        sourceType: 'library',
+        sourceTypeLabel: 'ملف / مصدر مكتبة',
+        title: item.title,
+        subtitle: `${item.subject} · ${item.grade} · ${item.unit || 'بدون وحدة'}`,
+        snippet: (item.description || item.extractedText || '').slice(0, 160),
+        stage: item.stage,
+        grade: item.grade,
+        subject: item.subject,
+        unit: item.unit,
+        lesson: item.lesson,
+        matchedScore: s,
+      });
+    }
+  }
+
+  for (const c of params.curriculumEntries) {
+    const s =
+      scoreField(c.lesson, 15) +
+      scoreField(c.unit, 12) +
+      scoreField(c.subject, 8) +
+      scoreField(c.summary, 6) +
+      scoreField((c.keyConcepts || []).join(' '), 8) +
+      scoreField(c.extractedText, 4);
+    if (s > 0) {
+      hits.push({
+        id: c.id,
+        sourceType: 'curriculum',
+        sourceTypeLabel: 'درس منهج رسمي',
+        title: `${c.unit} — ${c.lesson}`,
+        subtitle: `${c.subject} · ${c.grade} · ${c.academicYear}`,
+        snippet: (c.summary || c.extractedText || '').slice(0, 160),
+        stage: c.stage,
+        grade: c.grade,
+        subject: c.subject,
+        unit: c.unit,
+        lesson: c.lesson,
+        matchedScore: s,
+      });
+    }
+  }
+
+  for (const nb of params.curriculumNotebooks) {
+    const chaptersText = (nb.chapters || []).map((ch) => `${ch.title} ${ch.markdownContent}`).join(' ');
+    const s = scoreField(nb.title, 15) + scoreField(nb.subject, 8) + scoreField(chaptersText, 4);
+    if (s > 0) {
+      hits.push({
+        id: nb.id,
+        sourceType: 'notebook',
+        sourceTypeLabel: 'مذكرة رئيسية مستمرة',
+        title: nb.title,
+        subtitle: `${nb.subject} · ${nb.grade} · تغطية ${nb.completenessPct}%`,
+        snippet: `تضم ${(nb.chapters || []).length} فصلاً — إصدار v${nb.activeVersionNumber}`,
+        stage: nb.stage,
+        grade: nb.grade,
+        subject: nb.subject,
+        matchedScore: s,
+      });
+    }
+  }
+
+  for (const p of params.generatedProducts) {
+    const s =
+      scoreField(p.title, 15) +
+      scoreField(p.subject, 8) +
+      scoreField(p.unit, 10) +
+      scoreField(p.lesson, 10) +
+      scoreField(p.markdownBody, 4);
+    if (s > 0) {
+      hits.push({
+        id: p.id,
+        sourceType: 'product',
+        sourceTypeLabel: 'مخرج إنتاج تعليمي',
+        title: p.title,
+        subtitle: `${p.subject} · ${p.grade} · ${p.status === 'approved' ? 'معتمد' : 'مسودة'}`,
+        snippet: (p.markdownBody || '').slice(0, 160),
+        stage: p.stage,
+        grade: p.grade,
+        subject: p.subject,
+        unit: p.unit,
+        lesson: p.lesson,
+        matchedScore: s,
+      });
+    }
+  }
+
+  for (const qItem of params.questionBank) {
+    const s =
+      scoreField(qItem.prompt, 14) +
+      scoreField(qItem.correctAnswer, 8) +
+      scoreField(qItem.lesson, 10) +
+      scoreField(qItem.subject, 8);
+    if (s > 0) {
+      hits.push({
+        id: qItem.id,
+        sourceType: 'question',
+        sourceTypeLabel: 'سؤال في البنك',
+        title: qItem.prompt.slice(0, 100),
+        subtitle: `${qItem.subject} · ${qItem.grade} · ${qItem.type}`,
+        snippet: `الإجابة: ${qItem.correctAnswer}`,
+        grade: qItem.grade,
+        subject: qItem.subject,
+        unit: qItem.unit,
+        lesson: qItem.lesson,
+        matchedScore: s,
+      });
+    }
+  }
+
+  for (const ex of params.exams) {
+    const s = scoreField(ex.title, 15) + scoreField(ex.subject, 8) + scoreField(ex.lesson, 10);
+    if (s > 0) {
+      hits.push({
+        id: ex.id,
+        sourceType: 'exam',
+        sourceTypeLabel: 'امتحان',
+        title: ex.title,
+        subtitle: `${ex.subject} · ${ex.grade} · ${ex.questions.length} سؤال`,
+        snippet: ex.instructions || 'امتحان جاهز للتطبيق والطباعة',
+        stage: ex.stage,
+        grade: ex.grade,
+        subject: ex.subject,
+        unit: ex.unit,
+        lesson: ex.lesson,
+        matchedScore: s,
+      });
+    }
+  }
+
+  for (const deck of params.publishedPosterDecks) {
+    const s = scoreField(deck.title, 15) + scoreField(deck.subject, 8) + scoreField(deck.lesson, 10);
+    if (s > 0) {
+      hits.push({
+        id: deck.id,
+        sourceType: 'poster',
+        sourceTypeLabel: 'بوستر إنفوجرافيك',
+        title: deck.title,
+        subtitle: `${deck.subject} · ${deck.grade} · ${deck.pageCount} صفحة`,
+        snippet: `${deck.unit || ''} ${deck.lesson || ''}`.trim() || 'حزمة صفحات إنفوجرافيك مصوّرة',
+        stage: deck.stage,
+        grade: deck.grade,
+        subject: deck.subject,
+        unit: deck.unit,
+        lesson: deck.lesson,
+        matchedScore: s,
+      });
+    }
+  }
+
+  return hits.sort((a, b) => b.matchedScore - a.matchedScore).slice(0, 60);
+}
+
+export function runClientLegacyLibraryAudit(params: {
+  libraryItems: LibraryItem[];
+  curriculumEntries: CurriculumEntry[];
+  exams: Exam[];
+  curriculumNotebooks: CurriculumNotebook[];
+  generatedProducts: GeneratedContentProduct[];
+  publishedPosterDecks: PublishedPosterDeck[];
+}): LegacyAuditReport {
+  const issues: LegacyAuditIssue[] = [];
+
+  for (const item of params.libraryItems) {
+    if (!item.unit?.trim() || !item.lesson?.trim() || !item.grade?.trim() || !item.subject?.trim()) {
+      issues.push({
+        id: `aud_uncat_${item.id}`,
+        category: 'uncategorized_library_item',
+        severity: 'high',
+        entityType: 'libraryItem',
+        entityId: item.id,
+        title: item.title,
+        detail: `ينقص هذا الملف بيانات تصنيف (${!item.unit ? 'الوحدة، ' : ''}${!item.lesson ? 'الدرس' : ''}).`,
+        suggestedActionLabel: 'تحليل وتصنيف بالذكاء',
+        metadata: {
+          stage: item.stage,
+          grade: item.grade,
+          subject: item.subject,
+          unit: item.unit,
+          lesson: item.lesson,
+        },
+      });
+    } else if (!item.curriculumId) {
+      issues.push({
+        id: `aud_unlink_${item.id}`,
+        category: 'unlinked_curriculum',
+        severity: 'medium',
+        entityType: 'libraryItem',
+        entityId: item.id,
+        title: item.title,
+        detail: 'المصدر مصنّف ظاهرياً لكنه غير مربوط بمدخل منهج موحد في المكتبة المركزية.',
+        suggestedActionLabel: 'ربط ودمج بالمنهج',
+        metadata: {
+          stage: item.stage,
+          grade: item.grade,
+          subject: item.subject,
+          unit: item.unit,
+          lesson: item.lesson,
+        },
+      });
+    }
+
+    const hasSummary = params.generatedProducts.some(
+      (p) =>
+        (p.productType === 'lesson_summary' ||
+          p.productType === 'unit_summary' ||
+          p.productType === 'comprehensive_summary') &&
+        (p.sourceLibraryItemIds?.includes(item.id) ||
+          (p.lesson && normalizeArabicSearchText(p.lesson) === normalizeArabicSearchText(item.lesson)))
+    );
+    if ((item.extractedText || '').length >= 250 && !hasSummary) {
+      issues.push({
+        id: `aud_nosum_${item.id}`,
+        category: 'unsummarized_source',
+        severity: 'low',
+        entityType: 'libraryItem',
+        entityId: item.id,
+        title: item.title,
+        detail: 'محتوى نصي غني بدون ملخص تعليمي معتمد مرتبط به بعد.',
+        suggestedActionLabel: 'توليد ملخص فوري',
+        metadata: {
+          stage: item.stage,
+          grade: item.grade,
+          subject: item.subject,
+          unit: item.unit,
+          lesson: item.lesson,
+        },
+      });
+    }
+
+    const hasPoster = params.publishedPosterDecks.some(
+      (d) =>
+        normalizeArabicSearchText(d.subject) === normalizeArabicSearchText(item.subject) &&
+        normalizeArabicSearchText(d.grade) === normalizeArabicSearchText(item.grade) &&
+        item.lesson &&
+        normalizeArabicSearchText(d.lesson || '') === normalizeArabicSearchText(item.lesson)
+    );
+    if ((item.extractedText || '').length >= 600 && !hasPoster) {
+      issues.push({
+        id: `aud_info_${item.id}`,
+        category: 'infographic_candidate',
+        severity: 'low',
+        entityType: 'libraryItem',
+        entityId: item.id,
+        title: item.title,
+        detail: 'ملف مرشح لتحويله إلى بوستر إنفوجرافيك متعدد الصفحات بالهوية المعتمدة.',
+        suggestedActionLabel: 'فتح في استوديو الإنفوجرافيك',
+        metadata: {
+          stage: item.stage,
+          grade: item.grade,
+          subject: item.subject,
+          unit: item.unit,
+          lesson: item.lesson,
+        },
+      });
+    }
+  }
+
+  // Detect duplicates across library items
+  const titleMap = new Map<string, LibraryItem[]>();
+  for (const item of params.libraryItems) {
+    const key = `${normalizeArabicSearchText(item.title)}::${normalizeArabicSearchText(item.grade)}::${normalizeArabicSearchText(item.subject)}`;
+    titleMap.set(key, [...(titleMap.get(key) || []), item]);
+  }
+  titleMap.forEach((group) => {
+    if (group.length > 1) {
+      issues.push({
+        id: `aud_dup_${group[0].id}`,
+        category: 'duplicate_content',
+        severity: 'medium',
+        entityType: 'libraryItem',
+        entityId: group[0].id,
+        title: group[0].title,
+        detail: `توجد ${group.length} نسخ متطابقة أو متداخلة في العنوان لنفس الصف والمادة.`,
+        suggestedActionLabel: 'مراجعة ودمج النسخ',
+        metadata: { grade: group[0].grade, subject: group[0].subject },
+      });
+    }
+  });
+
+  for (const cur of params.curriculumEntries) {
+    if ((cur.extractedText || '').trim().length < 120) {
+      issues.push({
+        id: `aud_short_${cur.id}`,
+        category: 'empty_or_short_lesson',
+        severity: 'high',
+        entityType: 'curriculumEntry',
+        entityId: cur.id,
+        title: `${cur.unit} — ${cur.lesson}`,
+        detail: 'مدخل درس يفتقر إلى النص الشارح الكافي لتوليد مذكرات أو أسئلة موثقة.',
+        suggestedActionLabel: 'استكمال محتوى الدرس',
+        metadata: {
+          stage: cur.stage,
+          grade: cur.grade,
+          subject: cur.subject,
+          unit: cur.unit,
+          lesson: cur.lesson,
+        },
+      });
+    }
+  }
+
+  for (const ex of params.exams) {
+    const missingAns = (ex.questions || []).filter((q) => !q.correctAnswer?.trim()).length;
+    if (missingAns > 0) {
+      issues.push({
+        id: `aud_exkey_${ex.id}`,
+        category: 'exam_missing_answer_key',
+        severity: 'medium',
+        entityType: 'exam',
+        entityId: ex.id,
+        title: ex.title,
+        detail: `يحتوي الامتحان على ${missingAns} سؤال بدون إجابة نموذجية مكتملة.`,
+        suggestedActionLabel: 'استكمال نموذج الإجابة',
+        metadata: { grade: ex.grade, subject: ex.subject },
+      });
+    }
+  }
+
+  for (const nb of params.curriculumNotebooks) {
+    if (nb.status === 'needs_update' || nb.completenessPct < 100) {
+      issues.push({
+        id: `aud_nb_${nb.id}`,
+        category: 'stale_notebook',
+        severity: nb.status === 'needs_update' ? 'high' : 'medium',
+        entityType: 'curriculumNotebook',
+        entityId: nb.id,
+        title: nb.title,
+        detail:
+          nb.status === 'needs_update'
+            ? 'المذكرة الرئيسية تحتاج تحديثاً بعد تعديل دروس مصدرية.'
+            : `تغطية المذكرة الحالية ${nb.completenessPct}% فقط — توجد دروس معتمدة غير مدمجة.`,
+        suggestedActionLabel: 'تحديث المذكرة المستمرة',
+        metadata: { stage: nb.stage, grade: nb.grade, subject: nb.subject, curriculumKey: nb.curriculumKey },
+      });
+    }
+  }
+
+  return {
+    scannedAt: new Date().toISOString(),
+    summary: {
+      totalScanned:
+        params.libraryItems.length +
+        params.curriculumEntries.length +
+        params.exams.length +
+        params.curriculumNotebooks.length,
+      issuesCount: issues.length,
+      uncategorizedCount: issues.filter((i) => i.category === 'uncategorized_library_item').length,
+      unlinkedCount: issues.filter((i) => i.category === 'unlinked_curriculum').length,
+      incompleteCount: issues.filter((i) => i.category === 'empty_or_short_lesson').length,
+      duplicateCount: issues.filter((i) => i.category === 'duplicate_content').length,
+      unsummarizedCount: issues.filter((i) => i.category === 'unsummarized_source').length,
+      missingKeysCount: issues.filter((i) => i.category === 'exam_missing_answer_key').length,
+      infographicCandidatesCount: issues.filter((i) => i.category === 'infographic_candidate').length,
+      staleNotebooksCount: issues.filter((i) => i.category === 'stale_notebook').length,
+    },
+    issues,
+  };
+}
 
 
 

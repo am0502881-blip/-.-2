@@ -20,6 +20,7 @@ import {
   FilePlus2,
   FileSpreadsheet,
   FolderOpen,
+  GitBranch,
   GraduationCap,
   GripVertical,
   HardDrive,
@@ -29,6 +30,7 @@ import {
   Megaphone,
   MessageCircle,
   PenTool,
+  PhoneCall,
   Pin,
   Play,
   Plus,
@@ -43,6 +45,7 @@ import {
   TrendingUp,
   Trophy,
   Users,
+  Wand2,
   X,
 } from 'lucide-react';
 import type {
@@ -114,6 +117,10 @@ import { CustomBandsManager } from './CustomBandsManager';
 import { InviteManagerPanel } from './InviteManagerPanel';
 import { LiveSessionModal } from './dashboard/LiveSessionModal';
 import { DashboardAnalyticsPanel } from './dashboard/DashboardAnalyticsPanel';
+import { SocialPostStudioModal } from './SocialPostStudioModal';
+import { VisualMindMapModal } from './VisualMindMapModal';
+import { CallsNeededTodayModal } from './CallsNeededTodayModal';
+import { OneClickLessonHubModal } from './OneClickLessonHubModal';
 import {
   SmartCalendarRegion,
   StudentFollowupRegion,
@@ -138,6 +145,7 @@ export type NavSection =
   | 'schedule_attendance'
   | 'payments'
   | 'library'
+  | 'poster_studio'
   | 'video_studio'
   | 'smart_whiteboard'
   | 'exams'
@@ -149,7 +157,10 @@ export type NavSection =
   | 'platform_guide'
   | 'teacher_diploma'
   | 'source_vault'
-  | 'command_center';
+  | 'command_center'
+  | 'curriculum_hub'
+  | 'design_catalog'
+  | 'production_center';
 
 export type DashboardRegionId =
   | 'welcome'
@@ -502,6 +513,26 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     }
   });
   const [newPresetName, setNewPresetName] = useState('');
+  const [socialStudioOpen, setSocialStudioOpen] = useState(false);
+  const [mindMapOpen, setMindMapOpen] = useState(false);
+  const [callsTodayOpen, setCallsTodayOpen] = useState(false);
+  const [lessonHubOpen, setLessonHubOpen] = useState(false);
+  const [backupReminderDismissed, setBackupReminderDismissed] = useState(false);
+  const daysSinceLastBackup = useMemo(() => {
+    try {
+      const raw = localStorage.getItem('mr_aboo_last_backup_at');
+      if (!raw) return null;
+      const diffMs = Date.now() - new Date(raw).getTime();
+      return Number.isFinite(diffMs) ? Math.floor(diffMs / (1000 * 60 * 60 * 24)) : null;
+    } catch {
+      return null;
+    }
+  }, []);
+  const needsBackupReminder =
+    !backupReminderDismissed &&
+    !readOnlyDemo &&
+    isSectionPermitted('settings') &&
+    (daysSinceLastBackup === null || daysSinceLastBackup >= 7);
 
   // Custom shortcuts & usage tracking (§11)
   const [customShortcuts, setCustomShortcuts] = useState<DashboardCustomShortcut[]>(() => {
@@ -826,6 +857,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     () => homeworkSubmissions.filter((h) => h.status === 'submitted'),
     [homeworkSubmissions]
   );
+  const nextExam = useMemo(() => {
+    const withDate = exams
+      .filter((e) => Boolean(e.startAt))
+      .sort((a, b) => String(a.startAt || '').localeCompare(String(b.startAt || '')));
+    const upcoming = withDate.find((e) => String(e.startAt || '') >= todayIso);
+    return upcoming || withDate[withDate.length - 1] || exams[0] || null;
+  }, [exams, todayIso]);
   const ungradedHomeworkRecords = useMemo(
     () =>
       attendance.filter(
@@ -856,6 +894,23 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     () => payments.reduce((acc, p) => acc + (Number(p.remainingAmount) || 0), 0),
     [payments]
   );
+
+  const currentMonthKey = todayIso.slice(0, 7);
+  const monthlyCollectionPulse = useMemo(() => {
+    const monthPayments = payments.filter((p) => p.monthKey === currentMonthKey);
+    const collected = monthPayments.reduce((acc, p) => acc + (Number(p.paidAmount) || 0), 0);
+    const expectedFromStudents = activeStudents.reduce((acc, s) => acc + (Number(s.monthlyFee) || 0), 0);
+    const pct =
+      expectedFromStudents > 0
+        ? Math.min(100, Math.round((collected / expectedFromStudents) * 100))
+        : 0;
+    return { collected, expectedFromStudents, pct };
+  }, [payments, activeStudents, currentMonthKey]);
+
+  const todayAttendanceProgressPct = useMemo(() => {
+    if (expectedTodayStudentsCount <= 0) return 0;
+    return Math.min(100, Math.round((todayAttendance.length / expectedTodayStudentsCount) * 100));
+  }, [todayAttendance.length, expectedTodayStudentsCount]);
 
   // Schedule Conflicts Detection
   const scheduleConflicts = useMemo(() => {
@@ -1658,6 +1713,56 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               </div>
             </div>
 
+            {/* Executive Progress Strip: Today Attendance Completion + Monthly Financial Collection */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40 p-3.5 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-slate-800 dark:text-slate-100">
+                    اكتمال رصد حضور اليوم
+                  </span>
+                  <span className="font-mono font-bold tabular-nums text-[#C89B3C]">
+                    {todayAttendance.length} / {expectedTodayStudentsCount} ({todayAttendanceProgressPct}%)
+                  </span>
+                </div>
+                <div className="h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                  <div
+                    className="h-full bg-emerald-600 dark:bg-emerald-500 transition-all duration-300"
+                    style={{ width: `${todayAttendanceProgressPct}%` }}
+                  />
+                </div>
+              </div>
+
+              {isSectionPermitted('payments') && (
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40 p-3.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-slate-800 dark:text-slate-100">
+                      التحصيل الشهري ({currentMonthKey})
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono font-bold tabular-nums text-[#C89B3C]">
+                        {monthlyCollectionPulse.collected.toLocaleString('ar-EG')} /{' '}
+                        {monthlyCollectionPulse.expectedFromStudents.toLocaleString('ar-EG')} ج.م (
+                        {monthlyCollectionPulse.pct}%)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => trackedNavigate('payments')}
+                        className="text-[11px] font-bold text-[#0A192F] dark:text-[#D4AF37] hover:underline whitespace-nowrap"
+                      >
+                        التحصيل ←
+                      </button>
+                    </div>
+                  </div>
+                  <div className="h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                    <div
+                      className="h-full bg-[#C89B3C] transition-all duration-300"
+                      style={{ width: `${monthlyCollectionPulse.pct}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+
             {todaySlots.length === 0 ? (
               <div className="py-4 text-center text-xs text-slate-500 dark:text-slate-400 border-t border-slate-100 dark:border-slate-800 space-y-2">
                 <p>لا توجد حصص مجدولة ليوم {todayArabicDay} في الجدول الأسبوعي.</p>
@@ -2320,6 +2425,107 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   return (
     <div className={densitySpacingClass}>
+      {/* Luxury Executive "Daily Pulse" Banner */}
+      <div className="rounded-2xl border border-[#C89B3C]/45 bg-[#0A192F] text-white p-4 sm:p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <p className="text-[11px] font-bold text-[#FDE68A]/90">
+              نبض اليوم — {todayArabicDay} ({todayIso})
+            </p>
+            <h2 className="text-base sm:text-lg font-display font-black text-white mt-0.5">
+              ملخص سريع لأهم قرارات وإنجازات اليوم
+            </h2>
+          </div>
+          <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 text-[11px] sm:text-xs w-full sm:w-auto">
+            <button
+              type="button"
+              onClick={() => setLessonHubOpen(true)}
+              className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 text-white px-2.5 sm:px-3.5 py-2.5 sm:py-2 font-black hover:bg-emerald-700 whitespace-nowrap shadow-sm min-w-0"
+            >
+              <Wand2 className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">لصق درس (الكل بضغطة)</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setSocialStudioOpen(true)}
+              className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#C89B3C] text-[#0A192F] px-2.5 sm:px-3 py-2.5 sm:py-2 font-black hover:bg-[#D4AF37] whitespace-nowrap min-w-0"
+            >
+              <Sparkles className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">استوديو السوشيال ميديا</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setMindMapOpen(true)}
+              className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-white/10 text-[#FDE68A] border border-[#D4AF37]/40 px-2.5 sm:px-3 py-2.5 sm:py-2 font-bold hover:bg-white/15 whitespace-nowrap min-w-0"
+            >
+              <GitBranch className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">مقارنات وخرائط ذهنية</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setCallsTodayOpen(true)}
+              className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-rose-600/90 text-white px-2.5 sm:px-3 py-2.5 sm:py-2 font-bold hover:bg-rose-600 whitespace-nowrap min-w-0"
+            >
+              <PhoneCall className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">يحتاجون مكالمة اليوم</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+          <div className="rounded-xl bg-white/5 border border-white/10 px-3.5 py-2.5">
+            <span className="text-[11px] text-slate-300 block">حصص اليوم</span>
+            <strong className="text-lg font-black text-[#FDE68A] tabular-nums">{todaySlots.length}</strong>
+          </div>
+          <div className="rounded-xl bg-white/5 border border-white/10 px-3.5 py-2.5">
+            <span className="text-[11px] text-slate-300 block">غياب اليوم</span>
+            <strong className="text-lg font-black text-rose-300 tabular-nums">{absentToday}</strong>
+          </div>
+          <div className="rounded-xl bg-white/5 border border-white/10 px-3.5 py-2.5">
+            <span className="text-[11px] text-slate-300 block">واجبات بانتظار التصحيح</span>
+            <strong className="text-lg font-black text-amber-300 tabular-nums">{pendingHomeworkPhotos.length}</strong>
+          </div>
+          <div className="rounded-xl bg-white/5 border border-white/10 px-3.5 py-2.5 min-w-0">
+            <span className="text-[11px] text-slate-300 block">أقرب امتحان</span>
+            <strong className="text-sm font-black text-emerald-300 truncate block">
+              {nextExam ? nextExam.title : 'لا يوجد امتحان قريب'}
+            </strong>
+          </div>
+        </div>
+      </div>
+
+      {/* Calm Weekly Backup Reminder */}
+      {needsBackupReminder && (
+        <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-amber-300/70 dark:border-amber-500/35 bg-amber-50/90 dark:bg-amber-950/30 px-3.5 py-2.5 text-xs">
+          <div className="flex items-center gap-2 min-w-0 text-amber-950 dark:text-amber-100">
+            <HardDrive className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+            <span className="font-bold">
+              {daysSinceLastBackup === null
+                ? 'تذكير أسبوعي: لم يتم تنزيل نسخة احتياطية من جهازك بعد.'
+                : `تذكير أسبوعي: مرّ ${daysSinceLastBackup} يومًا منذ آخر نسخة احتياطية.`}
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => trackedNavigate('settings', 'backup')}
+              className="rounded-lg bg-[#0A192F] dark:bg-[#C89B3C] text-white dark:text-[#0A192F] px-3 py-1.5 font-black hover:opacity-90 whitespace-nowrap"
+            >
+              تنزيل نسخة احتياطية الآن
+            </button>
+            <button
+              type="button"
+              onClick={() => setBackupReminderDismissed(true)}
+              aria-label="إخفاء التذكير"
+              title="إخفاء التذكير لهذه الجلسة"
+              className="p-1 rounded-lg text-amber-800/70 dark:text-amber-200/70 hover:bg-amber-200/50 dark:hover:bg-amber-900/40"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Top Home Command Bar (§13, §14, §19, §21, §22, §24) */}
       <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1B30] p-3.5 sm:p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -3198,6 +3404,46 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
         </div>
       )}
+
+      <SocialPostStudioModal
+        open={socialStudioOpen}
+        onClose={() => setSocialStudioOpen(false)}
+        teacherName={settings?.teacherName}
+        phone={settings?.phones?.[0] || ''}
+        students={students}
+        attempts={attempts}
+        groups={groups}
+        schedule={schedule}
+        notify={notify}
+      />
+
+      <VisualMindMapModal
+        open={mindMapOpen}
+        onClose={() => setMindMapOpen(false)}
+        libraryItems={libraryItems}
+        teacherName={settings?.teacherName}
+        notify={notify}
+      />
+
+      <CallsNeededTodayModal
+        open={callsTodayOpen}
+        onClose={() => setCallsTodayOpen(false)}
+        students={students}
+        attendance={attendance}
+        attempts={attempts}
+        teacherName={settings?.teacherName}
+        notify={notify}
+      />
+
+      <OneClickLessonHubModal
+        open={lessonHubOpen}
+        onClose={() => setLessonHubOpen(false)}
+        settings={settings}
+        onOpenInfographics={() => trackedNavigate('poster_studio', 'archive')}
+        onOpenExams={() => trackedNavigate('exams', 'factory')}
+        onRefresh={onRefresh}
+        notify={notify}
+      />
     </div>
   );
 };

@@ -76,6 +76,9 @@ export function formatUserError(err: unknown, fallback: string): string {
 
   const lower = `${code} ${extractedError}`.toLowerCase();
 
+  if (lower.includes('429') || lower.includes('resource_exhausted') || lower.includes('quota')) {
+    return 'تم استهلاك الحد المجاني المتاح حالياً لطلبات الذكاء الاصطناعي. يرجى المحاولة بعد قليل.';
+  }
   if (lower.includes('permission') || lower.includes('insufficient')) {
     return 'تعذر الحفظ بسبب صلاحيات الوصول: تأكد من تسجيل الدخول بحساب المعلم المعتمد وتفعيل البريد الإلكتروني.';
   }
@@ -94,4 +97,15 @@ export function formatUserError(err: unknown, fallback: string): string {
   }
 
   return fallback;
+}
+
+export async function safeParseJsonResponse<T = Record<string, unknown>>(resp: Response): Promise<T> {
+  const raw = await resp.text();
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return {
+      error: !resp.ok ? `تعذر قراءة استجابة الخادم (HTTP ${resp.status}).` : undefined,
+    } as unknown as T;
+  }
 }

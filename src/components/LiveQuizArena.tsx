@@ -7,8 +7,10 @@ import {
   Play,
   Plus,
   Radio,
+  RotateCcw,
   Sparkles,
   Square,
+  Swords,
   Trophy,
   Users,
   XCircle,
@@ -16,6 +18,7 @@ import {
 } from 'lucide-react';
 import { auth } from '../lib/firebase';
 import {
+  grantExcellencePoints,
   makeId,
   saveLiveQuizSessionAndAwardWinners,
   syncAllGroupLeaderboards,
@@ -77,6 +80,15 @@ interface LiveQuizArenaProps {
   liveQuizSessions?: LiveQuizSessionSummary[];
   // Student props
   student?: Student;
+  duelFallbackQuestions?: Array<{
+    id: string;
+    prompt: string;
+    options: string[];
+    correctAnswer: string;
+    explanation?: string;
+    subject?: string;
+    grade?: string;
+  }>;
   // Shared
   onNotify: (msg: string, type?: 'success' | 'error' | 'info') => void;
   onRefresh?: () => Promise<void> | void;
@@ -91,6 +103,7 @@ export const LiveQuizArena: React.FC<LiveQuizArenaProps> = ({
   pointRewards = [],
   liveQuizSessions = [],
   student,
+  duelFallbackQuestions = [],
   onNotify,
   onRefresh,
 }) => {
@@ -108,10 +121,32 @@ export const LiveQuizArena: React.FC<LiveQuizArenaProps> = ({
   const [filterGrade, setFilterGrade] = useState('');
   const [durationSec, setDurationSec] = useState(25);
   const [selectedQuestionIds, setSelectedQuestionIds] = useState<string[]>([]);
+  const [matchMode, setMatchMode] = useState<'solo' | 'teams' | 'duel_1v1'>('solo');
+  const [quickCount, setQuickCount] = useState<5 | 10>(5);
 
   // Student join state
   const [pinInput, setPinInput] = useState('');
   const [selectedAnswer, setSelectedAnswer] = useState('');
+
+  // Student instant 1v1 duel state (works immediately without waiting for WS room)
+  const [duelCount, setDuelCount] = useState<5 | 10>(5);
+  const [rivalName, setRivalName] = useState('');
+  const [duelActive, setDuelActive] = useState(false);
+  const [duelFinished, setDuelFinished] = useState(false);
+  const [duelQuestions, setDuelQuestions] = useState<Array<{
+    id: string;
+    prompt: string;
+    options: string[];
+    correctAnswer: string;
+    explanation?: string;
+  }>>([]);
+  const [duelIdx, setDuelIdx] = useState(0);
+  const [duelTimer, setDuelTimer] = useState(20);
+  const [duelMyScore, setDuelMyScore] = useState(0);
+  const [duelRivalScore, setDuelRivalScore] = useState(0);
+  const [duelMyCorrect, setDuelMyCorrect] = useState(0);
+  const [duelPicked, setDuelPicked] = useState<string | null>(null);
+  const [duelAwarded, setDuelAwarded] = useState(false);
 
   const objectiveBank = useMemo(() => {
     return questionBank.filter(
@@ -162,6 +197,105 @@ export const LiveQuizArena: React.FC<LiveQuizArenaProps> = ({
   useEffect(() => {
     setSelectedAnswer('');
   }, [roomState?.currentIndex, roomState?.status]);
+
+  // Student instant 1v1 duel question pool
+  const duelPool = useMemo(() => {
+    const fromBank = questionBank
+      .filter((q) => Array.isArray(q.options) && q.options.length >= 2 && Boolean(q.correctAnswer))
+      .map((q) => ({
+        id: q.id,
+        prompt: q.prompt,
+        options: q.options || [],
+        correctAnswer: String(q.correctAnswer || ''),
+        explanation: q.explanation || '',
+      }));
+    const fromFallback = duelFallbackQuestions.filter(
+      (q) => Array.isArray(q.options) && q.options.length >= 2 && Boolean(q.correctAnswer)
+    );
+    return fromBank.length > 0 ? fromBank : fromFallback;
+  }, [questionBank, duelFallbackQuestions]);
+
+  // Instant 1v1 duel timer countdown
+  useEffect(() => {
+    if (!duelActive || duelFinished || duelPicked !== null) return;
+    const t = window.setInterval(() => {
+      setDuelTimer((prev) => {
+        if (prev <= 1) {
+          setDuelPicked('__TIMEOUT__');
+          // Rival gets partial chance to score
+          const rivalHit = Math.random() < 0.6;
+          if (rivalHit) setDuelRivalScore((s) => s + 110 + Math.floor(Math.random() * 50));
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(t);
+  }, [duelActive, duelFinished, duelPicked, duelIdx]);
+
+  const startInstantDuel = () => {
+    if (duelPool.length === 0) {
+      onNotify('لا توجد أسئلة موضوعية متاحة حالياً لبدء المبارزة.', 'info');
+      return;
+    }
+    const shuffled = [...duelPool].sort(() => Math.random() - 0.5).slice(0, duelCount);
+    setDuelQuestions(shuffled);
+    setDuelIdx(0);
+    setDuelTimer(20);
+    setDuelMyScore(0);
+    setDuelRivalScore(0);
+    setDuelMyCorrect(0);
+    setDuelPicked(null);
+    setDuelAwarded(false);
+    setDuelFinished(false);
+    setDuelActive(true);
+  };
+
+  const handleDuelAnswer = (opt: string) => {
+    if (duelPicked !== null) return;
+    const q = duelQuestions[duelIdx];
+    if (!q) return;
+    setDuelPicked(opt);
+    const isCorrect = opt.trim() === q.correctAnswer.trim();
+    if (isCorrect) {
+      const pts = 100 + duelTimer * 5;
+      setDuelMyScore((s) => s + pts);
+      setDuelMyCorrect((c) => c + 1);
+    }
+    // Calibrated rival response (speed + accuracy)
+    const rivalHit = Math.random() < 0.62;
+    if (rivalHit) {
+      setDuelRivalScore((s) => s + 95 + Math.floor(Math.random() * 75));
+    }
+  };
+
+  const handleDuelNext = async () => {
+    if (duelIdx + 1 >= duelQuestions.length) {
+      setDuelFinished(true);
+      if (duelMyScore >= duelRivalScore && student && !duelAwarded) {
+        setDuelAwarded(true);
+        try {
+          await grantExcellencePoints({
+            studentId: student.id,
+            studentName: student.fullName,
+            groupId: student.groupIds[0] || '',
+            points: 10,
+            reason: 'participation',
+            reasonLabel: `فوز في مبارزة 1 ضد 1 (${duelQuestions.length} أسئلة)`,
+            sourceId: `duel_win_${student.id}_${new Date().toISOString().slice(0, 10)}_${duelQuestions.length}`,
+          });
+          onNotify('مبروك الفوز في المبارزة! تم منحك +10 نقاط تميز!', 'success');
+          if (onRefresh) await onRefresh();
+        } catch {
+          onNotify('مبروك الفوز في المبارزة! أحسنت الأداء.', 'success');
+        }
+      }
+      return;
+    }
+    setDuelIdx((i) => i + 1);
+    setDuelTimer(20);
+    setDuelPicked(null);
+  };
 
   const openWebSocket = async (onOpenSend: (ws: WebSocket, token: string) => void) => {
     const user = auth.currentUser;
@@ -215,18 +349,21 @@ export const LiveQuizArena: React.FC<LiveQuizArenaProps> = ({
 
   const handleTeacherCreateRoom = async () => {
     const chosen = objectiveBank.filter((q) => selectedQuestionIds.includes(q.id));
-    const list = chosen.length > 0 ? chosen : objectiveBank.slice(0, 8);
+    const fallbackSize = matchMode === 'duel_1v1' ? quickCount : 8;
+    const list = chosen.length > 0 ? chosen : objectiveBank.slice(0, fallbackSize);
     if (list.length === 0) {
       onNotify('يرجى توفر أسئلة اختيار من متعدد أو صح وخطأ في بنك الأسئلة أولاً.', 'error');
       return;
     }
+    const modeTag =
+      matchMode === 'teams' ? ' [تحدي فريقين]' : matchMode === 'duel_1v1' ? ' [مبارزة 1×1]' : '';
     setAwardsSavedPin('');
     await openWebSocket((ws, token) => {
       ws.send(
         JSON.stringify({
           type: 'teacher_create_room',
           token,
-          title: quizTitle.trim() || 'تحدي الحصة المباشر',
+          title: `${quizTitle.trim() || 'تحدي الحصة المباشر'}${modeTag}`,
           subject: filterSubject || list[0].subject || 'عام',
           grade: filterGrade || list[0].grade || 'عام',
           durationSec,
@@ -341,42 +478,211 @@ export const LiveQuizArena: React.FC<LiveQuizArenaProps> = ({
   // ---------------- STUDENT MODE ----------------
   if (mode === 'student') {
     if (!roomState || !connected) {
+      const currentDuelQ = duelQuestions[duelIdx];
+      const displayRival = rivalName.trim() || 'المنافس الذكي';
+
       return (
-        <div className="bg-white dark:bg-slate-900 border-2 border-[#C89B3C]/40 rounded-2xl p-6 shadow-sm">
-          <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-            <div className="flex items-start gap-3">
-              <div className="w-12 h-12 rounded-2xl bg-[#0A192F] text-[#D4AF37] flex items-center justify-center shrink-0">
-                <Radio className="w-6 h-6" />
+        <div className="space-y-4">
+          <div className="bg-white dark:bg-slate-900 border border-[#C89B3C]/40 rounded-2xl p-6 shadow-sm">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+              <div className="flex items-start gap-3">
+                <div className="w-12 h-12 rounded-2xl bg-[#0A192F] text-[#D4AF37] flex items-center justify-center shrink-0">
+                  <Radio className="w-6 h-6" />
+                </div>
+                <div>
+                  <h3 className="text-lg font-black text-[#0A192F] dark:text-white">
+                    تحدي الحصة المباشر (Live Quiz)
+                  </h3>
+                  <p className="text-xs font-bold text-slate-500 dark:text-slate-400 mt-0.5">
+                    أدخل رمز المسابقة (PIN) الذي يعرضه الأستاذ للدخول في المنافسة الفورية وكسب نقاط التميز!
+                  </p>
+                </div>
               </div>
-              <div>
-                <h3 className="text-lg font-black text-[#0A192F] dark:text-white">
-                  تحدي الحصة المباشر (Live Quiz)
-                </h3>
-                <p className="text-xs font-bold text-slate-500 dark:text-slate-400 mt-0.5">
-                  أدخل رمز المسابقة (PIN) الذي يعرضه الأستاذ للدخول في المنافسة الفورية وكسب نقاط التميز!
-                </p>
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={6}
+                  value={pinInput}
+                  onChange={(e) => setPinInput(e.target.value.replace(/\D/g, ''))}
+                  placeholder="رمز PIN (6 أرقام)"
+                  className="w-44 px-4 py-3 rounded-xl border-2 border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-center font-black text-lg tracking-widest text-[#0A192F] dark:text-white tabular-nums"
+                />
+                <button
+                  type="button"
+                  onClick={handleStudentJoin}
+                  disabled={connecting}
+                  className="px-5 py-3 rounded-xl bg-[#0A192F] text-[#D4AF37] font-black text-sm hover:bg-[#13294B] disabled:opacity-60 flex items-center gap-2 shrink-0 whitespace-nowrap"
+                >
+                  <Zap className="w-4 h-4" />
+                  {connecting ? 'جارٍ الاتصال...' : 'انضمام للتحدي'}
+                </button>
               </div>
             </div>
-            <div className="flex items-center gap-2">
-              <input
-                type="text"
-                inputMode="numeric"
-                maxLength={6}
-                value={pinInput}
-                onChange={(e) => setPinInput(e.target.value.replace(/\D/g, ''))}
-                placeholder="رمز PIN (6 أرقام)"
-                className="w-44 px-4 py-3 rounded-xl border-2 border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-center font-black text-lg tracking-widest text-[#0A192F] dark:text-white tabular-nums"
-              />
-              <button
-                type="button"
-                onClick={handleStudentJoin}
-                disabled={connecting}
-                className="px-5 py-3 rounded-xl bg-[#0A192F] text-[#D4AF37] font-black text-sm hover:bg-[#13294B] disabled:opacity-60 flex items-center gap-2 shrink-0"
-              >
-                <Zap className="w-4 h-4" />
-                {connecting ? 'جارٍ الاتصال...' : 'انضمام للتحدي'}
-              </button>
-            </div>
+          </div>
+
+          {/* Instant 1v1 Duel Card */}
+          <div className="bg-white dark:bg-[#0D1B30] border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-4">
+            {!duelActive ? (
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                <div className="flex items-start gap-3">
+                  <div className="w-12 h-12 rounded-2xl bg-[#C89B3C]/15 text-[#C89B3C] flex items-center justify-center shrink-0">
+                    <Swords className="w-6 h-6" />
+                  </div>
+                  <div>
+                    <h3 className="text-base font-black text-[#0A192F] dark:text-white">
+                      مبارزة «1 ضد 1» الفورية
+                    </h3>
+                    <p className="text-xs font-bold text-slate-500 dark:text-slate-400 mt-0.5">
+                      اختر 5 أو 10 أسئلة ونافس زميلك أو المنافس الذكي بالسرعة والدقة واربح +10 نقاط تميز!
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    value={rivalName}
+                    onChange={(e) => setRivalName(e.target.value)}
+                    placeholder="اسم المنافس (اختياري)"
+                    className="w-40 px-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-bold text-[#0A192F] dark:text-white"
+                  />
+                  <div className="inline-flex rounded-xl bg-slate-100 dark:bg-slate-800 p-1">
+                    {([5, 10] as const).map((cnt) => (
+                      <button
+                        key={cnt}
+                        type="button"
+                        onClick={() => setDuelCount(cnt)}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-black tabular-nums whitespace-nowrap transition-colors ${
+                          duelCount === cnt
+                            ? 'bg-[#0A192F] text-[#D4AF37]'
+                            : 'text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        {cnt} أسئلة
+                      </button>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={startInstantDuel}
+                    disabled={duelPool.length === 0}
+                    className="px-5 py-2.5 rounded-xl bg-[#C89B3C] text-[#0A192F] font-black text-xs hover:brightness-105 disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap"
+                  >
+                    <Swords className="w-4 h-4" />
+                    <span>ابدأ المبارزة</span>
+                  </button>
+                </div>
+              </div>
+            ) : duelFinished ? (
+              <div className="text-center py-4 space-y-4">
+                <Crown className={`w-12 h-12 mx-auto ${duelMyScore >= duelRivalScore ? 'text-[#C89B3C]' : 'text-slate-400'}`} />
+                <div>
+                  <h4 className="text-xl font-black text-[#0A192F] dark:text-white">
+                    {duelMyScore > duelRivalScore
+                      ? 'ألف مبروك! فزت بالمبارزة!'
+                      : duelMyScore === duelRivalScore
+                      ? 'تعادل رائع ومنافسة قوية!'
+                      : 'جولة قوية — حاول مرة أخرى للفوز!'}
+                  </h4>
+                  <p className="text-xs font-bold text-slate-500 mt-1 tabular-nums">
+                    إجاباتك الصحيحة: {duelMyCorrect} من {duelQuestions.length}
+                  </p>
+                </div>
+                <div className="grid grid-cols-2 gap-3 max-w-md mx-auto">
+                  <div className="p-4 rounded-xl border border-[#C89B3C]/50 bg-amber-50/50 dark:bg-amber-950/20">
+                    <div className="text-[11px] font-bold text-slate-500 truncate">{student?.fullName || 'أنت'}</div>
+                    <div className="text-2xl font-black text-[#0A192F] dark:text-[#D4AF37] tabular-nums mt-1">{duelMyScore}</div>
+                  </div>
+                  <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50">
+                    <div className="text-[11px] font-bold text-slate-500 truncate">{displayRival}</div>
+                    <div className="text-2xl font-black text-slate-700 dark:text-slate-200 tabular-nums mt-1">{duelRivalScore}</div>
+                  </div>
+                </div>
+                <div className="flex items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={startInstantDuel}
+                    className="px-5 py-2.5 rounded-xl bg-[#0A192F] text-[#D4AF37] font-black text-xs inline-flex items-center gap-1.5 whitespace-nowrap"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>مبارزة جديدة</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDuelActive(false)}
+                    className="px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-600 dark:text-slate-300"
+                  >
+                    إنهاء
+                  </button>
+                </div>
+              </div>
+            ) : currentDuelQ ? (
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100 dark:border-slate-800">
+                  <div className="flex items-center gap-3 text-xs font-black tabular-nums">
+                    <span className="text-[#0A192F] dark:text-[#D4AF37]">أنت: {duelMyScore}</span>
+                    <span className="text-slate-400">ضد</span>
+                    <span className="text-slate-600 dark:text-slate-300">{displayRival}: {duelRivalScore}</span>
+                  </div>
+                  <div className="flex items-center gap-3 text-xs font-black tabular-nums">
+                    <span className="text-slate-500">سؤال {duelIdx + 1} / {duelQuestions.length}</span>
+                    <span className={`${duelTimer <= 5 ? 'text-rose-600' : 'text-amber-600'} inline-flex items-center gap-1`}>
+                      <Clock className="w-3.5 h-3.5" /> {duelTimer} ث
+                    </span>
+                  </div>
+                </div>
+                <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-center">
+                  <p className="text-base font-black text-[#0A192F] dark:text-white leading-relaxed">
+                    {currentDuelQ.prompt}
+                  </p>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                  {currentDuelQ.options.map((opt, idx) => {
+                    const isPicked = duelPicked === opt;
+                    const isRight = duelPicked !== null && opt.trim() === currentDuelQ.correctAnswer.trim();
+                    const isWrong = duelPicked !== null && isPicked && !isRight;
+                    return (
+                      <button
+                        key={idx}
+                        type="button"
+                        disabled={duelPicked !== null}
+                        onClick={() => handleDuelAnswer(opt)}
+                        className={`p-3.5 rounded-xl border font-bold text-xs text-right transition flex items-center justify-between gap-2 ${
+                          duelPicked === null
+                            ? 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 hover:border-[#C89B3C] text-[#0A192F] dark:text-white'
+                            : isRight
+                            ? 'bg-emerald-600 text-white border-emerald-700'
+                            : isWrong
+                            ? 'bg-rose-600 text-white border-rose-700'
+                            : 'bg-slate-100 dark:bg-slate-800 text-slate-400 border-slate-200 dark:border-slate-700'
+                        }`}
+                      >
+                        <span>{opt}</span>
+                        {isRight && <CheckCircle2 className="w-4 h-4 shrink-0" />}
+                        {isWrong && <XCircle className="w-4 h-4 shrink-0" />}
+                      </button>
+                    );
+                  })}
+                </div>
+                {duelPicked !== null && (
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                    <div className="text-xs font-bold text-slate-600 dark:text-slate-300">
+                      {duelPicked.trim() === currentDuelQ.correctAnswer.trim()
+                        ? 'إجابة صحيحة وسريعة!'
+                        : `الإجابة الصحيحة: ${currentDuelQ.correctAnswer}`}
+                      {currentDuelQ.explanation ? ` · ${currentDuelQ.explanation}` : ''}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleDuelNext}
+                      className="px-5 py-2 rounded-xl bg-[#0A192F] text-[#D4AF37] font-black text-xs whitespace-nowrap"
+                    >
+                      {duelIdx + 1 >= duelQuestions.length ? 'عرض نتيجة المبارزة' : 'السؤال التالي'}
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : null}
           </div>
         </div>
       );
@@ -586,6 +892,52 @@ export const LiveQuizArena: React.FC<LiveQuizArenaProps> = ({
                 </div>
               </div>
               <div>
+                <label className="block text-xs font-black text-slate-600 dark:text-slate-300 mb-1">نمط المنافسة</label>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {[
+                    { id: 'solo' as const, label: 'فردي حر' },
+                    { id: 'teams' as const, label: 'تحدي فريقين' },
+                    { id: 'duel_1v1' as const, label: 'مبارزة 1×1' },
+                  ].map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => setMatchMode(m.id)}
+                      className={`py-2 px-2 rounded-xl border text-[11px] font-black whitespace-nowrap transition-colors ${
+                        matchMode === m.id
+                          ? 'bg-[#0A192F] text-[#D4AF37] border-[#C89B3C]'
+                          : 'bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                      }`}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {matchMode === 'duel_1v1' && (
+                <div>
+                  <label className="block text-xs font-black text-slate-600 dark:text-slate-300 mb-1">عدد أسئلة المبارزة</label>
+                  <div className="grid grid-cols-2 gap-2">
+                    {([5, 10] as const).map((cnt) => (
+                      <button
+                        key={cnt}
+                        type="button"
+                        onClick={() => setQuickCount(cnt)}
+                        className={`py-2 rounded-xl border text-xs font-black tabular-nums ${
+                          quickCount === cnt
+                            ? 'bg-[#C89B3C]/20 border-[#C89B3C] text-[#0A192F] dark:text-[#FDE68A]'
+                            : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        {cnt} أسئلة سريعة
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div>
                 <label className="block text-xs font-black text-slate-600 dark:text-slate-300 mb-1">
                   زمن السؤال الواحد: <span className="tabular-nums text-[#C89B3C]">{durationSec} ثانية</span>
                 </label>
@@ -609,7 +961,7 @@ export const LiveQuizArena: React.FC<LiveQuizArenaProps> = ({
                 <Play className="w-4 h-4" />
                 {connecting
                   ? 'جارٍ فتح الغرفة...'
-                  : `فتح الغرفة المباشرة (${selectedQuestionIds.length || Math.min(8, objectiveBank.length)} أسئلة)`}
+                  : `فتح الغرفة المباشرة (${selectedQuestionIds.length || Math.min(matchMode === 'duel_1v1' ? quickCount : 8, objectiveBank.length)} أسئلة)`}
               </button>
             </div>
           </div>
@@ -801,6 +1153,59 @@ export const LiveQuizArena: React.FC<LiveQuizArenaProps> = ({
                 </button>
               )}
             </div>
+
+            {/* Team Battle Live Scoreboard */}
+            {matchMode === 'teams' && roomState.leaderboard.length > 0 && (() => {
+              const teamA = roomState.leaderboard.filter((_, i) => i % 2 === 0);
+              const teamB = roomState.leaderboard.filter((_, i) => i % 2 === 1);
+              const scoreA = teamA.reduce((s, r) => s + r.score, 0);
+              const scoreB = teamB.reduce((s, r) => s + r.score, 0);
+              const total = Math.max(1, scoreA + scoreB);
+              return (
+                <div className="p-4 rounded-2xl border border-[#C89B3C]/50 bg-slate-50 dark:bg-slate-800/60 space-y-2.5">
+                  <div className="flex items-center justify-between text-xs font-black">
+                    <span className="text-[#0A192F] dark:text-[#D4AF37] tabular-nums">
+                      فريق الصقور ({teamA.length}): {scoreA} نقطة
+                    </span>
+                    <span className="text-emerald-700 dark:text-emerald-400 tabular-nums">
+                      فريق النجوم ({teamB.length}): {scoreB} نقطة
+                    </span>
+                  </div>
+                  <div className="h-3 rounded-full bg-emerald-600/30 overflow-hidden flex">
+                    <div
+                      className="h-full bg-[#0A192F] dark:bg-[#D4AF37] transition-all duration-300"
+                      style={{ width: `${Math.round((scoreA / total) * 100)}%` }}
+                    />
+                    <div className="h-full bg-emerald-600 flex-1" />
+                  </div>
+                </div>
+              );
+            })()}
+
+            {/* 1v1 Head-to-Head Versus Banner */}
+            {matchMode === 'duel_1v1' && roomState.leaderboard.length >= 2 && (
+              <div className="p-4 rounded-2xl border border-[#C89B3C]/50 bg-amber-50/40 dark:bg-amber-950/20 flex items-center justify-between gap-4">
+                <div className="flex-1 text-center">
+                  <div className="text-xs font-black text-[#0A192F] dark:text-white truncate">
+                    {roomState.leaderboard[0].studentName}
+                  </div>
+                  <div className="text-2xl font-black text-[#C89B3C] tabular-nums">
+                    {roomState.leaderboard[0].score}
+                  </div>
+                </div>
+                <div className="w-10 h-10 rounded-full bg-[#0A192F] text-[#D4AF37] flex items-center justify-center shrink-0">
+                  <Swords className="w-5 h-5" />
+                </div>
+                <div className="flex-1 text-center">
+                  <div className="text-xs font-black text-[#0A192F] dark:text-white truncate">
+                    {roomState.leaderboard[1].studentName}
+                  </div>
+                  <div className="text-2xl font-black text-emerald-600 dark:text-emerald-400 tabular-nums">
+                    {roomState.leaderboard[1].score}
+                  </div>
+                </div>
+              </div>
+            )}
 
             {roomState.leaderboard.length === 0 ? (
               <div className="p-6 text-center text-xs font-bold text-slate-400 border border-dashed border-slate-200 dark:border-slate-700 rounded-2xl">

@@ -12,6 +12,7 @@ import {
   Moon,
   Search,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Sun,
   Users,
@@ -49,9 +50,12 @@ import {
   seedDefaultDiplomaDepartments,
   seedDefaultInteractiveActivitiesIfEmpty,
   seedDiplomaCurriculumIfNeeded,
+  ensureDesignCatalogSeeded,
   syncAllGroupLeaderboards,
   verifyFirestoreInviteOnOpen,
+  verifyServerAuthSession,
 } from './services/platformService';
+import type { PublishedPosterDeck } from './types/poster';
 import { buildShowcaseDataset, type ShowcaseDataset } from './services/showcaseData';
 import {
   loadIdbSnapshot,
@@ -105,6 +109,8 @@ import type {
   ExamTemplate,
   Group,
   GroupLeaderboardEntry,
+  HallBookingEntry,
+  HallSeatCount,
   HomeworkSubmission,
   InviteVerificationResult,
   JoinRequest,
@@ -142,7 +148,7 @@ import {
 } from './components/TeacherBrand';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { LoginScreen } from './components/LoginScreen';
-import type { NavSection } from './components/DashboardView';
+import { DashboardView, type NavSection } from './components/DashboardView';
 import type { IncomingExamDraft } from './components/ExamBuilderView';
 import { TopBarHeader, type ThemeMode } from './components/TopBarHeader';
 import {
@@ -154,71 +160,151 @@ import {
 } from './components/MainSidebar';
 import type { AssistantLocalStatePatch } from './services/assistantEngine';
 import { getPendingSyncOps } from './lib/offlineSync';
+import type { PosterLaunchPrefill } from './types/poster';
+import type { CurriculumEntry, CurriculumSyncRun } from './types/curriculum';
+import type {
+  ClassificationPreference,
+  CurriculumNotebook,
+  GeneratedContentProduct,
+  ProductionJob,
+} from './types/productionCenter';
+import {
+  DEFAULT_DESIGN_CATALOG_TEMPLATES,
+  type DesignCatalogTemplate,
+} from './types/designCatalog';
 
-const DashboardView = lazy(() =>
-  import('./components/DashboardView').then((m) => ({ default: m.DashboardView }))
+function lazyWithRetry<T extends React.ComponentType<any>>(
+  importer: () => Promise<{ default: T }>,
+  moduleKey: string
+): React.LazyExoticComponent<T> {
+  return lazy(async () => {
+    const delays = [0, 350, 900];
+    let lastError: unknown;
+    for (let i = 0; i < delays.length; i++) {
+      if (delays[i] > 0) {
+        await new Promise((r) => setTimeout(r, delays[i]));
+      }
+      try {
+        const mod = await importer();
+        if (typeof window !== 'undefined') {
+          window.sessionStorage.removeItem(`lazy-reload-${moduleKey}`);
+        }
+        return mod;
+      } catch (err) {
+        lastError = err;
+      }
+    }
+    if (typeof window !== 'undefined') {
+      const storageKey = `lazy-reload-${moduleKey}`;
+      const alreadyReloaded = window.sessionStorage.getItem(storageKey);
+      if (!alreadyReloaded) {
+        window.sessionStorage.setItem(storageKey, '1');
+        window.location.reload();
+        return new Promise<never>(() => {});
+      }
+    }
+    throw lastError;
+  });
+}
+
+const StudentsGroupsView = lazyWithRetry(
+  () => import('./components/StudentsGroupsView').then((m) => ({ default: m.StudentsGroupsView })),
+  'StudentsGroupsView'
 );
-const StudentsGroupsView = lazy(() =>
-  import('./components/StudentsGroupsView').then((m) => ({ default: m.StudentsGroupsView }))
+const ScheduleAttendanceView = lazyWithRetry(
+  () => import('./components/ScheduleAttendanceView').then((m) => ({ default: m.ScheduleAttendanceView })),
+  'ScheduleAttendanceView'
 );
-const ScheduleAttendanceView = lazy(() =>
-  import('./components/ScheduleAttendanceView').then((m) => ({ default: m.ScheduleAttendanceView }))
+const PaymentsView = lazyWithRetry(
+  () => import('./components/PaymentsView').then((m) => ({ default: m.PaymentsView })),
+  'PaymentsView'
 );
-const PaymentsView = lazy(() =>
-  import('./components/PaymentsView').then((m) => ({ default: m.PaymentsView }))
+const LibraryView = lazyWithRetry(
+  () => import('./components/LibraryView').then((m) => ({ default: m.LibraryView })),
+  'LibraryView'
 );
-const LibraryView = lazy(() =>
-  import('./components/LibraryView').then((m) => ({ default: m.LibraryView }))
+const ExamBuilderView = lazyWithRetry(
+  () => import('./components/ExamBuilderView').then((m) => ({ default: m.ExamBuilderView })),
+  'ExamBuilderView'
 );
-const ExamBuilderView = lazy(() =>
-  import('./components/ExamBuilderView').then((m) => ({ default: m.ExamBuilderView }))
+const QuestionBankView = lazyWithRetry(
+  () => import('./components/QuestionBankView').then((m) => ({ default: m.QuestionBankView })),
+  'QuestionBankView'
 );
-const QuestionBankView = lazy(() =>
-  import('./components/QuestionBankView').then((m) => ({ default: m.QuestionBankView }))
+const ResultsReportsView = lazyWithRetry(
+  () => import('./components/ResultsReportsView').then((m) => ({ default: m.ResultsReportsView })),
+  'ResultsReportsView'
 );
-const ResultsReportsView = lazy(() =>
-  import('./components/ResultsReportsView').then((m) => ({ default: m.ResultsReportsView }))
+const TeacherAIAssistantView = lazyWithRetry(
+  () => import('./components/TeacherAIAssistantView').then((m) => ({ default: m.TeacherAIAssistantView })),
+  'TeacherAIAssistantView'
 );
-const TeacherAIAssistantView = lazy(() =>
-  import('./components/TeacherAIAssistantView').then((m) => ({ default: m.TeacherAIAssistantView }))
+const AnnouncementsView = lazyWithRetry(
+  () => import('./components/AnnouncementsView').then((m) => ({ default: m.AnnouncementsView })),
+  'AnnouncementsView'
 );
-const AnnouncementsView = lazy(() =>
-  import('./components/AnnouncementsView').then((m) => ({ default: m.AnnouncementsView }))
+const SettingsBackupView = lazyWithRetry(
+  () => import('./components/SettingsBackupView').then((m) => ({ default: m.SettingsBackupView })),
+  'SettingsBackupView'
 );
-const SettingsBackupView = lazy(() =>
-  import('./components/SettingsBackupView').then((m) => ({ default: m.SettingsBackupView }))
+const SmartDivisionsWorkspaceView = lazyWithRetry(
+  () =>
+    import('./components/SmartDivisionsWorkspaceView').then((m) => ({
+      default: m.SmartDivisionsWorkspaceView,
+    })),
+  'SmartDivisionsWorkspaceView'
 );
-const SmartDivisionsWorkspaceView = lazy(() =>
-  import('./components/SmartDivisionsWorkspaceView').then((m) => ({
-    default: m.SmartDivisionsWorkspaceView,
-  }))
+const SourceVaultView = lazyWithRetry(
+  () => import('./components/SourceVaultView').then((m) => ({ default: m.SourceVaultView })),
+  'SourceVaultView'
 );
-const SourceVaultView = lazy(() =>
-  import('./components/SourceVaultView').then((m) => ({ default: m.SourceVaultView }))
+const TeacherDiplomaHubView = lazyWithRetry(
+  () => import('./components/TeacherDiplomaHubView').then((m) => ({ default: m.TeacherDiplomaHubView })),
+  'TeacherDiplomaHubView'
 );
-const TeacherDiplomaHubView = lazy(() =>
-  import('./components/TeacherDiplomaHubView').then((m) => ({ default: m.TeacherDiplomaHubView }))
+const StudentParentPortal = lazyWithRetry(
+  () => import('./components/StudentParentPortal').then((m) => ({ default: m.StudentParentPortal })),
+  'StudentParentPortal'
 );
-const StudentParentPortal = lazy(() =>
-  import('./components/StudentParentPortal').then((m) => ({ default: m.StudentParentPortal }))
+const SmartAssistantPanel = lazyWithRetry(
+  () => import('./components/SmartAssistantPanel').then((m) => ({ default: m.SmartAssistantPanel })),
+  'SmartAssistantPanel'
 );
-const SmartAssistantPanel = lazy(() =>
-  import('./components/SmartAssistantPanel').then((m) => ({ default: m.SmartAssistantPanel }))
+const VideoStudioView = lazyWithRetry(
+  () => import('./components/VideoStudioView').then((m) => ({ default: m.VideoStudioView })),
+  'VideoStudioView'
 );
-const VideoStudioView = lazy(() =>
-  import('./components/VideoStudioView').then((m) => ({ default: m.VideoStudioView }))
+const SmartWhiteboardView = lazyWithRetry(
+  () => import('./components/SmartWhiteboardView').then((m) => ({ default: m.SmartWhiteboardView })),
+  'SmartWhiteboardView'
 );
-const SmartWhiteboardView = lazy(() =>
-  import('./components/SmartWhiteboardView').then((m) => ({ default: m.SmartWhiteboardView }))
+const PlatformUserGuideView = lazyWithRetry(
+  () => import('./components/PlatformUserGuideView').then((m) => ({ default: m.PlatformUserGuideView })),
+  'PlatformUserGuideView'
 );
-const PlatformUserGuideView = lazy(() =>
-  import('./components/PlatformUserGuideView').then((m) => ({ default: m.PlatformUserGuideView }))
+const OwnerCommandCenterView = lazyWithRetry(
+  () => import('./components/OwnerCommandCenterView').then((m) => ({ default: m.OwnerCommandCenterView })),
+  'OwnerCommandCenterView'
 );
-const OwnerCommandCenterView = lazy(() =>
-  import('./components/OwnerCommandCenterView').then((m) => ({ default: m.OwnerCommandCenterView }))
+const GoogleCampusMapModal = lazyWithRetry(
+  () => import('./components/GoogleCampusMapModal').then((m) => ({ default: m.GoogleCampusMapModal })),
+  'GoogleCampusMapModal'
 );
-const GoogleCampusMapModal = lazy(() =>
-  import('./components/GoogleCampusMapModal').then((m) => ({ default: m.GoogleCampusMapModal }))
+const PosterStudioView = lazyWithRetry(
+  () => import('./components/PosterStudioView').then((m) => ({ default: m.PosterStudioView })),
+  'PosterStudioView'
+);
+const CurriculumHubView = lazyWithRetry(
+  () => import('./components/CurriculumHubView').then((m) => ({ default: m.CurriculumHubView })),
+  'CurriculumHubView'
+);
+const DesignCatalogView = lazyWithRetry(
+  () => import('./components/DesignCatalogView').then((m) => ({ default: m.DesignCatalogView })),
+  'DesignCatalogView'
+);
+const ProductionCenterView = lazyWithRetry(
+  () => import('./components/ProductionCenterView').then((m) => ({ default: m.ProductionCenterView })),
+  'ProductionCenterView'
 );
 
 const VALID_SECTIONS: NavSection[] = [
@@ -228,6 +314,7 @@ const VALID_SECTIONS: NavSection[] = [
   'schedule_attendance',
   'payments',
   'library',
+  'poster_studio',
   'video_studio',
   'smart_whiteboard',
   'exams',
@@ -239,6 +326,10 @@ const VALID_SECTIONS: NavSection[] = [
   'platform_guide',
   'teacher_diploma',
   'source_vault',
+  'command_center',
+  'curriculum_hub',
+  'design_catalog',
+  'production_center',
 ];
 
 function parseHashRoute(): { section: NavSection; subAction?: string } {
@@ -263,13 +354,34 @@ function sanitizeUidForSetting(uid: string): string {
 
 function mergeSidebarPrefs(raw: Partial<SidebarPreferences> | null | undefined): SidebarPreferences {
   if (!raw) return DEFAULT_SIDEBAR_PREFS;
+  if (raw.layoutVersion !== 2) {
+    return {
+      ...DEFAULT_SIDEBAR_PREFS,
+      collapsed: typeof raw.collapsed === 'boolean' ? raw.collapsed : DEFAULT_SIDEBAR_PREFS.collapsed,
+      layoutVersion: 2,
+    };
+  }
+  const mergedOrder = { ...DEFAULT_SIDEBAR_PREFS.itemOrder };
+  if (raw.itemOrder) {
+    (Object.keys(DEFAULT_SIDEBAR_PREFS.itemOrder) as Array<keyof SidebarPreferences['itemOrder']>).forEach(
+      (grp) => {
+        const savedList = raw.itemOrder?.[grp];
+        if (Array.isArray(savedList)) {
+          const defaultList = DEFAULT_SIDEBAR_PREFS.itemOrder[grp] || [];
+          const missing = defaultList.filter((id) => !savedList.includes(id));
+          mergedOrder[grp] = [...savedList, ...missing];
+        }
+      }
+    );
+  }
   return {
+    layoutVersion: 2,
     collapsed: typeof raw.collapsed === 'boolean' ? raw.collapsed : DEFAULT_SIDEBAR_PREFS.collapsed,
     favorites: Array.isArray(raw.favorites) ? raw.favorites : DEFAULT_SIDEBAR_PREFS.favorites,
     openGroups: { ...DEFAULT_SIDEBAR_PREFS.openGroups, ...(raw.openGroups || {}) },
     expandedItems: Array.isArray(raw.expandedItems) ? raw.expandedItems : DEFAULT_SIDEBAR_PREFS.expandedItems,
     hiddenIds: Array.isArray(raw.hiddenIds) ? raw.hiddenIds : DEFAULT_SIDEBAR_PREFS.hiddenIds,
-    itemOrder: { ...DEFAULT_SIDEBAR_PREFS.itemOrder, ...(raw.itemOrder || {}) },
+    itemOrder: mergedOrder,
   };
 }
 
@@ -404,11 +516,30 @@ export default function App() {
   const [videoLessons, setVideoLessons] = useState<VideoLesson[]>([]);
   const [videoProgress, setVideoProgress] = useState<VideoWatchProgress[]>([]);
   const [whiteboards, setWhiteboards] = useState<SmartWhiteboard[]>([]);
+  const [hallBookings, setHallBookings] = useState<HallBookingEntry[]>([]);
+  const [hallSeatCounts, setHallSeatCounts] = useState<HallSeatCount[]>([]);
   const [paymentTransferRequests, setPaymentTransferRequests] = useState<PaymentTransferRequest[]>([]);
   const [focusedWhiteboardId, setFocusedWhiteboardId] = useState<string | undefined>(undefined);
   const [preselectedLibraryItem, setPreselectedLibraryItem] = useState<LibraryItem | null>(null);
   const [preselectedLibraryItems, setPreselectedLibraryItems] = useState<LibraryItem[] | null>(null);
   const [incomingExamDraft, setIncomingExamDraft] = useState<IncomingExamDraft | null>(null);
+  const [posterPrefill, setPosterPrefill] = useState<PosterLaunchPrefill | null>(null);
+  const [curriculumEntries, setCurriculumEntries] = useState<CurriculumEntry[]>([]);
+  const [curriculumSyncRuns, setCurriculumSyncRuns] = useState<CurriculumSyncRun[]>([]);
+  const [curriculumNotebooks, setCurriculumNotebooks] = useState<CurriculumNotebook[]>([]);
+  const [generatedProducts, setGeneratedProducts] = useState<GeneratedContentProduct[]>([]);
+  const [productionJobs, setProductionJobs] = useState<ProductionJob[]>([]);
+  const [classificationPreferences, setClassificationPreferences] = useState<ClassificationPreference[]>([]);
+  const [productionCenterPrefill, setProductionCenterPrefill] = useState<{
+    stage?: string;
+    grade?: string;
+    subject?: string;
+    system?: string;
+  } | null>(null);
+  const [publishedPosterDecks, setPublishedPosterDecks] = useState<PublishedPosterDeck[]>([]);
+  const [designCatalog, setDesignCatalog] = useState<DesignCatalogTemplate[]>(
+    DEFAULT_DESIGN_CATALOG_TEMPLATES
+  );
   const [smartAssistantOpen, setSmartAssistantOpen] = useState(false);
   const [smartAssistantInitialPrompt, setSmartAssistantInitialPrompt] = useState<string | null>(null);
 
@@ -703,9 +834,40 @@ export default function App() {
       };
 
       const email = (user.email || '').toLowerCase();
-      if (email === OWNER_EMAIL && user.emailVerified) {
+      if (!user.emailVerified) {
+        try {
+          localStorage.removeItem(roleCacheKey);
+        } catch {
+          // ignore storage access issues
+        }
         setAssistantPermissions(null);
         setDiplomaMemberProfile(null);
+        setUserLink(null);
+        setRole('unlinked');
+        return;
+      }
+
+      const serverCheckPromise = navigator.onLine
+        ? verifyServerAuthSession()
+        : Promise.resolve(null);
+
+      if (email === OWNER_EMAIL) {
+        const serverCheck = await serverCheckPromise;
+        if (serverCheck && !serverCheck.ok && !serverCheck.networkError) {
+          try {
+            localStorage.removeItem(roleCacheKey);
+          } catch {
+            // ignore
+          }
+          setAssistantPermissions(null);
+          setDiplomaMemberProfile(null);
+          setUserLink(null);
+          setRole('unlinked');
+          return;
+        }
+        setAssistantPermissions(null);
+        setDiplomaMemberProfile(null);
+        setUserLink(null);
         setRole('teacher');
         saveRoleCache('teacher', null, null, null);
         return;
@@ -716,15 +878,35 @@ export default function App() {
       if (navigator.onLine) {
         try {
           const teacherSnap = await getDoc(doc(db, 'teachers', user.uid));
-          if (
-            teacherSnap.exists() &&
-            (teacherSnap.data() as AssistantTeacher).active &&
-            user.emailVerified
-          ) {
+          if (teacherSnap.exists() && (teacherSnap.data() as AssistantTeacher).active) {
+            const serverCheck = await serverCheckPromise;
+            if (
+              serverCheck &&
+              ((!serverCheck.ok && !serverCheck.networkError) ||
+                (serverCheck.ok &&
+                  (!serverCheck.session.active ||
+                    !serverCheck.session.emailVerified ||
+                    serverCheck.session.role === 'unlinked')))
+            ) {
+              try {
+                localStorage.removeItem(roleCacheKey);
+              } catch {
+                // ignore
+              }
+              setAssistantPermissions(null);
+              setDiplomaMemberProfile(null);
+              setUserLink(null);
+              setRole('unlinked');
+              return;
+            }
             const data = teacherSnap.data() as AssistantTeacher;
-            const perms: TeacherPermission[] = Array.isArray(data.permissions)
+            const firestorePerms: TeacherPermission[] = Array.isArray(data.permissions)
               ? (data.permissions as TeacherPermission[])
               : [];
+            const perms: TeacherPermission[] =
+              serverCheck?.ok && serverCheck.session.role === 'teacher'
+                ? serverCheck.session.teacherPermissions
+                : firestorePerms;
             let linkedDipProfile: DiplomaMember | null = null;
             if (perms.includes('teacher_diploma') || data.allowDiplomaAccess) {
               try {
@@ -741,6 +923,7 @@ export default function App() {
             }
             setAssistantPermissions(perms);
             setDiplomaMemberProfile(linkedDipProfile);
+            setUserLink(null);
             setRole('teacher');
             saveRoleCache('teacher', perms, null, linkedDipProfile);
             return;
@@ -752,11 +935,27 @@ export default function App() {
 
         try {
           const dipSnap = await getDoc(doc(db, 'diplomaMembers', user.uid));
-          if (
-            dipSnap.exists() &&
-            (dipSnap.data() as DiplomaMember).active &&
-            user.emailVerified
-          ) {
+          if (dipSnap.exists() && (dipSnap.data() as DiplomaMember).active) {
+            const serverCheck = await serverCheckPromise;
+            if (
+              serverCheck &&
+              ((!serverCheck.ok && !serverCheck.networkError) ||
+                (serverCheck.ok &&
+                  (!serverCheck.session.active ||
+                    !serverCheck.session.emailVerified ||
+                    serverCheck.session.role === 'unlinked')))
+            ) {
+              try {
+                localStorage.removeItem(roleCacheKey);
+              } catch {
+                // ignore
+              }
+              setAssistantPermissions(null);
+              setDiplomaMemberProfile(null);
+              setUserLink(null);
+              setRole('unlinked');
+              return;
+            }
             const rawMember = dipSnap.data() as DiplomaMember;
             const expired = isDiplomaAdminExpired(rawMember);
             const memberData: DiplomaMember = expired
@@ -785,6 +984,27 @@ export default function App() {
         try {
           const linkSnap = await getDoc(doc(db, 'userLinks', user.uid));
           if (linkSnap.exists()) {
+            const serverCheck = await serverCheckPromise;
+            if (
+              serverCheck &&
+              ((!serverCheck.ok && !serverCheck.networkError) ||
+                (serverCheck.ok &&
+                  (!serverCheck.session.active ||
+                    !serverCheck.session.emailVerified ||
+                    (serverCheck.session.role !== 'student' &&
+                      serverCheck.session.role !== 'parent'))))
+            ) {
+              try {
+                localStorage.removeItem(roleCacheKey);
+              } catch {
+                // ignore
+              }
+              setAssistantPermissions(null);
+              setDiplomaMemberProfile(null);
+              setUserLink(null);
+              setRole('unlinked');
+              return;
+            }
             const link = linkSnap.data() as UserLink;
             setAssistantPermissions(null);
             setDiplomaMemberProfile(null);
@@ -799,7 +1019,7 @@ export default function App() {
         }
       }
 
-      if (hadNetworkIssue) {
+      if (hadNetworkIssue && user.emailVerified) {
         try {
           const rawCache = localStorage.getItem(roleCacheKey);
           if (rawCache) {
@@ -810,7 +1030,7 @@ export default function App() {
               diplomaMember?: DiplomaMember | null;
             };
             if (cached.role && cached.role !== 'unlinked') {
-              const isCachedOwner = email === OWNER_EMAIL && user.emailVerified;
+              const isCachedOwner = email === OWNER_EMAIL;
               const safePerms =
                 cached.role === 'teacher' && !isCachedOwner
                   ? Array.isArray(cached.assistantPermissions)
@@ -830,8 +1050,14 @@ export default function App() {
         }
         notify('info', 'تعذر الوصول إلى السحابة مؤقتاً — يتم العمل بالوضع المحلي حتى عودة الاتصال.');
       }
+      try {
+        localStorage.removeItem(roleCacheKey);
+      } catch {
+        // ignore
+      }
       setAssistantPermissions(null);
       setDiplomaMemberProfile(null);
+      setUserLink(null);
       setRole('unlinked');
     },
     [notify]
@@ -888,6 +1114,16 @@ export default function App() {
         cachedVideoProgress,
         cachedWhiteboards,
         cachedTransferRequests,
+        cachedCurriculumEntries,
+        cachedCurriculumSyncRuns,
+        cachedCurriculumNotebooks,
+        cachedGeneratedProducts,
+        cachedProductionJobs,
+        cachedClassificationPrefs,
+        cachedDesignCatalog,
+        cachedPublishedPosters,
+        cachedHallBookings,
+        cachedHallSeatCounts,
       ] = await Promise.all([
         loadIdbSnapshot<PlatformSettings>('settings'),
         loadIdbSnapshot<Group[]>('groups'),
@@ -932,6 +1168,18 @@ export default function App() {
         can('exams') || can('students') ? loadIdbSnapshot<VideoWatchProgress[]>('videoProgress') : Promise.resolve(null),
         can('library') || can('exams') ? loadIdbSnapshot<SmartWhiteboard[]>('smartWhiteboards') : Promise.resolve(null),
         can('payments') ? loadIdbSnapshot<PaymentTransferRequest[]>('paymentTransferRequests') : Promise.resolve(null),
+        can('library') || can('exams') ? loadIdbSnapshot<CurriculumEntry[]>('curriculumEntries') : Promise.resolve(null),
+        can('library') || can('exams') ? loadIdbSnapshot<CurriculumSyncRun[]>('curriculumSyncRuns') : Promise.resolve(null),
+        can('library') || can('exams') ? loadIdbSnapshot<CurriculumNotebook[]>('curriculumNotebooks') : Promise.resolve(null),
+        can('library') || can('exams') ? loadIdbSnapshot<GeneratedContentProduct[]>('generatedProducts') : Promise.resolve(null),
+        can('library') || can('exams') ? loadIdbSnapshot<ProductionJob[]>('productionJobs') : Promise.resolve(null),
+        can('library') || can('exams') ? loadIdbSnapshot<ClassificationPreference[]>('classificationPreferences') : Promise.resolve(null),
+        can('library') || can('exams') ? loadIdbSnapshot<DesignCatalogTemplate[]>('designCatalog') : Promise.resolve(null),
+        can('library') || can('exams') || canAccessDiploma
+          ? loadIdbSnapshot<PublishedPosterDeck[]>('publishedPosters')
+          : Promise.resolve(null),
+        can('attendance') ? loadIdbSnapshot<HallBookingEntry[]>('hallBookings') : Promise.resolve(null),
+        can('attendance') ? loadIdbSnapshot<HallSeatCount[]>('hallSeatCounts') : Promise.resolve(null),
       ]);
 
       if (!cachedSettings && !cachedGroups && !cachedStudents) {
@@ -980,6 +1228,16 @@ export default function App() {
       if (cachedVideoProgress) setVideoProgress(cachedVideoProgress.data);
       if (cachedWhiteboards) setWhiteboards(cachedWhiteboards.data);
       if (cachedTransferRequests) setPaymentTransferRequests(cachedTransferRequests.data);
+      if (cachedCurriculumEntries) setCurriculumEntries(cachedCurriculumEntries.data);
+      if (cachedCurriculumSyncRuns) setCurriculumSyncRuns(cachedCurriculumSyncRuns.data);
+      if (cachedCurriculumNotebooks) setCurriculumNotebooks(cachedCurriculumNotebooks.data);
+      if (cachedGeneratedProducts) setGeneratedProducts(cachedGeneratedProducts.data);
+      if (cachedProductionJobs) setProductionJobs(cachedProductionJobs.data);
+      if (cachedClassificationPrefs) setClassificationPreferences(cachedClassificationPrefs.data);
+      if (cachedDesignCatalog) setDesignCatalog(cachedDesignCatalog.data);
+      if (cachedPublishedPosters) setPublishedPosterDecks(cachedPublishedPosters.data);
+      if (cachedHallBookings) setHallBookings(cachedHallBookings.data);
+      if (cachedHallSeatCounts) setHallSeatCounts(cachedHallSeatCounts.data);
       return true;
     },
     []
@@ -1091,6 +1349,16 @@ export default function App() {
           vpSnap,
           wbSnap,
           ptrSnap,
+          curSnap,
+          curRunSnap,
+          nbSnap,
+          prodSnap,
+          jobSnap,
+          prefSnap,
+          catSnap,
+          pubPosterSnap,
+          hallBkSnap,
+          hallSeatSnap,
         ] = await Promise.all([
           canLoadStudents ? listCol('students') : Promise.resolve(emptySnap),
           can('attendance') ? listCol('scheduleSlots') : Promise.resolve(emptySnap),
@@ -1147,6 +1415,16 @@ export default function App() {
           can('exams') || can('students') ? listCol('videoProgress') : Promise.resolve(emptySnap),
           can('library') || can('exams') ? listCol('smartWhiteboards') : Promise.resolve(emptySnap),
           can('payments') ? listCol('paymentTransferRequests') : Promise.resolve(emptySnap),
+          can('library') || can('exams') ? listCol('curriculumEntries') : Promise.resolve(emptySnap),
+          can('library') || can('exams') ? listCol('curriculumSyncRuns') : Promise.resolve(emptySnap),
+          can('library') || can('exams') ? listCol('curriculumNotebooks') : Promise.resolve(emptySnap),
+          can('library') || can('exams') ? listCol('generatedProducts') : Promise.resolve(emptySnap),
+          can('library') || can('exams') ? listCol('productionJobs') : Promise.resolve(emptySnap),
+          can('library') || can('exams') ? listCol('classificationPreferences') : Promise.resolve(emptySnap),
+          can('library') || can('exams') ? listCol('designCatalog') : Promise.resolve(emptySnap),
+          can('library') || can('exams') || canAccessDiploma ? listCol('publishedPosters') : Promise.resolve(emptySnap),
+          can('attendance') ? listCol('hallBookings') : Promise.resolve(emptySnap),
+          can('attendance') ? listCol('hallSeatCounts') : Promise.resolve(emptySnap),
         ]);
 
         const stuList = stuSnap.docs.map((d) => d.data() as Student);
@@ -1370,6 +1648,39 @@ export default function App() {
         const ptrList = ptrSnap.docs
           .map((d) => d.data() as PaymentTransferRequest)
           .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+        const curList = curSnap.docs
+          .map((d) => d.data() as CurriculumEntry)
+          .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+        const curRunList = curRunSnap.docs
+          .map((d) => d.data() as CurriculumSyncRun)
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+        const nbList = nbSnap.docs
+          .map((d) => d.data() as CurriculumNotebook)
+          .sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+        const prodList = prodSnap.docs
+          .map((d) => d.data() as GeneratedContentProduct)
+          .sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+        const jobList = jobSnap.docs
+          .map((d) => d.data() as ProductionJob)
+          .sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+        const prefList = prefSnap.docs
+          .map((d) => d.data() as ClassificationPreference)
+          .sort((a, b) => (b.usageCount || 0) - (a.usageCount || 0));
+        const rawCatalogList = catSnap.docs.map((d) => d.data() as DesignCatalogTemplate);
+        const pubPosterList = pubPosterSnap.docs
+          .map((d) => d.data() as PublishedPosterDeck)
+          .sort((a, b) => (b.updatedAt || b.createdAt || '').localeCompare(a.updatedAt || a.createdAt || ''));
+        const hallBkList = hallBkSnap.docs
+          .map((d) => d.data() as HallBookingEntry)
+          .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+        const hallSeatList = hallSeatSnap.docs.map((d) => d.data() as HallSeatCount);
+        const mergedCatalog =
+          can('library') || can('exams')
+            ? await ensureDesignCatalogSeeded(rawCatalogList).catch(() => DEFAULT_DESIGN_CATALOG_TEMPLATES)
+            : DEFAULT_DESIGN_CATALOG_TEMPLATES;
+
+        const finalCurList = curList;
+        const finalLibList = libList;
 
         setStudents(stuList);
         setSchedule(schList);
@@ -1377,7 +1688,7 @@ export default function App() {
         setEvaluations(evalList);
         setPayments(payList);
         setExpenses(expList);
-        setLibraryItems(libList);
+        setLibraryItems(finalLibList);
         setQuestionBank(qbList);
         setExams(exList);
         setExamTemplates(tplList);
@@ -1402,6 +1713,16 @@ export default function App() {
         setVideoProgress(vpList);
         setWhiteboards(wbList);
         setPaymentTransferRequests(ptrList);
+        setCurriculumEntries(finalCurList);
+        setCurriculumSyncRuns(curRunList);
+        setCurriculumNotebooks(nbList);
+        setGeneratedProducts(prodList);
+        setProductionJobs(jobList);
+        setClassificationPreferences(prefList);
+        setPublishedPosterDecks(pubPosterList);
+        setHallBookings(hallBkList);
+        setHallSeatCounts(hallSeatList);
+        setDesignCatalog(mergedCatalog);
         if (canAccessDiploma) {
           setDiplomaTracks(dipTrackList);
           setDiplomaCohorts(dipCohortList);
@@ -1490,7 +1811,7 @@ export default function App() {
           can('attendance') ? saveIdbSnapshot('evaluations', evalList) : Promise.resolve(),
           can('payments') ? saveIdbSnapshot('payments', payList) : Promise.resolve(),
           can('payments') ? saveIdbSnapshot('expenses', expList) : Promise.resolve(),
-          can('library') || can('exams') ? saveIdbSnapshot('libraryItems', libList) : Promise.resolve(),
+          can('library') || can('exams') ? saveIdbSnapshot('libraryItems', finalLibList) : Promise.resolve(),
           can('exams') ? saveIdbSnapshot('questionBank', qbList) : Promise.resolve(),
           can('exams') ? saveIdbSnapshot('exams', exList) : Promise.resolve(),
           can('exams') ? saveIdbSnapshot('examTemplates', tplList) : Promise.resolve(),
@@ -1525,6 +1846,22 @@ export default function App() {
           can('exams') || can('students') ? saveIdbSnapshot('videoProgress', vpList) : Promise.resolve(),
           can('library') || can('exams') ? saveIdbSnapshot('smartWhiteboards', wbList) : Promise.resolve(),
           can('payments') ? saveIdbSnapshot('paymentTransferRequests', ptrList) : Promise.resolve(),
+          can('library') || can('exams') ? saveIdbSnapshot('curriculumEntries', finalCurList) : Promise.resolve(),
+          can('library') || can('exams') ? saveIdbSnapshot('curriculumSyncRuns', curRunList) : Promise.resolve(),
+          can('library') || can('exams') ? saveIdbSnapshot('curriculumNotebooks', nbList) : Promise.resolve(),
+          can('library') || can('exams') ? saveIdbSnapshot('generatedProducts', prodList) : Promise.resolve(),
+          can('library') || can('exams') ? saveIdbSnapshot('productionJobs', jobList) : Promise.resolve(),
+          can('library') || can('exams') ? saveIdbSnapshot('classificationPreferences', prefList) : Promise.resolve(),
+          can('library') || can('exams') ? saveIdbSnapshot('designCatalog', mergedCatalog) : Promise.resolve(),
+          can('library') || can('exams') || canAccessDiploma
+            ? saveIdbSnapshot('publishedPosters', pubPosterList as unknown as Record<string, unknown>[])
+            : Promise.resolve(),
+          can('attendance')
+            ? saveIdbSnapshot('hallBookings', hallBkList as unknown as Record<string, unknown>[])
+            : Promise.resolve(),
+          can('attendance')
+            ? saveIdbSnapshot('hallSeatCounts', hallSeatList as unknown as Record<string, unknown>[])
+            : Promise.resolve(),
         ]);
         setLastSyncTimestamp();
       } catch (err) {
@@ -2358,6 +2695,7 @@ export default function App() {
         results: 'exams',
         ai_assistant: 'exams',
         library: 'library',
+        poster_studio: 'library',
         video_studio: 'library',
         smart_whiteboard: 'library',
         settings: 'settings',
@@ -2365,6 +2703,9 @@ export default function App() {
         teacher_diploma: 'teacher_diploma',
         source_vault: 'settings',
         command_center: 'settings',
+        curriculum_hub: 'library',
+        design_catalog: 'library',
+        production_center: 'library',
       };
       return effectiveAssistantPermissions.includes(permMap[sectionId]);
     },
@@ -2840,7 +3181,13 @@ export default function App() {
   }
 
   // Student or Parent Portal Shell
-  if (!isShowcaseMode && firebaseUser && (role === 'student' || role === 'parent') && userLink) {
+  if (
+    !isShowcaseMode &&
+    firebaseUser &&
+    firebaseUser.emailVerified &&
+    (role === 'student' || role === 'parent') &&
+    userLink
+  ) {
     return (
       <div className="min-h-screen w-full max-w-full overflow-x-clip flex flex-col bg-slate-50 dark:bg-[#071120] text-slate-900 dark:text-slate-100">
         {gmpQuotaBanner}
@@ -2848,9 +3195,15 @@ export default function App() {
           <div className="max-w-7xl w-full mx-auto px-3 sm:px-6 h-14 flex items-center justify-between gap-2 sm:gap-4">
             <div className="flex items-center gap-3 min-w-0">
               <BrandEmblem size="sm" />
-              <span className="font-display font-bold text-sm sm:text-base text-[#0A192F] dark:text-[#D4AF37] truncate">
-                𝓜𝓡. 𝒜𝒽𝓂𝑒𝒹 𝒜𝒷𝑜𝑜
-              </span>
+              <div className="min-w-0">
+                <span className="block font-display font-bold text-sm sm:text-base text-[#0A192F] dark:text-[#D4AF37] truncate">
+                  𝓜𝓡. 𝒜𝒽𝓂𝑒𝒹 𝒜𝒷𝑜𝑜
+                </span>
+                <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                  <ShieldCheck className="w-3 h-3 shrink-0" />
+                  <span>{role === 'parent' ? 'بوابة ولي الأمر · متابعة موثّقة' : 'بوابة الطالب · جلسة محمية'}</span>
+                </span>
+              </div>
             </div>
             <div className="flex items-center gap-2 shrink-0">
               <button
@@ -3152,6 +3505,10 @@ export default function App() {
     setPlatformInvites(nextInvites);
     void saveIdbSnapshot('platformInvites', nextInvites);
   };
+
+  if (!isShowcaseMode && (!firebaseUser?.emailVerified || role !== 'teacher')) {
+    return null;
+  }
 
   return (
     <div className="min-h-screen w-full max-w-full overflow-x-clip flex bg-slate-50 dark:bg-[#071120] text-slate-900 dark:text-slate-100">
@@ -3568,11 +3925,24 @@ export default function App() {
                   evaluations={evaluations}
                   announcements={announcements}
                   makeupRequests={makeupRequests}
+                  exams={exams}
+                  attempts={attempts}
+                  payments={payments}
+                  libraryItems={libraryItems}
+                  whiteboards={whiteboards}
+                  publishedPosterDecks={publishedPosterDecks}
+                  questionBank={questionBank}
+                  settings={settings}
+                  hallBookings={hallBookings}
+                  hallSeatCounts={hallSeatCounts}
+                  onNavigateToSection={(section, sub) => executeNavigation(section, sub)}
                   initialSubTab={
                     sectionSubAction === 'attendance' ||
                     sectionSubAction === 'makeups' ||
                     sectionSubAction === 'attendance_reports'
                       ? 'attendance'
+                      : sectionSubAction === 'halls'
+                      ? 'halls'
                       : sectionSubAction === 'evaluations'
                       ? 'evaluations'
                       : 'schedule'
@@ -3609,10 +3979,52 @@ export default function App() {
                   groups={groups}
                   subjects={settings.subjects}
                   customFolders={settings.customLibraryFolders}
+                  settings={settings}
+                  curriculumEntries={curriculumEntries}
+                  curriculumNotebooks={curriculumNotebooks}
+                  generatedProducts={generatedProducts}
+                  classificationPreferences={classificationPreferences}
+                  questionBank={questionBank}
+                  exams={exams}
+                  designCatalog={designCatalog}
+                  publishedPosterDecks={publishedPosterDecks}
+                  diplomaSources={diplomaSources}
+                  diplomaDepartments={diplomaDepartments}
+                  diplomaCourses={diplomaCourses}
+                  isOwner={isActualOwner}
                   initialAddOpen={sectionSubAction === 'upload'}
                   subAction={sectionSubAction}
                   subActionNonce={subActionNonce}
                   onRefresh={shellRefresh}
+                  onPatchLibraryAndCurriculum={(patch) => {
+                    if (patch.libraryItems) setLibraryItems(patch.libraryItems);
+                    if (patch.curriculumEntries) setCurriculumEntries(patch.curriculumEntries);
+                    if (patch.settings) setSettings(patch.settings);
+                  }}
+                  onNavigateToSection={(sec, sub) => navigateTo(sec, sub)}
+                  onOpenProductionCenter={(prefill) => {
+                    setProductionCenterPrefill(prefill || null);
+                    navigateTo('production_center');
+                  }}
+                  onOpenPosterDeckInStudio={(deck) => {
+                    setPosterPrefill({
+                      title: deck.title,
+                      rawText: '',
+                      mode: 'auto',
+                      subject: deck.subject,
+                      grade: deck.grade,
+                      stage: deck.stage,
+                      system: deck.system,
+                      blueprint: deck.blueprint,
+                      publishedDeckId: deck.id,
+                      ...(deck.academicYear ? { academicYear: deck.academicYear } : {}),
+                      ...(deck.curriculumId ? { curriculumId: deck.curriculumId } : {}),
+                      ...(deck.curriculumVersionId ? { curriculumVersionId: deck.curriculumVersionId } : {}),
+                      ...(deck.curriculumSourceIds ? { curriculumSourceIds: deck.curriculumSourceIds } : {}),
+                      ...(deck.designTemplateId ? { designTemplateId: deck.designTemplateId } : {}),
+                    });
+                    navigateTo('poster_studio');
+                  }}
                   onCreateExamFromItem={(item) => {
                     setPreselectedLibraryItems(null);
                     setPreselectedLibraryItem(item);
@@ -3623,7 +4035,175 @@ export default function App() {
                     setPreselectedLibraryItems(itemsList);
                     navigateTo('exams', 'factory');
                   }}
+                  onOpenItemInPosterStudio={(item) => {
+                    setPosterPrefill({
+                      title: item.title,
+                      rawText: item.extractedText || '',
+                      mode:
+                        item.contentType === 'مراجعة'
+                          ? 'final_revision'
+                          : item.contentType === 'ملخص'
+                          ? 'infographic_split'
+                          : 'auto',
+                      subject: item.subject,
+                      grade: item.grade,
+                      stage: item.stage,
+                      system: item.system,
+                      ...(item.academicYear ? { academicYear: item.academicYear } : {}),
+                      ...(item.curriculumId ? { curriculumId: item.curriculumId } : {}),
+                      ...(item.curriculumVersionId ? { curriculumVersionId: item.curriculumVersionId } : {}),
+                      ...(item.curriculumSourceIds ? { curriculumSourceIds: item.curriculumSourceIds } : {}),
+                      ...(item.designTemplateId ? { designTemplateId: item.designTemplateId } : {}),
+                    });
+                    navigateTo('poster_studio');
+                  }}
+                  onOpenPosterPrefillInStudio={(prefill) => {
+                    setPosterPrefill(prefill);
+                    navigateTo('poster_studio');
+                  }}
                   notify={notify}
+                />
+              )}
+              {activeSection === 'curriculum_hub' && isSectionPermitted('curriculum_hub') && (
+                <CurriculumHubView
+                  curriculumEntries={curriculumEntries}
+                  syncRuns={curriculumSyncRuns}
+                  designCatalog={designCatalog}
+                  curriculumNotebooks={curriculumNotebooks}
+                  libraryItems={libraryItems}
+                  settings={settings}
+                  isOwner={
+                    !assistantPermissions &&
+                    !isShowcaseMode &&
+                    Boolean(
+                      firebaseUser?.emailVerified &&
+                        (firebaseUser.email || '').toLowerCase() === OWNER_EMAIL
+                    )
+                  }
+                  readOnlyDemo={isShowcaseMode}
+                  onRefresh={shellRefresh}
+                  onPatchLocalState={(patch) => {
+                    if (patch.curriculumEntries) setCurriculumEntries(patch.curriculumEntries);
+                    if (patch.syncRuns) setCurriculumSyncRuns(patch.syncRuns);
+                    if (patch.settings) setSettings(patch.settings);
+                  }}
+                  onLaunchPoster={(prefill) => {
+                    setPosterPrefill(prefill);
+                    navigateTo('poster_studio');
+                  }}
+                  onOpenProductionCenter={() => navigateTo('production_center')}
+                  onCreateExamFromCurriculum={(entry) => {
+                    const syntheticItem: LibraryItem = {
+                      id: `cur_item_${entry.id}`,
+                      title: `${entry.unit} — ${entry.lesson}`,
+                      stage: entry.stage,
+                      grade: entry.grade,
+                      system: entry.educationSystem,
+                      subject: entry.subject,
+                      unit: entry.unit,
+                      lesson: entry.lesson,
+                      contentType: 'شرح',
+                      extractedText: `${entry.summary}\n\n${entry.extractedText}`,
+                      academicYear: entry.academicYear,
+                      curriculumId: entry.id,
+                      curriculumVersionId: entry.activeVersionNumber,
+                      curriculumSourceIds: (entry.sources || []).map((s) => s.id),
+                      createdAt: entry.createdAt,
+                    };
+                    setPreselectedLibraryItems(null);
+                    setPreselectedLibraryItem(syntheticItem);
+                    navigateTo('exams', 'factory');
+                  }}
+                  notify={notify}
+                />
+              )}
+              {activeSection === 'production_center' && isSectionPermitted('production_center') && (
+                <ProductionCenterView
+                  settings={settings}
+                  curriculumEntries={curriculumEntries}
+                  libraryItems={libraryItems}
+                  designCatalog={designCatalog}
+                  curriculumNotebooks={curriculumNotebooks}
+                  generatedProducts={generatedProducts}
+                  productionJobs={productionJobs}
+                  initialPrefill={productionCenterPrefill}
+                  onClearPrefill={() => setProductionCenterPrefill(null)}
+                  readOnlyDemo={isShowcaseMode}
+                  onPatchLocalState={(patch) => {
+                    if (patch.settings) {
+                      setSettings(patch.settings);
+                      void saveIdbSnapshot('settings', patch.settings);
+                    }
+                    if (patch.curriculumNotebooks) {
+                      setCurriculumNotebooks(patch.curriculumNotebooks);
+                      void saveIdbSnapshot(
+                        'curriculumNotebooks',
+                        patch.curriculumNotebooks as unknown as Record<string, unknown>[]
+                      );
+                    }
+                    if (patch.generatedProducts) {
+                      setGeneratedProducts(patch.generatedProducts);
+                      void saveIdbSnapshot(
+                        'generatedProducts',
+                        patch.generatedProducts as unknown as Record<string, unknown>[]
+                      );
+                    }
+                    if (patch.productionJobs) {
+                      setProductionJobs(patch.productionJobs);
+                      void saveIdbSnapshot(
+                        'productionJobs',
+                        patch.productionJobs as unknown as Record<string, unknown>[]
+                      );
+                    }
+                  }}
+                  onRefresh={shellRefresh}
+                  onLaunchPoster={(prefill) => {
+                    setPosterPrefill(prefill);
+                    navigateTo('poster_studio');
+                  }}
+                  notify={notify}
+                />
+              )}
+              {activeSection === 'design_catalog' && isSectionPermitted('design_catalog') && (
+                <DesignCatalogView
+                  templates={designCatalog}
+                  isOwner={
+                    !assistantPermissions &&
+                    !isShowcaseMode &&
+                    Boolean(
+                      firebaseUser?.emailVerified &&
+                        (firebaseUser.email || '').toLowerCase() === OWNER_EMAIL
+                    )
+                  }
+                  readOnlyDemo={isShowcaseMode}
+                  onUpdateCatalog={(nextCat) => {
+                    setDesignCatalog(nextCat);
+                    void saveIdbSnapshot('designCatalog', nextCat as unknown as Record<string, unknown>[]);
+                  }}
+                  onRefresh={shellRefresh}
+                  onLaunchPosterWithTemplate={(prefill) => {
+                    setPosterPrefill(prefill);
+                    navigateTo('poster_studio');
+                  }}
+                  notify={notify}
+                />
+              )}
+              {activeSection === 'poster_studio' && isSectionPermitted('poster_studio') && (
+                <PosterStudioView
+                  libraryItems={libraryItems}
+                  exams={exams}
+                  curriculumEntries={curriculumEntries}
+                  designCatalog={designCatalog}
+                  diplomaSources={diplomaSources}
+                  diplomaExams={diplomaExams}
+                  diplomaDepartments={diplomaDepartments}
+                  diplomaCourses={diplomaCourses}
+                  settings={settings}
+                  prefill={posterPrefill}
+                  onClearPrefill={() => setPosterPrefill(null)}
+                  onRefresh={shellRefresh}
+                  notify={notify}
+                  initialStudioTab={sectionSubAction === 'archive' ? 'archive' : 'studio'}
                 />
               )}
               {activeSection === 'exams' && isSectionPermitted('exams') && (
@@ -3635,6 +4215,8 @@ export default function App() {
                   groups={groups}
                   students={students}
                   settings={settings}
+                  curriculumEntries={curriculumEntries}
+                  designCatalog={designCatalog}
                   videoLessons={videoLessons}
                   whiteboards={whiteboards}
                   preselectedLibraryItem={preselectedLibraryItem}
@@ -3658,6 +4240,32 @@ export default function App() {
                   subActionNonce={subActionNonce}
                   readOnlyDemo={isShowcaseMode}
                   onOpenExamForStudentsRunner={handleOpenExamForStudentsRunner}
+                  onOpenExamInPosterStudio={(ex) => {
+                    const formatted = ex.questions
+                      .map((q, idx) => {
+                        const opts = (q.options || [])
+                          .map((o, oIdx) => `   ${['أ', 'ب', 'ج', 'د'][oIdx] || oIdx + 1}) ${o}`)
+                          .join('\n');
+                        const ans = q.correctAnswer ? `\n   الإجابة: ${q.correctAnswer}` : '';
+                        return `${idx + 1}. ${q.prompt}${opts ? `\n${opts}` : ''}${ans}`;
+                      })
+                      .join('\n\n');
+                    setPosterPrefill({
+                      title: ex.title,
+                      rawText: formatted,
+                      mode: 'exam_sheet',
+                      subject: ex.subject,
+                      grade: ex.grade,
+                      stage: ex.stage,
+                      system: ex.system,
+                      ...(ex.academicYear ? { academicYear: ex.academicYear } : {}),
+                      ...(ex.curriculumId ? { curriculumId: ex.curriculumId } : {}),
+                      ...(ex.curriculumVersionId ? { curriculumVersionId: ex.curriculumVersionId } : {}),
+                      ...(ex.curriculumSourceIds ? { curriculumSourceIds: ex.curriculumSourceIds } : {}),
+                      ...(ex.designTemplateId ? { designTemplateId: ex.designTemplateId } : {}),
+                    });
+                    navigateTo('poster_studio');
+                  }}
                   onRefresh={shellRefresh}
                   notify={notify}
                 />
@@ -3666,7 +4274,9 @@ export default function App() {
                 <QuestionBankView
                   questionBank={questionBank}
                   studentQuestions={studentQuestions}
+                  curriculumEntries={curriculumEntries}
                   subjects={settings.subjects}
+                  settings={settings}
                   subAction={sectionSubAction}
                   subActionNonce={subActionNonce}
                   onRefresh={shellRefresh}
@@ -3695,6 +4305,7 @@ export default function App() {
                   questionBank={questionBank}
                   remedialAssignments={remedialAssignments}
                   libraryItems={libraryItems}
+                  curriculumEntries={curriculumEntries}
                   homeworkSubmissions={homeworkSubmissions}
                   pointRewards={pointRewards}
                   subAction={sectionSubAction}
@@ -3714,9 +4325,24 @@ export default function App() {
                   achievementsList={achievementsList}
                   pointRewards={pointRewards}
                   liveQuizSessions={liveQuizSessions}
+                  settings={settings}
+                  curriculumEntries={curriculumEntries}
+                  designCatalog={designCatalog}
+                  diplomaDepartments={diplomaDepartments}
+                  diplomaCourses={diplomaCourses}
+                  initialTab={sectionSubAction === 'file_pipeline' ? 'file_pipeline' : undefined}
                   onOpenDraftInExamFactory={(draft) => {
                     setIncomingExamDraft(draft);
                     navigateTo('exams', 'factory');
+                  }}
+                  onCreateExamFromLibraryItems={(itemsList) => {
+                    setPreselectedLibraryItem(null);
+                    setPreselectedLibraryItems(itemsList);
+                    navigateTo('exams', 'factory');
+                  }}
+                  onOpenPosterInStudio={(prefill) => {
+                    setPosterPrefill(prefill);
+                    navigateTo('poster_studio');
                   }}
                   onRefresh={shellRefresh}
                   notify={notify}
@@ -3745,6 +4371,8 @@ export default function App() {
                   students={students}
                   groups={groups}
                   libraryItems={libraryItems}
+                  curriculumEntries={curriculumEntries}
+                  publishedPosterDecks={publishedPosterDecks}
                   exams={exams}
                   attempts={attempts}
                   questionBank={questionBank}
@@ -3835,6 +4463,11 @@ export default function App() {
                       ? () => navigateTo('source_vault')
                       : undefined
                   }
+                  onOpenProductionCenter={
+                    isSectionPermitted('production_center')
+                      ? () => navigateTo('production_center')
+                      : undefined
+                  }
                   notify={notify}
                 />
               )}
@@ -3866,6 +4499,11 @@ export default function App() {
                   attempts={attempts}
                   auditLogs={auditLogs}
                   assistants={assistants}
+                  libraryItems={libraryItems}
+                  announcements={announcements}
+                  curriculumEntries={curriculumEntries}
+                  curriculumNotebooks={curriculumNotebooks}
+                  generatedProducts={generatedProducts}
                   diplomaDepartments={diplomaDepartments}
                   diplomaMembers={diplomaMembers}
                   diplomaSources={diplomaSources}

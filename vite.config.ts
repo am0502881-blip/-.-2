@@ -126,10 +126,34 @@ export default defineConfig(() => {
         },
       },
     },
+    optimizeDeps: {
+      include: [
+        'react',
+        'react-dom',
+        'lucide-react',
+        'firebase/app',
+        'firebase/auth',
+        'firebase/firestore',
+        'jszip',
+        'html-to-image',
+        'qrcode',
+        'jsqr',
+        'jspdf',
+        '@vis.gl/react-google-maps',
+      ],
+    },
     server: {
       allowedHosts: true as const,
       hmr: process.env.DISABLE_HMR !== 'true',
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      warmup: {
+        clientFiles: [
+          './src/main.tsx',
+          './src/App.tsx',
+          './src/components/DashboardView.tsx',
+          './src/components/StudentParentPortal.tsx',
+        ],
+      },
     },
   };
 });

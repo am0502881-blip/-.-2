@@ -30,6 +30,7 @@ import {
   approveDiplomaTaskSubmission,
   confirmDiplomaTaskReceipt,
   deleteDiplomaTaskById,
+  extractDiplomaSourceTextFromFile,
   logDiplomaActivity,
   makeId,
   requestDiplomaTaskRevision,
@@ -224,30 +225,58 @@ export const DiplomaTasksCenterView: React.FC<DiplomaTasksCenterViewProps> = ({ 
     setTaskModalOpen(true);
   };
 
-  const handleUploadTaskPdf = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleUploadTaskPdf = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
-    if (file.size > 450000) {
-      ctx.notify(
-        'error',
-        'الحد الأقصى لحجم ملف الـ PDF المرفق مباشرة هو 450 كيلوبايت — للملفات الكبيرة أضف رابط Google Drive في الخانة المجاورة.'
-      );
-      e.target.value = '';
+    if (file.size > 50 * 1024 * 1024) {
+      ctx.notify('error', 'الحد الأقصى لحجم الملف هو 50 ميجابايت.');
       return;
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setTAttachmentDataUrl(reader.result);
-        setTAttachmentFileName(file.name);
-        setTAttachmentFileMime(
-          file.type || (file.name.toLowerCase().endsWith('.pdf') ? 'application/pdf' : undefined)
+
+    const mime = file.type || (file.name.toLowerCase().endsWith('.pdf') ? 'application/pdf' : undefined);
+    setTAttachmentFileName(file.name);
+    setTAttachmentFileMime(mime);
+
+    if (file.size <= 450000) {
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === 'string') {
+          setTAttachmentDataUrl(reader.result);
+          ctx.notify('success', `تم إرفاق "${file.name}" جاهزاً للنشر.`);
+        }
+      };
+      reader.readAsDataURL(file);
+      return;
+    }
+
+    setTAttachmentDataUrl(undefined);
+    try {
+      const extracted = await extractDiplomaSourceTextFromFile(file);
+      if (extracted.extractedText) {
+        setTDesc((prev) =>
+          prev.trim()
+            ? `${prev.trim()}\n\n=== محتوى ملف: ${file.name} ===\n${extracted.extractedText}`
+            : extracted.extractedText
         );
-        ctx.notify('success', `تم إرفاق "${file.name}" جاهزاً للنشر.`);
+        ctx.notify(
+          'success',
+          `تم استخراج نص "${file.name}" وإضافته لوصف التكليف تلقائياً (ولحفظ النسخة الأصلية الكبيرة يمكنك لصق رابط Google Drive).`
+        );
+      } else {
+        ctx.notify(
+          'info',
+          extracted.warning || 'الملف يتجاوز 450 كيلوبايت — يمكنك إضافة رابط Google Drive في الخانة المجاورة.'
+        );
       }
-    };
-    reader.readAsDataURL(file);
-    e.target.value = '';
+    } catch (err) {
+      ctx.notify(
+        'error',
+        err instanceof Error
+          ? err.message
+          : 'تعذر استخراج نص الملف — أضف رابط Google Drive في الخانة المجاورة.'
+      );
+    }
   };
 
   const handleSaveTask = async (e: React.FormEvent) => {
@@ -316,24 +345,53 @@ export const DiplomaTasksCenterView: React.FC<DiplomaTasksCenterViewProps> = ({ 
     }
   };
 
-  const handleUploadSubmissionFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleUploadSubmissionFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
-    if (file.size > 450000) {
-      ctx.notify(
-        'error',
-        'الحد الأقصى لحجم ملف التكليف المباشر هو 450 كيلوبايت — يمكنك إرفاق رابط Drive للملفات الكبيرة.'
-      );
+    if (file.size > 50 * 1024 * 1024) {
+      ctx.notify('error', 'الحد الأقصى لحجم الملف هو 50 ميجابايت.');
       return;
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setSubFileDataUrl(reader.result);
-        setSubFileName(file.name);
+
+    setSubFileName(file.name);
+    if (file.size <= 450000) {
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === 'string') {
+          setSubFileDataUrl(reader.result);
+          ctx.notify('success', `تم إرفاق ملف الحل "${file.name}".`);
+        }
+      };
+      reader.readAsDataURL(file);
+      return;
+    }
+
+    setSubFileDataUrl(undefined);
+    try {
+      const extracted = await extractDiplomaSourceTextFromFile(file);
+      if (extracted.extractedText) {
+        setSubNote((prev) =>
+          prev.trim()
+            ? `${prev.trim()}\n\n=== نص مرفق: ${file.name} ===\n${extracted.extractedText}`
+            : extracted.extractedText
+        );
+        ctx.notify(
+          'success',
+          `تم استخراج نص "${file.name}" وإدراجه في إجابة التكليف تلقائياً (أضف رابط Drive إذا أردت إرسال النسخة الأصلية).`
+        );
+      } else {
+        ctx.notify(
+          'info',
+          extracted.warning || 'الملف يتجاوز 450 كيلوبايت — يمكنك إرفاق رابط Drive للملف الكبير.'
+        );
       }
-    };
-    reader.readAsDataURL(file);
+    } catch (err) {
+      ctx.notify(
+        'error',
+        err instanceof Error ? err.message : 'تعذر قراءة الملف المرفق.'
+      );
+    }
   };
 
   const handleStudentSubmitTask = async (mode: 'in_progress' | 'submit') => {
@@ -875,7 +933,12 @@ export const DiplomaTasksCenterView: React.FC<DiplomaTasksCenterViewProps> = ({ 
                   <label className="cursor-pointer inline-flex items-center gap-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-bold">
                     <Upload className="w-3.5 h-3.5 text-[#C89B3C]" />
                     <span>{subFileName || 'إرفاق ملف الحل'}</span>
-                    <input type="file" onChange={handleUploadSubmissionFile} className="hidden" />
+                    <input
+                      type="file"
+                      accept="application/pdf,.pdf,.docx,.pptx,.txt,.md,image/*"
+                      onChange={handleUploadSubmissionFile}
+                      className="hidden"
+                    />
                   </label>
                   <input
                     type="url"
@@ -1279,11 +1342,11 @@ export const DiplomaTasksCenterView: React.FC<DiplomaTasksCenterViewProps> = ({ 
                   <span>
                     {tAttachmentDataUrl
                       ? `مرفق: ${tAttachmentFileName || 'ملف PDF'}`
-                      : 'رفع ملف PDF / Word (حتى 450 كيلوبايت)'}
+                      : 'رفع ملف PDF / Word (حتى 50 ميجابايت)'}
                   </span>
                   <input
                     type="file"
-                    accept=".pdf,.docx,.txt,image/*"
+                    accept="application/pdf,.pdf,.docx,.pptx,.txt,.md,image/*"
                     onChange={handleUploadTaskPdf}
                     className="hidden"
                   />

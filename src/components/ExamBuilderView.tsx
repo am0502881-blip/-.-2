@@ -13,6 +13,8 @@ import {
   Globe,
   GripVertical,
   History,
+  Image as ImageIcon,
+  Layers,
   LayoutTemplate,
   Play,
   Plus,
@@ -22,7 +24,7 @@ import {
 } from 'lucide-react';
 import { doc, getDoc } from 'firebase/firestore';
 import { db, getAuthHeader } from '../lib/firebase';
-import { copyTextSafely, formatUserError } from '../lib/clipboard';
+import { copyTextSafely, formatUserError, safeParseJsonResponse } from '../lib/clipboard';
 import {
   ALL_GRADES,
   COGNITIVE_SKILLS,
@@ -57,9 +59,13 @@ import {
   saveExamWithSealedAnswerKey,
   saveQuestionBankItem,
 } from '../services/platformService';
+import type { CurriculumEntry } from '../types/curriculum';
+import { DEFAULT_ACADEMIC_YEARS } from '../types/curriculum';
+import type { DesignCatalogTemplate } from '../types/designCatalog';
 import { ConfirmModal } from './TeacherBrand';
 import { PaperDesignStudio } from './PaperDesignStudio';
 import { GoogleAiAuditPanel, GoogleWebSearchModal } from './GoogleAIAssistantBar';
+import { ThreeLevelExamGeneratorModal } from './ThreeLevelExamGeneratorModal';
 
 export interface DraftQuestion extends QuestionItem {
   correctAnswer: string;
@@ -83,6 +89,8 @@ interface ExamBuilderViewProps {
   groups: Group[];
   students: Student[];
   settings: PlatformSettings;
+  curriculumEntries?: CurriculumEntry[];
+  designCatalog?: DesignCatalogTemplate[];
   videoLessons?: VideoLesson[];
   whiteboards?: SmartWhiteboard[];
   preselectedLibraryItem?: LibraryItem | null;
@@ -95,6 +103,7 @@ interface ExamBuilderViewProps {
   subActionNonce?: number;
   readOnlyDemo?: boolean;
   onOpenExamForStudentsRunner?: (examId: string) => void;
+  onOpenExamInPosterStudio?: (exam: Exam) => void;
   onRefresh: () => Promise<void>;
   notify: (type: 'success' | 'error' | 'info', text: string) => void;
 }
@@ -107,6 +116,8 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
   groups,
   students,
   settings,
+  curriculumEntries = [],
+  designCatalog = [],
   videoLessons = [],
   whiteboards = [],
   preselectedLibraryItem,
@@ -119,6 +130,7 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
   subActionNonce,
   readOnlyDemo = false,
   onOpenExamForStudentsRunner,
+  onOpenExamInPosterStudio,
   onRefresh,
   notify,
 }) => {
@@ -142,6 +154,23 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
   const [subject, setSubject] = useState(preselectedLibraryItem?.subject || 'اللغة العربية');
   const [unit, setUnit] = useState(preselectedLibraryItem?.unit || '');
   const [lesson, setLesson] = useState(preselectedLibraryItem?.lesson || '');
+  const [academicYear, setAcademicYear] = useState(
+    preselectedLibraryItem?.academicYear || settings.academicYears?.[0] || DEFAULT_ACADEMIC_YEARS[0]
+  );
+  const [curriculumId, setCurriculumId] = useState(preselectedLibraryItem?.curriculumId || '');
+  const [selectedCurriculumIds, setSelectedCurriculumIds] = useState<string[]>(
+    preselectedLibraryItem?.curriculumId ? [preselectedLibraryItem.curriculumId] : []
+  );
+  const [curriculumVersionId, setCurriculumVersionId] = useState<number | undefined>(
+    preselectedLibraryItem?.curriculumVersionId
+  );
+  const [curriculumSourceIds, setCurriculumSourceIds] = useState<string[]>(
+    preselectedLibraryItem?.curriculumSourceIds || []
+  );
+  const [designTemplateId, setDesignTemplateId] = useState(
+    preselectedLibraryItem?.designTemplateId || ''
+  );
+  const [catalogPaperDesign, setCatalogPaperDesign] = useState<PaperDesignConfig | undefined>(undefined);
 
   // Multi-lesson weights & skills & difficulty mix
   const [selectedLibraryIds, setSelectedLibraryIds] = useState<string[]>(
@@ -191,6 +220,7 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
   const [unlockExamId, setUnlockExamId] = useState('');
   const [unlockExamMinPct, setUnlockExamMinPct] = useState(60);
   const [webSearchOpen, setWebSearchOpen] = useState(false);
+  const [threeLevelOpen, setThreeLevelOpen] = useState(false);
 
   // Templates & Studio
   const [templateName, setTemplateName] = useState('');
@@ -361,6 +391,11 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
     const ids = itemsToApply.map((i) => i.id);
     setSelectedLibraryIds(ids);
     recomputeWeightsFromIds(ids);
+    setAcademicYear(first.academicYear || settings.academicYears?.[0] || DEFAULT_ACADEMIC_YEARS[0]);
+    setCurriculumId(first.curriculumId || '');
+    setCurriculumVersionId(first.curriculumVersionId);
+    setCurriculumSourceIds(first.curriculumSourceIds || []);
+    setDesignTemplateId(first.designTemplateId || '');
     setStrictSourceOnly(true);
     const uniqueLessons = Array.from(new Set(itemsToApply.map((i) => i.lesson || i.title).filter(Boolean)));
     setExamTitle(
@@ -421,12 +456,59 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
     );
   };
 
-  const handleGenerateWithAI = async () => {
-    const selectedSources = libraryItems.filter((i) => selectedLibraryIds.includes(i.id));
-    const combinedText = selectedSources.map((s) => `【${s.title}】\n${s.extractedText}`).join('\n\n');
+  const approvedCurriculumEntries = useMemo(
+    () =>
+      curriculumEntries.filter(
+        (c) => c.status === 'معتمد' || c.approvalStatus === 'approved' || c.approvedForOutputs
+      ),
+    [curriculumEntries]
+  );
 
-    if (strictSourceOnly && combinedText.trim().length < 30) {
-      notify('error', 'يرجى تحديد مصدر واحد على الأقل من المكتبة التعليمية لتوليد الأسئلة منه.');
+  const selectedCurriculumEntry = useMemo(
+    () => approvedCurriculumEntries.find((c) => c.id === curriculumId) || null,
+    [approvedCurriculumEntries, curriculumId]
+  );
+
+  const handleSelectApprovedCurriculum = (entryId: string) => {
+    setCurriculumId(entryId);
+    const entry = approvedCurriculumEntries.find((c) => c.id === entryId);
+    if (!entry) {
+      setCurriculumVersionId(undefined);
+      setCurriculumSourceIds([]);
+      return;
+    }
+    setStage(entry.stage as StageType);
+    setGrade(entry.grade);
+    setSystem(entry.educationSystem);
+    setSubject(entry.subject);
+    setUnit(entry.unit);
+    setLesson(entry.lesson);
+    setAcademicYear(entry.academicYear);
+    setCurriculumVersionId(entry.activeVersionNumber);
+    setCurriculumSourceIds((entry.sources || []).map((s) => s.id));
+    if (!examTitle.trim()) {
+      setExamTitle(`${examCategory} — ${entry.lesson} (${entry.grade})`);
+    }
+  };
+
+  const handleGenerateWithAI = async (overrideStrictSourceOnly?: boolean) => {
+    const effectiveStrict = overrideStrictSourceOnly ?? strictSourceOnly;
+    const selectedSources = libraryItems.filter((i) => selectedLibraryIds.includes(i.id));
+    const libraryBlock = selectedSources.map((s) => `【${s.title}】\n${s.extractedText}`).join('\n\n');
+    const combinedCurIds = Array.from(
+      new Set([...(curriculumId ? [curriculumId] : []), ...selectedCurriculumIds])
+    );
+    const chosenCurEntries = curriculumEntries.filter((c) => combinedCurIds.includes(c.id));
+    const approvedBlock = chosenCurEntries
+      .map(
+        (cur) =>
+          `【منهج معتمد: ${cur.unit} — ${cur.lesson} (${cur.educationSystem} / ${cur.academicYear})】\n${cur.summary || ''}\n${cur.extractedText || ''}`
+      )
+      .join('\n\n');
+    const combinedText = [approvedBlock, libraryBlock].filter(Boolean).join('\n\n');
+
+    if (effectiveStrict && combinedText.trim().length < 30) {
+      notify('error', 'يرجى تحديد مصدر واحد من المكتبة أو درس/وحدة من مركز المناهج لتوليد الأسئلة منه.');
       return;
     }
 
@@ -447,19 +529,19 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
           questionCount,
           questionTypes: selectedQTypes,
           totalMarks,
-          strictSourceOnly,
+          strictSourceOnly: effectiveStrict,
           difficultyMix,
           targetSkills,
           lessonWeights,
         }),
       });
-      const data = (await resp.json()) as {
+      const data = await safeParseJsonResponse<{
         questions?: DraftQuestion[];
         totalTokensUsed?: number;
         error?: string;
-      };
+      }>(resp);
       if (!resp.ok || !data.questions) {
-        notify('error', data.error || 'فشل إنشاء الامتحان بالذكاء الاصطناعي.');
+        notify('error', formatUserError(data.error, 'فشل إنشاء الامتحان بالذكاء الاصطناعي.'));
         return;
       }
       setDraftQuestions(data.questions);
@@ -583,8 +665,13 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
         targetSkills,
         sourceLibraryIds: selectedLibraryIds,
       },
-      paperDesign: existing?.paperDesign || settings.defaultPaperDesign || DEFAULT_PAPER_DESIGN,
+      paperDesign: catalogPaperDesign || existing?.paperDesign || settings.defaultPaperDesign || DEFAULT_PAPER_DESIGN,
       versions: existing?.versions || [],
+      ...(academicYear ? { academicYear } : {}),
+      ...(curriculumId ? { curriculumId } : {}),
+      ...(curriculumVersionId ? { curriculumVersionId } : {}),
+      ...(curriculumSourceIds.length > 0 ? { curriculumSourceIds } : {}),
+      ...(designTemplateId ? { designTemplateId } : {}),
       createdAt: existing?.createdAt || new Date().toISOString(),
     };
 
@@ -673,7 +760,12 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
           published: false,
           instructions,
           variantLabel: label,
-          paperDesign: settings.defaultPaperDesign || DEFAULT_PAPER_DESIGN,
+          paperDesign: catalogPaperDesign || settings.defaultPaperDesign || DEFAULT_PAPER_DESIGN,
+          ...(academicYear ? { academicYear } : {}),
+          ...(curriculumId ? { curriculumId } : {}),
+          ...(curriculumVersionId ? { curriculumVersionId } : {}),
+          ...(curriculumSourceIds.length > 0 ? { curriculumSourceIds } : {}),
+          ...(designTemplateId ? { designTemplateId } : {}),
           createdAt: new Date().toISOString(),
         },
         shuffled.map((q) => ({
@@ -712,6 +804,10 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
         points: q.points,
         difficulty: q.difficulty,
         sourceTitle: examTitle || 'مصنع الامتحانات',
+        ...(academicYear ? { academicYear } : {}),
+        ...(curriculumId ? { curriculumId } : {}),
+        ...(curriculumVersionId ? { curriculumVersionId } : {}),
+        ...(curriculumSourceIds.length > 0 ? { curriculumSourceIds } : {}),
         createdAt: new Date().toISOString(),
       });
     }
@@ -795,6 +891,12 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
     setSubject(ex.subject);
     setUnit(ex.unit || '');
     setLesson(ex.lesson || '');
+    setAcademicYear(ex.academicYear || settings.academicYears?.[0] || DEFAULT_ACADEMIC_YEARS[0]);
+    setCurriculumId(ex.curriculumId || '');
+    setCurriculumVersionId(ex.curriculumVersionId);
+    setCurriculumSourceIds(ex.curriculumSourceIds || []);
+    setDesignTemplateId(ex.designTemplateId || '');
+    setCatalogPaperDesign(ex.paperDesign);
     setDurationMinutes(ex.durationMinutes);
     setTotalMarks(ex.totalMarks);
     setInstructions(ex.instructions || '');
@@ -866,6 +968,72 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
     } catch {
       notify('error', 'حدث خطأ أثناء تصدير Word.');
     }
+  };
+
+  const compressQuestionImageFile = (file: File): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const img = new window.Image();
+        img.onload = () => {
+          const maxDim = 900;
+          const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, Math.round(img.width * scale));
+          canvas.height = Math.max(1, Math.round(img.height * scale));
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            reject(new Error('Canvas context unavailable'));
+            return;
+          }
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          let out = canvas.toDataURL('image/jpeg', 0.78);
+          if (out.length > 180_000) {
+            out = canvas.toDataURL('image/jpeg', 0.56);
+          }
+          resolve(out);
+        };
+        img.onerror = () => reject(new Error('تعذر قراءة الصورة.'));
+        img.src = String(reader.result || '');
+      };
+      reader.onerror = () => reject(new Error('تعذر تحميل الصورة.'));
+      reader.readAsDataURL(file);
+    });
+
+  const handleExportDualABAndKeyWord = async (sourceExam?: Exam) => {
+    const baseExam = sourceExam || buildExamObject('أ').exam;
+    if (!baseExam.questions || baseExam.questions.length === 0) {
+      notify('error', 'لا توجد أسئلة لتصدير النماذج.');
+      return;
+    }
+    const shuffleArr = <T,>(arr: T[]) => {
+      const copy = [...arr];
+      for (let i = copy.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [copy[i], copy[j]] = [copy[j], copy[i]];
+      }
+      return copy;
+    };
+
+    const variantA: Exam = {
+      ...baseExam,
+      title: `${baseExam.title} — نموذج أ`,
+      variantLabel: 'أ',
+    };
+    const variantB: Exam = {
+      ...baseExam,
+      title: `${baseExam.title} — نموذج ب`,
+      variantLabel: 'ب',
+      questions: shuffleArr(baseExam.questions).map((q) => ({
+        ...q,
+        options: q.options && q.options.length > 2 ? shuffleArr(q.options) : q.options,
+      })),
+    };
+
+    notify('info', 'جاري تصدير نموذج أ ونموذج ب ونموذج الإجابة بصيغة Word...');
+    await handleExportWord(variantA, false);
+    await handleExportWord(variantB, false);
+    await handleExportWord(variantA, true);
   };
 
   const totalDraftMarks = useMemo(
@@ -943,7 +1111,117 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
 
       {/* TAB 1: PRO EXAM FACTORY */}
       {subTab === 'factory' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 no-print">
+        <div className="space-y-5 no-print">
+          {/* Ultra-Simple 1-Step Quick Exam Creator */}
+          <div className="rounded-2xl border border-[#C89B3C]/50 bg-gradient-to-l from-[#0A192F] to-[#13294B] text-white p-4 sm:p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Sparkles className="w-5 h-5 text-[#D4AF37]" />
+                <div>
+                  <h3 className="text-sm sm:text-base font-display font-bold text-[#FDE68A]">
+                    إنشاء امتحان سريع في خطوة واحدة
+                  </h3>
+                  <p className="text-[11px] text-slate-300">
+                    اختر المرحلة والمادة وعدد الأسئلة ثم اضغط إنشاء فوراً — بدون أسئلة مطوّلة أو تعقيد
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={generating}
+                onClick={() => {
+                  const hasSource =
+                    selectedLibraryIds.length > 0 || Boolean(curriculumId) || selectedCurriculumIds.length > 0;
+                  if (!hasSource && strictSourceOnly) {
+                    setStrictSourceOnly(false);
+                  }
+                  void handleGenerateWithAI(hasSource ? strictSourceOnly : false);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#D4AF37] text-[#0A192F] px-5 py-2.5 text-xs font-black hover:brightness-105 disabled:opacity-60 whitespace-nowrap"
+              >
+                <Sparkles className="w-4 h-4" />
+                <span>{generating ? 'جاري الإنشاء...' : 'أنشئ الامتحان فوراً'}</span>
+              </button>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2.5 text-xs">
+              <select
+                value={stage}
+                onChange={(e) => {
+                  const st = e.target.value as StageType;
+                  setStage(st);
+                  setGrade((GRADES_BY_STAGE[st] || ALL_GRADES)[0]);
+                }}
+                className="rounded-xl bg-white/10 border border-white/20 text-white px-2.5 py-2 font-bold [&>option]:text-slate-900"
+              >
+                {Array.from(new Set([...STAGES, ...(settings.stages || [])])).map((s) => (
+                  <option key={s} value={s}>{s}</option>
+                ))}
+              </select>
+              <select
+                value={grade}
+                onChange={(e) => setGrade(e.target.value)}
+                className="rounded-xl bg-white/10 border border-white/20 text-white px-2.5 py-2 font-bold [&>option]:text-slate-900"
+              >
+                {(GRADES_BY_STAGE[stage] || ALL_GRADES).map((g) => (
+                  <option key={g} value={g}>{g}</option>
+                ))}
+              </select>
+              <select
+                value={subject}
+                onChange={(e) => setSubject(e.target.value)}
+                className="rounded-xl bg-white/10 border border-white/20 text-white px-2.5 py-2 font-bold [&>option]:text-slate-900"
+              >
+                {(settings.subjects && settings.subjects.length > 0 ? settings.subjects : SUBJECTS).map((s) => (
+                  <option key={s} value={s}>{s}</option>
+                ))}
+              </select>
+              <select
+                value={questionCount}
+                onChange={(e) => setQuestionCount(Number(e.target.value))}
+                className="rounded-xl bg-white/10 border border-white/20 text-white px-2.5 py-2 font-bold tabular-nums [&>option]:text-slate-900"
+              >
+                {[5, 10, 15, 20].map((cnt) => (
+                  <option key={cnt} value={cnt}>{cnt} أسئلة</option>
+                ))}
+              </select>
+              <select
+                value={
+                  selectedQTypes.length === 1 && selectedQTypes[0] === 'اختر الإجابة الصحيحة'
+                    ? 'mcq'
+                    : selectedQTypes.length === 1 && selectedQTypes[0] === 'صح وخطأ'
+                    ? 'tf'
+                    : 'mix'
+                }
+                onChange={(e) => {
+                  const v = e.target.value;
+                  if (v === 'mcq') setSelectedQTypes(['اختر الإجابة الصحيحة']);
+                  else if (v === 'tf') setSelectedQTypes(['صح وخطأ']);
+                  else setSelectedQTypes(['اختر الإجابة الصحيحة', 'صح وخطأ', 'بم تفسر؟']);
+                }}
+                className="rounded-xl bg-white/10 border border-white/20 text-white px-2.5 py-2 font-bold [&>option]:text-slate-900"
+              >
+                <option value="mix">متنوع (اختياري + صح وخطأ + مقالي)</option>
+                <option value="mcq">اختيار من متعدد فقط</option>
+                <option value="tf">صح وخطأ فقط</option>
+              </select>
+              <select
+                value={selectedLibraryIds[0] || ''}
+                onChange={(e) => {
+                  const id = e.target.value;
+                  setSelectedLibraryIds(id ? [id] : []);
+                  if (!id) setStrictSourceOnly(false);
+                }}
+                className="rounded-xl bg-white/10 border border-white/20 text-white px-2.5 py-2 font-bold [&>option]:text-slate-900"
+              >
+                <option value="">بدون ملف (من المنهج العام)</option>
+                {libraryItems.slice(0, 30).map((it) => (
+                  <option key={it.id} value={it.id}>{it.title}</option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
           {/* Blueprint Config Column */}
           <div className="lg:col-span-5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1B30] p-6 space-y-4">
             <div className="flex items-center justify-between">
@@ -1089,7 +1367,7 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
                     onChange={(e) => setSystem(e.target.value)}
                     className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-2"
                   >
-                    {SYSTEMS.map((s) => (
+                    {Array.from(new Set([...SYSTEMS, ...(settings.customEducationSystems || [])])).map((s) => (
                       <option key={s} value={s}>{s}</option>
                     ))}
                   </select>
@@ -1113,6 +1391,119 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
                 className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2"
               />
             </div>
+
+            {(approvedCurriculumEntries.length > 0 || designCatalog.length > 0) && (
+              <div className="rounded-2xl border border-emerald-200 dark:border-emerald-900/50 bg-emerald-50/40 dark:bg-emerald-950/15 p-3 space-y-2 text-xs">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <div>
+                    <label className="block font-semibold text-emerald-900 dark:text-emerald-300 mb-1">
+                      ربط بدرس معتمد من مركز المناهج (اختياري)
+                    </label>
+                    <select
+                      value={curriculumId}
+                      onChange={(e) => handleSelectApprovedCurriculum(e.target.value)}
+                      className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-2"
+                    >
+                      <option value="">بدون ربط مباشر (من المكتبة أو الإدخال الحر)</option>
+                      {approvedCurriculumEntries.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.academicYear} · {c.educationSystem} · {c.grade} · {c.subject} — {c.lesson} (v{c.activeVersionNumber})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-emerald-900 dark:text-emerald-300 mb-1">
+                      السنة الدراسية وقالب الكتالوج الورقي
+                    </label>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <select
+                        value={academicYear}
+                        onChange={(e) => setAcademicYear(e.target.value)}
+                        className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-2"
+                      >
+                        {Array.from(new Set([...(settings.academicYears || []), ...DEFAULT_ACADEMIC_YEARS, academicYear].filter(Boolean))).map((y) => (
+                          <option key={y} value={y}>{y}</option>
+                        ))}
+                      </select>
+                      <select
+                        value={designTemplateId}
+                        onChange={(e) => {
+                          const id = e.target.value;
+                          setDesignTemplateId(id);
+                          const tpl = designCatalog.find((d) => d.id === id);
+                          if (tpl?.paperDesign) {
+                            setCatalogPaperDesign(tpl.paperDesign);
+                            notify('info', `تم تطبيق قالب التصميم "${tpl.name}" على مسودة الورقة.`);
+                          } else {
+                            setCatalogPaperDesign(undefined);
+                          }
+                        }}
+                        className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-2"
+                      >
+                        <option value="">القالب الافتراضي للمنصة</option>
+                        {designCatalog
+                          .filter((t) => t.enabled)
+                          .map((t) => (
+                            <option key={t.id} value={t.id}>
+                              {t.name} ({t.outputType})
+                            </option>
+                          ))}
+                      </select>
+                    </div>
+                  </div>
+                </div>
+                {selectedCurriculumEntry && (
+                  <p className="text-[11px] text-emerald-800 dark:text-emerald-300 font-semibold">
+                    تم ربط الدرس المعتمد: {selectedCurriculumEntry.unit} — {selectedCurriculumEntry.lesson} (إصدار v{selectedCurriculumEntry.activeVersionNumber} · {selectedCurriculumEntry.sources?.length || 0} مصدر)
+                  </p>
+                )}
+
+                {curriculumEntries.length > 0 && (
+                  <div className="pt-2 border-t border-emerald-200/70 dark:border-emerald-900/40 space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px] font-bold text-emerald-900 dark:text-emerald-300">
+                      <span>تحديد متعدد من دروس ووحدات المنهج ({selectedCurriculumIds.length} محدد):</span>
+                      {selectedCurriculumIds.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setSelectedCurriculumIds([])}
+                          className="text-rose-600 hover:underline"
+                        >
+                          مسح التحديد
+                        </button>
+                      )}
+                    </div>
+                    <div className="max-h-28 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-1">
+                      {curriculumEntries
+                        .filter((c) => c.subject === subject || selectedCurriculumIds.includes(c.id))
+                        .slice(0, 40)
+                        .map((c) => {
+                          const checked = selectedCurriculumIds.includes(c.id);
+                          return (
+                            <label
+                              key={c.id}
+                              className="flex items-center gap-1.5 rounded-lg border border-emerald-200 dark:border-emerald-800/60 bg-white/80 dark:bg-slate-900/60 px-2 py-1 text-[11px] cursor-pointer"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() =>
+                                  setSelectedCurriculumIds((prev) =>
+                                    checked ? prev.filter((x) => x !== c.id) : [...prev, c.id]
+                                  )
+                                }
+                              />
+                              <span className="truncate font-medium">
+                                {c.unit} — {c.lesson}
+                              </span>
+                            </label>
+                          );
+                        })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Atomic Curriculum Lesson Selector ("النظام الذري لاختيار الدروس والوحدات") */}
             <div className="rounded-2xl border border-[#C89B3C]/45 bg-amber-50/35 dark:bg-amber-950/10 p-3.5 space-y-2.5">
@@ -1476,7 +1867,7 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
               <button
                 type="button"
                 disabled={generating}
-                onClick={handleGenerateWithAI}
+                onClick={() => void handleGenerateWithAI()}
                 className="flex items-center justify-center gap-1.5 rounded-xl bg-[#0A192F] hover:bg-[#102A43] text-white py-2.5 text-xs font-bold disabled:opacity-60"
               >
                 <Sparkles className="w-4 h-4 text-[#D4AF37]" />
@@ -1489,6 +1880,16 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
               >
                 <Shuffle className="w-4 h-4" />
                 <span>سحب غير مستخدمة من البنك</span>
+              </button>
+              <button
+                type="button"
+                disabled={selectedLibraryIds.length === 0 && selectedCurriculumIds.length === 0 && !curriculumId}
+                onClick={() => setThreeLevelOpen(true)}
+                title={selectedLibraryIds.length === 0 && selectedCurriculumIds.length === 0 && !curriculumId ? 'اختر درساً أو مصدراً من النظام الذري أعلاه أولاً' : 'توليد 3 امتحانات متدرجة من المصادر المحددة'}
+                className="sm:col-span-2 flex items-center justify-center gap-1.5 rounded-xl bg-gradient-to-l from-[#0A192F] to-[#17396B] text-[#FDE68A] border border-[#C89B3C] py-2.5 text-xs font-extrabold disabled:opacity-50"
+              >
+                <Layers className="w-4 h-4" />
+                <span>توليد 3 مستويات تلقائياً دفعة واحدة (تأسيسي / متوسط / متفوقين)</span>
               </button>
             </div>
 
@@ -1555,6 +1956,14 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
                       >
                         <Shuffle className="w-3.5 h-3.5" />
                         <span>توليد نماذج A / B / C</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleExportDualABAndKeyWord()}
+                        className="inline-flex items-center gap-1 rounded-lg bg-[#0A192F] text-[#D4AF37] px-3 py-1.5 text-xs font-bold"
+                      >
+                        <FileDown className="w-3.5 h-3.5" />
+                        <span>تصدير أ + ب + الإجابة Word</span>
                       </button>
                     </>
                   )}
@@ -1782,6 +2191,75 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
                           ))}
                         </div>
                       )}
+
+                      {/* Question Image / Map Attachment */}
+                      <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40 p-2 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <label className="inline-flex items-center gap-1.5 cursor-pointer text-[11px] font-semibold text-[#0A192F] dark:text-[#D4AF37]">
+                            <ImageIcon className="w-3.5 h-3.5 text-[#C89B3C]" />
+                            <span>{q.imageDataUrl ? 'تغيير صورة / خريطة السؤال' : 'إرفاق صورة أو خريطة للسؤال'}</span>
+                            <input
+                              type="file"
+                              accept="image/*"
+                              className="hidden"
+                              onChange={async (e) => {
+                                const file = e.target.files?.[0];
+                                if (!file) return;
+                                try {
+                                  const dataUrl = await compressQuestionImageFile(file);
+                                  setDraftQuestions((prev) =>
+                                    prev.map((item) =>
+                                      item.id === q.id ? { ...item, imageDataUrl: dataUrl } : item
+                                    )
+                                  );
+                                } catch {
+                                  notify('error', 'تعذر ضغط أو إرفاق الصورة.');
+                                }
+                              }}
+                            />
+                          </label>
+                          {q.imageDataUrl && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setDraftQuestions((prev) =>
+                                  prev.map((item) =>
+                                    item.id === q.id
+                                      ? { ...item, imageDataUrl: undefined, imageCaption: undefined }
+                                      : item
+                                  )
+                                )
+                              }
+                              className="text-[11px] text-rose-600 hover:underline"
+                            >
+                              إزالة الصورة
+                            </button>
+                          )}
+                        </div>
+                        {q.imageDataUrl && (
+                          <div className="flex flex-col sm:flex-row items-start gap-2">
+                            <img
+                              src={q.imageDataUrl}
+                              alt={q.imageCaption || 'صورة مرفقة بالسؤال'}
+                              className="w-28 h-20 object-contain rounded-lg border border-slate-200 dark:border-slate-700 bg-white"
+                            />
+                            <input
+                              type="text"
+                              value={q.imageCaption || ''}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setDraftQuestions((prev) =>
+                                  prev.map((item) =>
+                                    item.id === q.id ? { ...item, imageCaption: val } : item
+                                  )
+                                );
+                              }}
+                              placeholder="توضيح أو تعليق أسفل الصورة (اختياري)..."
+                              className="flex-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-[11px]"
+                            />
+                          </div>
+                        )}
+                      </div>
 
                       <div>
                         <label className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
@@ -2034,6 +2512,7 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
             </div>
           </div>
         </div>
+        </div>
       )}
 
       {/* TAB 2: SAVED EXAMS, VERSIONS & EXPORTS */}
@@ -2114,6 +2593,16 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
                       <LayoutTemplate className="w-3.5 h-3.5 text-[#D4AF37]" />
                       <span>استوديو الورقة A4 / PDF</span>
                     </button>
+                    {onOpenExamInPosterStudio && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenExamInPosterStudio(ex)}
+                        className="inline-flex items-center gap-1 rounded-lg bg-[#0A192F]/90 text-[#FDE68A] border border-[#D4AF37]/60 px-2.5 py-1.5 font-bold hover:bg-[#102A43]"
+                      >
+                        <ImageIcon className="w-3.5 h-3.5" />
+                        <span>بوسترات مصوّرة</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => handleExportWord(ex, false)}
@@ -2129,6 +2618,14 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
                     >
                       <FileDown className="w-3.5 h-3.5" />
                       <span>Word إجابة</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleExportDualABAndKeyWord(ex)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[#C89B3C] text-amber-800 dark:text-amber-300 px-2.5 py-1.5 font-bold"
+                    >
+                      <FileDown className="w-3.5 h-3.5" />
+                      <span>أ + ب + الإجابة</span>
                     </button>
                     <button
                       type="button"
@@ -2234,13 +2731,13 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
                 questionTypes: selectedQTypes,
               }),
             });
-            const data = (await resp.json()) as {
+            const data = await safeParseJsonResponse<{
               detected?: { title: string; subject: string; grade: string; unit?: string; lesson?: string };
               questions?: DraftQuestion[];
               error?: string;
-            };
+            }>(resp);
             if (!resp.ok || !data.questions?.length) {
-              notify('error', data.error || 'تعذر تحويل نتيجة البحث لأسئلة.');
+              notify('error', formatUserError(data.error, 'تعذر تحويل نتيجة البحث لأسئلة.'));
               return;
             }
             setExamTitle(data.detected?.title || queryTitle || `امتحان: ${subject}`);
@@ -2273,6 +2770,32 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
           setDeleteExamTarget(null);
           await onRefresh();
         }}
+      />
+      <ThreeLevelExamGeneratorModal
+        open={threeLevelOpen}
+        onClose={() => setThreeLevelOpen(false)}
+        titlePrefix={examTitle.trim() || lesson.trim() || subject}
+        stage={stage}
+        grade={grade}
+        system={system}
+        subject={subject}
+        unit={unit}
+        lesson={lesson}
+        sourceText={[
+          ...curriculumEntries
+            .filter((c) => selectedCurriculumIds.includes(c.id) || c.id === curriculumId)
+            .map((c) => `${c.unit} — ${c.lesson}\n${c.summary || ''}\n${c.extractedText || ''}`),
+          ...libraryItems
+            .filter((item) => selectedLibraryIds.includes(item.id))
+            .map((item) => [item.title, item.description, item.extractedText].filter(Boolean).join('\n')),
+        ]
+          .filter(Boolean)
+          .join('\n\n')
+          .trim()}
+        targetGroupIds={targetGroupIds}
+        questionCountPerLevel={Math.min(12, Math.max(4, Math.round(questionCount / 2) || 6))}
+        onPublished={onRefresh}
+        notify={notify}
       />
     </div>
   );

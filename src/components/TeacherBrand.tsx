@@ -176,14 +176,16 @@ export const ToastContainer: React.FC<{
           <div
             key={t.id}
             role="status"
-            className={`flex items-start gap-3 rounded-xl border px-4 py-3 shadow-lg backdrop-blur-md ${colors}`}
+            className={`flex items-start gap-3 rounded-xl border px-4 py-3 shadow-lg backdrop-blur-md max-w-full overflow-hidden ${colors}`}
           >
             <Icon className="w-5 h-5 shrink-0 mt-0.5" />
-            <p className="text-sm leading-relaxed flex-1">{t.text}</p>
+            <p className="text-sm leading-relaxed flex-1 min-w-0 break-words [overflow-wrap:anywhere] max-h-[38vh] overflow-y-auto">
+              {t.text}
+            </p>
             <button
               type="button"
               onClick={() => onDismiss(t.id)}
-              className="p-1 rounded-md opacity-75 hover:opacity-100"
+              className="p-1 rounded-md opacity-75 hover:opacity-100 shrink-0"
               aria-label="إغلاق التنبيه"
             >
               <X className="w-4 h-4" />

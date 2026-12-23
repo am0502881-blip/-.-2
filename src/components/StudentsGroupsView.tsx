@@ -8,6 +8,8 @@ import {
   BookOpen,
   Check,
   Copy,
+  CreditCard,
+  Download,
   Edit3,
   Eye,
   FileDown,
@@ -27,8 +29,14 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import { VoiceMicButton } from './VoiceMicButton';
 import { computeInviteHash, getAuthHeader } from '../lib/firebase';
-import { copyTextSafely, formatUserError, getShareableAppOrigin } from '../lib/clipboard';
+import {
+  copyTextSafely,
+  formatUserError,
+  getShareableAppOrigin,
+  safeParseJsonResponse,
+} from '../lib/clipboard';
 import {
   buildDiplomaInviteWhatsAppMessage,
   buildPortalInviteWhatsAppMessage,
@@ -83,7 +91,9 @@ import {
   findMatchingGroup,
   findOrCreateSubjectGroups,
   generateAccessCode,
+  getStudentConsecutiveAbsences,
   getStudentPrivateNotes,
+  getStudentReferralCode,
   lookupStudentAccountIdentity,
   makeId,
   promoteUserToAdminAsOwner,
@@ -93,6 +103,9 @@ import {
   updateJoinRequestStatus,
 } from '../services/platformService';
 import { StudentQRCardModal } from './QRScannerModal';
+import { StudentIdCardsModal } from './StudentIdCardsModal';
+import { GradePromotionModal } from './GradePromotionModal';
+import { ParentQuickLinkModal } from './ParentQuickLinkModal';
 import { ConfirmModal } from './TeacherBrand';
 import { ExcellenceLeaderboardPanel } from './ExcellenceLeaderboardPanel';
 import { DIPLOMA_PERMISSION_LABELS } from './diploma/diplomaTypes';
@@ -273,7 +286,12 @@ export const StudentsGroupsView: React.FC<StudentsGroupsViewProps> = ({
     }
   };
   const [qrStudent, setQrStudent] = useState<Student | null>(null);
+  const [idCardsModalOpen, setIdCardsModalOpen] = useState(false);
+  const [radarOpen, setRadarOpen] = useState(true);
+  const [radarSeverityFilter, setRadarSeverityFilter] = useState<'all' | 'high' | 'medium'>('all');
   const [rolloverConfirmOpen, setRolloverConfirmOpen] = useState(false);
+  const [gradePromotionOpen, setGradePromotionOpen] = useState(false);
+  const [parentLinksOpen, setParentLinksOpen] = useState(false);
   const [draftingReport, setDraftingReport] = useState(false);
   const [aiReportDraft, setAiReportDraft] = useState('');
   const [searchTerm, setSearchTerm] = useState('');
@@ -800,6 +818,96 @@ export const StudentsGroupsView: React.FC<StudentsGroupsViewProps> = ({
     URL.revokeObjectURL(url);
   };
 
+  const earlyWarningList = useMemo(() => {
+    const active = students.filter((s) => !s.isArchived);
+    const warnings: Array<{
+      student: Student;
+      severity: 'high' | 'medium';
+      reasons: string[];
+      consecutiveAbsences: number;
+      latestExamPct: number | null;
+      examDropPct: number;
+      missedHomeworks: number;
+      whatsappMessage: string;
+    }> = [];
+
+    for (const s of active) {
+      const consecAbs = (s.groupIds && s.groupIds.length > 0 ? s.groupIds : ['']).reduce(
+        (maxStreak, gid) =>
+          Math.max(maxStreak, getStudentConsecutiveAbsences(s.id, gid, attendance).length),
+        0
+      );
+      const stuAttempts = attempts
+        .filter((a) => a.studentId === s.id && a.status !== 'in_progress' && (a.maxScore || 0) > 0)
+        .sort((a, b) => (a.submittedAt || a.startedAt).localeCompare(b.submittedAt || b.startedAt));
+
+      let latestExamPct: number | null = null;
+      let examDropPct = 0;
+      if (stuAttempts.length > 0) {
+        const latest = stuAttempts[stuAttempts.length - 1];
+        latestExamPct = Math.round(
+          ((latest.totalScore ?? latest.objectiveScore ?? 0) / (latest.maxScore || 1)) * 100
+        );
+        if (stuAttempts.length >= 2) {
+          const prevAttempts = stuAttempts.slice(0, -1);
+          const prevAvg =
+            prevAttempts.reduce(
+              (acc, a) =>
+                acc + ((a.totalScore ?? a.objectiveScore ?? 0) / Math.max(1, a.maxScore || 1)) * 100,
+              0
+            ) / prevAttempts.length;
+          examDropPct = Math.round(prevAvg - latestExamPct);
+        }
+      }
+
+      const recentAtt = attendance
+        .filter((a) => a.studentId === s.id)
+        .sort((a, b) => b.date.localeCompare(a.date))
+        .slice(0, 6);
+      const missedHomeworks = recentAtt.filter(
+        (a) => a.homework === 'لم يتم' || a.homework === 'ناقص'
+      ).length;
+
+      const reasons: string[] = [];
+      if (consecAbs >= 2) reasons.push(`غياب متتالي (${consecAbs} حصص)`);
+      if (examDropPct >= 15) reasons.push(`تراجع درجات (${examDropPct}% عن المتوسط)`);
+      if (latestExamPct !== null && latestExamPct < 55) {
+        reasons.push(`درجة متدنية بالاختبار الأخير (${latestExamPct}%)`);
+      }
+      if (missedHomeworks >= 2) reasons.push(`تقصير في الواجبات (${missedHomeworks} مرات)`);
+
+      if (reasons.length === 0) continue;
+
+      const severity: 'high' | 'medium' =
+        consecAbs >= 3 || reasons.length >= 2 || (latestExamPct !== null && latestExamPct < 45)
+          ? 'high'
+          : 'medium';
+
+      const msgLines = [
+        `تحية طيبة ولي أمر الطالب/ة ${s.fullName}،`,
+        `متابعة من منصة الأستاذ أحمد أبو (رادار المتابعة المبكرة):`,
+        ...reasons.map((r) => `• ${r}`),
+        `نرجو المتابعة والتواصل لضمان سرعة تحسن مستوى الطالب قبل الاختبارات القادمة.`,
+      ];
+
+      warnings.push({
+        student: s,
+        severity,
+        reasons,
+        consecutiveAbsences: consecAbs,
+        latestExamPct,
+        examDropPct,
+        missedHomeworks,
+        whatsappMessage: msgLines.join('\n'),
+      });
+    }
+
+    return warnings.sort((a, b) => {
+      if (a.severity !== b.severity) return a.severity === 'high' ? -1 : 1;
+      return b.reasons.length - a.reasons.length;
+    });
+  }, [students, attendance, attempts]);
+
   const filteredStudents = useMemo(() => {
     const term = searchTerm.trim().toLowerCase();
     return students.filter((s) => {
@@ -996,10 +1104,40 @@ export const StudentsGroupsView: React.FC<StudentsGroupsViewProps> = ({
                   <span>ترحيل العام الدراسي</span>
                 </button>
               )}
+              {students.some((s) => !s.isArchived) && (
+                <button
+                  type="button"
+                  onClick={() => setGradePromotionOpen(true)}
+                  className="inline-flex items-center gap-2 rounded-xl border border-[#C89B3C]/60 bg-amber-50/60 dark:bg-amber-950/20 text-[#0A192F] dark:text-[#FDE68A] px-3.5 py-2.5 text-xs font-bold hover:border-[#C89B3C] min-h-[44px] whitespace-nowrap"
+                >
+                  <ArrowUpCircle className="w-4 h-4 text-[#C89B3C]" />
+                  <span>ترحيل صف محدد</span>
+                </button>
+              )}
+              {students.some((s) => !s.isArchived) && (
+                <button
+                  type="button"
+                  onClick={() => setParentLinksOpen(true)}
+                  className="inline-flex items-center gap-2 rounded-xl border border-emerald-400/70 bg-emerald-50/70 dark:bg-emerald-950/20 text-emerald-800 dark:text-emerald-300 px-3.5 py-2.5 text-xs font-bold hover:border-emerald-500 min-h-[44px] whitespace-nowrap"
+                >
+                  <Link2 className="w-4 h-4" />
+                  <span>روابط أولياء الأمور</span>
+                </button>
+              )}
+              {students.some((s) => !s.isArchived) && (
+                <button
+                  type="button"
+                  onClick={() => setIdCardsModalOpen(true)}
+                  className="inline-flex items-center gap-2 rounded-xl border border-[#C89B3C]/60 bg-white dark:bg-slate-900 text-[#0A192F] dark:text-[#D4AF37] px-3.5 py-2.5 text-xs font-bold hover:border-[#C89B3C] min-h-[44px] whitespace-nowrap"
+                >
+                  <CreditCard className="w-4 h-4 text-[#C89B3C]" />
+                  <span>طباعة كارنيهات QR (A4)</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={openNewStudent}
-                className="inline-flex items-center gap-2 rounded-xl bg-[#0A192F] hover:bg-[#102A43] text-white px-4 py-2.5 text-sm font-semibold transition-colors min-h-[44px]"
+                className="inline-flex items-center gap-2 rounded-xl bg-[#0A192F] hover:bg-[#102A43] text-white px-4 py-2.5 text-sm font-semibold transition-colors min-h-[44px] whitespace-nowrap"
               >
                 <UserPlus className="w-4 h-4 text-[#D4AF37]" />
                 <span>إضافة طالب جديد</span>
@@ -1126,8 +1264,70 @@ export const StudentsGroupsView: React.FC<StudentsGroupsViewProps> = ({
             </select>
           </div>
 
-          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span className="tabular-nums">النتائج المعروضة: {filteredStudents.length} طالب</span>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+            <div className="flex flex-wrap items-center gap-3">
+              <span className="tabular-nums">النتائج المعروضة: {filteredStudents.length} طالب</span>
+              <button
+                type="button"
+                disabled={filteredStudents.length === 0}
+                onClick={() => {
+                  const escapeCsv = (v: unknown) =>
+                    `"${String(v ?? '').replace(/\r?\n/g, ' ').replace(/"/g, '""')}"`;
+                  const headers = [
+                    'الاسم الكامل',
+                    'المرحلة',
+                    'الصف',
+                    'النظام',
+                    'المواد',
+                    'المجموعات',
+                    'هاتف الطالب',
+                    'ولي الأمر',
+                    'هاتف ولي الأمر',
+                    'الرسوم الشهرية',
+                    'كود الدخول',
+                    'الحالة',
+                  ];
+                  const rows = filteredStudents.map((stu) => {
+                    const grpNames = stu.groupIds
+                      .map((gid) => groups.find((g) => g.id === gid)?.name || '')
+                      .filter(Boolean)
+                      .join(' + ');
+                    return [
+                      stu.fullName,
+                      stu.stage,
+                      stu.grade,
+                      stu.system,
+                      (stu.subjects || []).join('، '),
+                      grpNames,
+                      stu.studentPhone || '',
+                      stu.parentName || '',
+                      stu.parentPhone || '',
+                      stu.monthlyFee ?? '',
+                      stu.studentCode || '',
+                      stu.isArchived ? 'مؤرشف' : 'نشط',
+                    ];
+                  });
+                  const csvContent = [
+                    headers.map(escapeCsv).join(','),
+                    ...rows.map((r) => r.map(escapeCsv).join(',')),
+                  ].join('\n');
+                  const blob = new Blob([`\uFEFF${csvContent}`], {
+                    type: 'text/csv;charset=utf-8;',
+                  });
+                  const url = URL.createObjectURL(blob);
+                  const a = document.createElement('a');
+                  a.href = url;
+                  a.download = `students_roster_${new Date().toISOString().slice(0, 10)}.csv`;
+                  a.click();
+                  URL.revokeObjectURL(url);
+                  notify('success', `تم تصدير قائمة الطلاب (${filteredStudents.length} طالب) بصيغة CSV.`);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300 px-2.5 py-1 font-bold disabled:opacity-50"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>تصدير القائمة (CSV)</span>
+              </button>
+            </div>
             <label className="inline-flex items-center gap-2 cursor-pointer">
               <input
                 type="checkbox"
@@ -1138,6 +1338,128 @@ export const StudentsGroupsView: React.FC<StudentsGroupsViewProps> = ({
               <span>عرض الطلاب المؤرشفين فقط</span>
             </label>
           </div>
+
+          {/* Early Warning Radar */}
+          {earlyWarningList.length > 0 && (
+            <div className="rounded-2xl border border-rose-200 dark:border-rose-900/60 bg-gradient-to-l from-rose-50/80 to-amber-50/40 dark:from-rose-950/30 dark:to-[#0D1B30] p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-9 h-9 rounded-xl bg-rose-600/10 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
+                    <AlertTriangle className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h4 className="text-sm font-display font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                      <span>رادار الإنذار المبكر لتراجع المستوى ({earlyWarningList.length} طلاب)</span>
+                      <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-rose-600 text-white tabular-nums">
+                        {earlyWarningList.filter((w) => w.severity === 'high').length} أولوية قصوى
+                      </span>
+                    </h4>
+                    <p className="text-xs text-slate-600 dark:text-slate-300">
+                      يرصد تلقائياً الغياب المتكرر، تراجع درجات الاختبارات (&ge;15%)، أو تراكم عدم أداء الواجبات.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <select
+                    value={radarSeverityFilter}
+                    onChange={(e) => setRadarSeverityFilter(e.target.value as 'all' | 'high' | 'medium')}
+                    className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 font-semibold"
+                  >
+                    <option value="all">كل التنبيهات ({earlyWarningList.length})</option>
+                    <option value="high">أولوية قصوى فقط ({earlyWarningList.filter((w) => w.severity === 'high').length})</option>
+                    <option value="medium">متابعة متوسطة ({earlyWarningList.filter((w) => w.severity === 'medium').length})</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => setRadarOpen((p) => !p)}
+                    className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 font-bold whitespace-nowrap"
+                  >
+                    {radarOpen ? 'طي الرادار' : 'عرض التنبيهات'}
+                  </button>
+                </div>
+              </div>
+
+              {radarOpen && (
+                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+                  {earlyWarningList
+                    .filter((w) => radarSeverityFilter === 'all' || w.severity === radarSeverityFilter)
+                    .slice(0, 9)
+                    .map((w) => {
+                      const targetPhone = w.student.parentPhone?.trim() || w.student.studentPhone?.trim() || '';
+                      const hasValidWa = isRealWhatsAppPhone(targetPhone);
+                      return (
+                        <div
+                          key={w.student.id}
+                          className={`rounded-xl border p-3 bg-white dark:bg-[#0D1B30] space-y-2 ${
+                            w.severity === 'high'
+                              ? 'border-rose-300 dark:border-rose-800/70'
+                              : 'border-amber-300 dark:border-amber-800/60'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <p className="text-sm font-bold text-slate-900 dark:text-white truncate">
+                                {w.student.fullName}
+                              </p>
+                              <p className="text-[11px] text-slate-500">
+                                {w.student.grade} · كود: <span className="font-mono">{w.student.studentCode}</span>
+                              </p>
+                            </div>
+                            <span
+                              className={`text-[10px] font-bold px-2 py-0.5 rounded-full whitespace-nowrap ${
+                                w.severity === 'high'
+                                  ? 'bg-rose-100 text-rose-700 dark:bg-rose-950/50 dark:text-rose-300'
+                                  : 'bg-amber-100 text-amber-800 dark:bg-amber-950/50 dark:text-amber-300'
+                              }`}
+                            >
+                              {w.severity === 'high' ? 'إنذار عاجل' : 'متابعة مبكرة'}
+                            </span>
+                          </div>
+                          <ul className="space-y-1 text-[11px] text-slate-700 dark:text-slate-300">
+                            {w.reasons.map((r, i) => (
+                              <li key={i} className="flex items-center gap-1.5">
+                                <span className="w-1.5 h-1.5 rounded-full bg-rose-500 shrink-0" />
+                                <span>{r}</span>
+                              </li>
+                            ))}
+                          </ul>
+                          <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                            {hasValidWa ? (
+                              <a
+                                href={buildWhatsAppUrl(targetPhone, w.whatsappMessage)}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white px-2.5 py-1.5 text-[11px] font-bold whitespace-nowrap"
+                              >
+                                <MessageCircle className="w-3.5 h-3.5" />
+                                <span>إبلاغ ولي الأمر واتساب</span>
+                              </a>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => openEditStudent(w.student)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-amber-300 text-amber-700 px-2.5 py-1.5 text-[11px] font-bold whitespace-nowrap"
+                              >
+                                <Edit3 className="w-3 h-3" />
+                                <span>استكمال رقم ولي الأمر</span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => openProfile(w.student)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-[11px] font-semibold whitespace-nowrap"
+                            >
+                              <Eye className="w-3 h-3" />
+                              <span>ملف الطالب</span>
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                </div>
+              )}
+            </div>
+          )}
 
           {duplicateGroups.length > 0 && (
             <div className="rounded-2xl border border-amber-300 dark:border-amber-800 bg-amber-50/80 dark:bg-amber-950/25 p-4 flex flex-wrap items-center justify-between gap-3">
@@ -1258,6 +1580,9 @@ export const StudentsGroupsView: React.FC<StudentsGroupsViewProps> = ({
                               )}
                             </div>
                             <div>ولي أمر: {s.parentCode}</div>
+                            <div className="text-[11px] text-indigo-600 dark:text-indigo-400">
+                              دعوة: {getStudentReferralCode(s)}
+                            </div>
                           </td>
                           <td className="py-3.5 px-4">
                             <div className="flex items-center justify-end gap-1">
@@ -1474,6 +1799,11 @@ export const StudentsGroupsView: React.FC<StudentsGroupsViewProps> = ({
                       ) : null}
                       ولي الأمر: {req.parentName} (<span className="font-mono" dir="ltr">{req.parentPhone}</span>)
                     </p>
+                    {req.referredByCode && (
+                      <p className="text-[11px] font-bold text-indigo-600 dark:text-indigo-400">
+                        دعوة صديق بكود: <span className="font-mono">{req.referredByCode}</span> (+25 نقطة للداعي عند القبول)
+                      </p>
+                    )}
                     {req.notes && <p className="text-slate-400">{req.notes}</p>}
                   </div>
                   {req.status === 'pending' && (
@@ -1536,11 +1866,14 @@ export const StudentsGroupsView: React.FC<StudentsGroupsViewProps> = ({
                                 senderPhone: teacherSenderPhone,
                               }),
                             });
+                            const refSuffix = approval.referralRewardedStudentName
+                              ? ` — وتم منح +25 نقطة مكافأة دعوة للطالب "${approval.referralRewardedStudentName}".`
+                              : '';
                             notify(
                               'success',
-                              approval.mergedWithExisting
-                                ? `تم قبول ${req.studentName} ودمج بياناته في سجله الوحيد وإصدار الكود (${approval.studentCode}).`
-                                : `تم قبول ${req.studentName} وإصدار كود الدخول المباشر (${approval.studentCode}).`
+                              (approval.mergedWithExisting
+                                ? `تم قبول ${req.studentName} ودمج بياناته في سجله الوحيد وإصدار الكود (${approval.studentCode})`
+                                : `تم قبول ${req.studentName} وإصدار كود الدخول المباشر (${approval.studentCode})`) + refSuffix
                             );
                             await onRefresh();
                           } catch (err) {
@@ -2472,12 +2805,12 @@ export const StudentsGroupsView: React.FC<StudentsGroupsViewProps> = ({
                               notes: followUpPlanText || profileStudent.notes,
                             }),
                           });
-                          const data = (await resp.json()) as { report?: string; error?: string };
+                          const data = await safeParseJsonResponse<{ report?: string; error?: string }>(resp);
                           if (resp.ok && data.report) {
                             setAiReportDraft(data.report);
                             notify('success', 'تمت صياغة تقرير المتابعة عبر مساعد جوجل.');
                           } else {
-                            notify('error', data.error || 'تعذر صياغة التقرير.');
+                            notify('error', formatUserError(data.error, 'تعذر صياغة التقرير.'));
                           }
                         } finally {
                           setDraftingReport(false);
@@ -2605,8 +2938,14 @@ export const StudentsGroupsView: React.FC<StudentsGroupsViewProps> = ({
                     type="text"
                     value={newPrivateNote}
                     onChange={(e) => setNewPrivateNote(e.target.value)}
-                    placeholder="أضف ملاحظة سلوكية أو تعليمية داخلية..."
+                    placeholder="أضف ملاحظة سلوكية أو تعليمية داخلية أو اضغط المايك..."
                     className="flex-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs"
+                  />
+                  <VoiceMicButton
+                    onTranscript={(txt) =>
+                      setNewPrivateNote((prev) => (prev.trim() ? `${prev.trim()} ${txt}` : txt))
+                    }
+                    onNotify={notify}
                   />
                   <button
                     type="submit"
@@ -3723,6 +4062,27 @@ export const StudentsGroupsView: React.FC<StudentsGroupsViewProps> = ({
           </div>
         </div>
       )}
+      <StudentIdCardsModal
+        open={idCardsModalOpen}
+        onClose={() => setIdCardsModalOpen(false)}
+        students={students}
+        groups={groups}
+        teacherName={settings?.teacherName}
+      />
+      <GradePromotionModal
+        open={gradePromotionOpen}
+        onClose={() => setGradePromotionOpen(false)}
+        students={students}
+        onRefresh={onRefresh}
+        notify={notify}
+      />
+      <ParentQuickLinkModal
+        open={parentLinksOpen}
+        onClose={() => setParentLinksOpen(false)}
+        students={students}
+        teacherName={settings?.teacherName}
+        notify={notify}
+      />
     </div>
   );
 };

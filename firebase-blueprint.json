@@ -89,6 +89,9 @@
         "sessionRevokedBefore": { "type": "string", "maxLength": 40 },
         "autoBackupEnabled": { "type": "boolean" },
         "lastAutoBackupAt": { "type": "string", "maxLength": 40 },
+        "academicYears": { "type": "array" },
+        "customEducationSystems": { "type": "array" },
+        "curriculumSchedule": { "type": "object" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["teacherName", "phones", "updatedAt"]
@@ -284,6 +287,11 @@
         "fileMime": { "type": "string", "maxLength": 120 },
         "sharedWithStudents": { "type": "boolean" },
         "targetGroupIds": { "type": "array" },
+        "academicYear": { "type": "string", "maxLength": 40 },
+        "curriculumId": { "type": "string", "maxLength": 128 },
+        "curriculumVersionId": { "type": "string", "maxLength": 60 },
+        "curriculumSourceIds": { "type": "array" },
+        "designTemplateId": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "title", "stage", "grade", "system", "subject", "contentType", "extractedText", "createdAt"]
@@ -316,6 +324,11 @@
         "clarityFlag": { "type": "string", "enum": ["clear", "needs_review", "ambiguous"] },
         "attemptCount": { "type": "number" },
         "correctCount": { "type": "number" },
+        "academicYear": { "type": "string", "maxLength": 40 },
+        "curriculumId": { "type": "string", "maxLength": 128 },
+        "curriculumVersionId": { "type": "string", "maxLength": 60 },
+        "curriculumSourceIds": { "type": "array" },
+        "designTemplateId": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "prompt", "type", "correctAnswer", "grade", "subject", "points", "difficulty", "createdAt"]
@@ -360,6 +373,11 @@
         "linkedWhiteboardId": { "type": "string", "maxLength": 128 },
         "versionNumber": { "type": "number" },
         "revisionHistory": { "type": "array" },
+        "academicYear": { "type": "string", "maxLength": 40 },
+        "curriculumId": { "type": "string", "maxLength": 128 },
+        "curriculumVersionId": { "type": "string", "maxLength": 60 },
+        "curriculumSourceIds": { "type": "array" },
+        "designTemplateId": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -449,6 +467,11 @@
         "postScorePct": { "type": "number" },
         "status": { "type": "string", "enum": ["assigned", "completed"] },
         "studentAnswers": { "type": "object" },
+        "academicYear": { "type": "string", "maxLength": 40 },
+        "curriculumId": { "type": "string", "maxLength": 128 },
+        "curriculumVersionId": { "type": "string", "maxLength": 60 },
+        "curriculumSourceIds": { "type": "array" },
+        "designTemplateId": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
         "completedAt": { "type": "string", "maxLength": 40 }
       },
@@ -651,7 +674,23 @@
         "preferredGroupId": { "type": "string", "maxLength": 128 },
         "diplomaDepartmentId": { "type": "string", "maxLength": 128 },
         "diplomaDepartmentName": { "type": "string", "maxLength": 140 },
-        "notes": { "type": "string", "maxLength": 600 },
+        "academicAffiliationType": {
+          "type": "string",
+          "enum": [
+            "al_azhar_university",
+            "public_university",
+            "national_university",
+            "private_university",
+            "higher_institute",
+            "azhar_pre_university",
+            "general_education",
+            "external_independent"
+          ]
+        },
+        "universityName": { "type": "string", "maxLength": 160 },
+        "facultyName": { "type": "string", "maxLength": 160 },
+        "azharCampus": { "type": "string", "maxLength": 120 },
+        "notes": { "type": "string", "maxLength": 1000 },
         "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
         "createdAt": { "type": "string", "format": "date-time" }
       },
@@ -1976,6 +2015,40 @@
       },
       "required": ["id", "scope", "recordCount", "integrityOk", "checksum", "createdByUid", "source", "createdAt"]
     },
+    "PublishedPosterDeck": {
+      "title": "PublishedPosterDeck",
+      "description": "Structured illustrated educational poster and infographic deck published to school students and/or Educational Diploma.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 220 },
+        "subject": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "stage": { "type": "string", "maxLength": 80 },
+        "grade": { "type": "string", "maxLength": 80 },
+        "term": { "type": "string", "maxLength": 80 },
+        "unit": { "type": "string", "maxLength": 160 },
+        "lesson": { "type": "string", "maxLength": 160 },
+        "audience": { "type": "string", "enum": ["all", "school", "diploma", "both"] },
+        "departmentId": { "type": "string", "maxLength": 128 },
+        "courseId": { "type": "string", "maxLength": 128 },
+        "groupIds": { "type": "array" },
+        "sharedWithStudents": { "type": "boolean" },
+        "sharedWithDiploma": { "type": "boolean" },
+        "blueprint": { "type": "object" },
+        "pageCount": { "type": "number" },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "createdByName": { "type": "string", "maxLength": 150 },
+        "academicYear": { "type": "string", "maxLength": 40 },
+        "system": { "type": "string", "maxLength": 80 },
+        "curriculumId": { "type": "string", "maxLength": 128 },
+        "curriculumVersionId": { "type": "string", "maxLength": 60 },
+        "curriculumSourceIds": { "type": "array" },
+        "designTemplateId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "subject", "stage", "grade", "audience", "sharedWithStudents", "sharedWithDiploma", "blueprint", "pageCount", "createdAt", "updatedAt"]
+    },
     "WhatsappDispatchLog": {
       "title": "WhatsappDispatchLog",
       "description": "Audit log of WhatsApp activation/notice dispatches via Cloud API or wa.me fallback.",
@@ -1995,6 +2068,222 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "recipientPhone", "deliveryMode", "status", "messagePreview", "sentByUid", "createdAt"]
+    },
+    "CurriculumEntry": {
+      "title": "CurriculumEntry",
+      "description": "Smart Curriculum Hub structured unit/lesson entry with multi-year, multi-system isolation, official sources, review queue, diff report, and version snapshots.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "academicYear": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "educationSystem": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "branch": { "type": "string", "maxLength": 80 },
+        "stage": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "grade": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "term": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "subject": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "unit": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "unitOrder": { "type": "number" },
+        "lesson": { "type": "string", "minLength": 1, "maxLength": 220 },
+        "lessonOrder": { "type": "number" },
+        "summary": { "type": "string", "maxLength": 8000 },
+        "objectives": { "type": "array" },
+        "keyConcepts": { "type": "array" },
+        "extractedText": { "type": "string", "maxLength": 250000 },
+        "sources": { "type": "array" },
+        "status": {
+          "type": "string",
+          "enum": ["جديد", "قيد البحث", "تم العثور على مصدر", "تم تحميل الملف", "تم استخراج النص", "يحتاج مراجعة", "توجد اختلافات مع النسخة السابقة", "معتمد", "غير مكتمل", "تعذر العثور على الملف", "مؤرشف"]
+        },
+        "approvalStatus": { "type": "string", "enum": ["pending_review", "approved", "needs_revision", "rejected", "archived"] },
+        "approvedForOutputs": { "type": "boolean" },
+        "pendingDraft": { "type": "object" },
+        "diffReport": { "type": "object" },
+        "activeVersionNumber": { "type": "number" },
+        "versions": { "type": "array" },
+        "reviewNotes": { "type": "string", "maxLength": 2000 },
+        "missingReason": { "type": "string", "maxLength": 600 },
+        "lastCheckedAt": { "type": "string", "maxLength": 40 },
+        "approvedAt": { "type": "string", "maxLength": 40 },
+        "approvedByUid": { "type": "string", "maxLength": 128 },
+        "approvedByName": { "type": "string", "maxLength": 150 },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "academicYear", "educationSystem", "stage", "grade", "term", "subject", "unit", "lesson", "lessonOrder", "sources", "status", "approvalStatus", "approvedForOutputs", "activeVersionNumber", "versions", "createdAt", "updatedAt"]
+    },
+    "CurriculumSyncRun": {
+      "title": "CurriculumSyncRun",
+      "description": "Audit log of official curriculum discovery and verification runs.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "academicYear": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "educationSystem": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "stage": { "type": "string", "maxLength": 80 },
+        "grade": { "type": "string", "maxLength": 100 },
+        "subject": { "type": "string", "maxLength": 100 },
+        "foundCount": { "type": "number" },
+        "missingCount": { "type": "number" },
+        "diffCount": { "type": "number" },
+        "status": { "type": "string", "enum": ["completed", "partial", "failed"] },
+        "notes": { "type": "string", "maxLength": 2000 },
+        "sourcesChecked": { "type": "array" },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "academicYear", "educationSystem", "foundCount", "missingCount", "diffCount", "status", "notes", "sourcesChecked", "createdAt"]
+    },
+    "DesignCatalogTemplate": {
+      "title": "DesignCatalogTemplate",
+      "description": "Manageable Design & Infographic Catalog template with visual rules, prompt rules, reference image upload, default mapping, and version history.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "description": { "type": "string", "maxLength": 1000 },
+        "outputType": { "type": "string", "enum": ["exam", "final_revision", "summary", "infographic", "mind_map", "lesson_explanation", "qa_cards", "drill", "worksheet", "certificate", "report", "announcement", "educational_design", "master_notebook", "unit_summary", "comparison_table", "content_index"] },
+        "engineTarget": { "type": "string", "enum": ["poster_blueprint", "paper_docx", "mind_map", "structured_card"] },
+        "posterMode": { "type": "string", "maxLength": 60 },
+        "themeId": { "type": "string", "maxLength": 60 },
+        "paperDesign": { "type": "object" },
+        "applicableStages": { "type": "array" },
+        "applicableSystems": { "type": "array" },
+        "applicableSubjects": { "type": "array" },
+        "applicableGrades": { "type": "array" },
+        "promptInstructions": { "type": "string", "maxLength": 4000 },
+        "visualRules": { "type": "object" },
+        "referenceImageDataUrl": { "type": "string", "maxLength": 280000 },
+        "referenceLayoutNotes": { "type": "string", "maxLength": 3000 },
+        "priorityWeight": { "type": "number" },
+        "extractedStyleTokens": { "type": "object" },
+        "enabled": { "type": "boolean" },
+        "isDefaultForType": { "type": "boolean" },
+        "isSystemPreset": { "type": "boolean" },
+        "versionNumber": { "type": "number" },
+        "versionHistory": { "type": "array" },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "outputType", "engineTarget", "applicableStages", "applicableSystems", "applicableSubjects", "promptInstructions", "visualRules", "enabled", "isDefaultForType", "isSystemPreset", "versionNumber", "versionHistory", "createdAt", "updatedAt"]
+    },
+    "CurriculumNotebook": {
+      "title": "CurriculumNotebook",
+      "description": "Renewable master curriculum notebook built incrementally from all approved units and lessons with TOC, completeness audit, and version history.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "curriculumKey": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "academicYear": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "educationSystem": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "branch": { "type": "string", "maxLength": 80 },
+        "stage": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "grade": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "term": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "subject": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "tocItems": { "type": "array" },
+        "chapters": { "type": "array" },
+        "completenessPct": { "type": "number" },
+        "completenessReport": { "type": "object" },
+        "activeVersionNumber": { "type": "number" },
+        "versions": { "type": "array" },
+        "designTemplateId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["draft", "needs_update", "reviewed", "approved"] },
+        "approvedAt": { "type": "string", "maxLength": 40 },
+        "approvedByUid": { "type": "string", "maxLength": 128 },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "curriculumKey", "title", "academicYear", "educationSystem", "stage", "grade", "term", "subject", "chapters", "activeVersionNumber", "versions", "completenessPct", "status", "createdAt", "updatedAt"]
+    },
+    "GeneratedContentProduct": {
+      "title": "GeneratedContentProduct",
+      "description": "Unified educational product output (15 types) with Draft/Review/Approved workflow, version history, and source dependency impact tracking.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "productType": { "type": "string", "enum": ["full_notebook", "comprehensive_summary", "unit_summary", "lesson_summary", "night_revision", "question_bank", "diverse_exam", "answer_key", "worksheet", "homework_drill", "mind_map", "educational_infographic", "comparison_table", "flashcards", "content_index"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "academicYear": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "educationSystem": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "branch": { "type": "string", "maxLength": 80 },
+        "stage": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "grade": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "term": { "type": "string", "maxLength": 60 },
+        "subject": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "unit": { "type": "string", "maxLength": 200 },
+        "lesson": { "type": "string", "maxLength": 220 },
+        "status": { "type": "string", "enum": ["draft", "reviewed", "approved"] },
+        "markdownBody": { "type": "string", "maxLength": 350000 },
+        "structuredPayload": { "type": "object" },
+        "designTemplateId": { "type": "string", "maxLength": 128 },
+        "sourceLessonIds": { "type": "array" },
+        "sourceLibraryItemIds": { "type": "array" },
+        "sourceVersionMap": { "type": "object" },
+        "needsUpdate": { "type": "boolean" },
+        "impactReason": { "type": "string", "maxLength": 800 },
+        "impactDetectedAt": { "type": "string", "maxLength": 40 },
+        "sharedWithStudents": { "type": "boolean" },
+        "activeVersionNumber": { "type": "number" },
+        "versions": { "type": "array" },
+        "approvedAt": { "type": "string", "maxLength": 40 },
+        "approvedByUid": { "type": "string", "maxLength": 128 },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "productType", "title", "academicYear", "educationSystem", "stage", "grade", "subject", "status", "sourceLessonIds", "needsUpdate", "activeVersionNumber", "versions", "createdAt", "updatedAt"]
+    },
+    "ProductionJob": {
+      "title": "ProductionJob",
+      "description": "Tracked content production, classification, merge, or legacy audit task with status, progress, error reason, and retry support.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "jobType": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "stage": { "type": "string", "maxLength": 80 },
+        "grade": { "type": "string", "maxLength": 100 },
+        "subject": { "type": "string", "maxLength": 100 },
+        "unit": { "type": "string", "maxLength": 200 },
+        "lesson": { "type": "string", "maxLength": 220 },
+        "status": { "type": "string", "enum": ["جديد", "قيد التحليل", "يحتاج مراجعة", "قيد الإنتاج", "مكتمل", "معتمد", "فشل"] },
+        "progressPct": { "type": "number" },
+        "errorReason": { "type": "string", "maxLength": 1000 },
+        "resultEntityId": { "type": "string", "maxLength": 128 },
+        "resultEntityType": { "type": "string", "maxLength": 80 },
+        "payload": { "type": "object" },
+        "retryCount": { "type": "number" },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "jobType", "title", "status", "progressPct", "createdAt", "updatedAt"]
+    },
+    "ClassificationPreference": {
+      "title": "ClassificationPreference",
+      "description": "Learned teacher classification overrides mapping keyword signatures to exact stage, grade, system, subject, unit, and lesson.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "keywordSignature": { "type": "string", "minLength": 2, "maxLength": 200 },
+        "stage": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "grade": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "system": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "subject": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "unit": { "type": "string", "maxLength": 200 },
+        "lesson": { "type": "string", "maxLength": 220 },
+        "contentType": { "type": "string", "maxLength": 60 },
+        "usageCount": { "type": "number" },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "keywordSignature", "stage", "grade", "system", "subject", "usageCount", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -2302,6 +2591,10 @@
       "schema": { "$ref": "#/entities/SmartWhiteboard" },
       "description": "Interactive multi-page smart whiteboards and live board broadcasts."
     },
+    "/publishedPosters/{posterId}": {
+      "schema": { "$ref": "#/entities/PublishedPosterDeck" },
+      "description": "Published illustrated infographic and exam poster decks for students and Educational Diploma."
+    },
     "/paymentTransferRequests/{requestId}": {
       "schema": { "$ref": "#/entities/PaymentTransferRequest" },
       "description": "Vodafone Cash and InstaPay transfer receipt verification requests."
@@ -2325,6 +2618,34 @@
     "/whatsappDispatchLogs/{logId}": {
       "schema": { "$ref": "#/entities/WhatsappDispatchLog" },
       "description": "Audit logs of WhatsApp notifications dispatched via Cloud API or wa.me links."
+    },
+    "/curriculumEntries/{entryId}": {
+      "schema": { "$ref": "#/entities/CurriculumEntry" },
+      "description": "Smart Curriculum Hub entries separated by academicYear, educationSystem, branch, stage, grade, term, subject, unit, and lesson."
+    },
+    "/curriculumSyncRuns/{runId}": {
+      "schema": { "$ref": "#/entities/CurriculumSyncRun" },
+      "description": "Curriculum discovery and refresh audit runs."
+    },
+    "/designCatalog/{templateId}": {
+      "schema": { "$ref": "#/entities/DesignCatalogTemplate" },
+      "description": "Smart Design & Infographic Catalog templates with version history."
+    },
+    "/curriculumNotebooks/{notebookId}": {
+      "schema": { "$ref": "#/entities/CurriculumNotebook" },
+      "description": "Living Master Curriculum Notebooks built incrementally from approved curriculum sources."
+    },
+    "/generatedProducts/{productId}": {
+      "schema": { "$ref": "#/entities/GeneratedContentProduct" },
+      "description": "Unified educational content outputs (15 product types) with dependency tracking and approval lifecycle."
+    },
+    "/productionJobs/{jobId}": {
+      "schema": { "$ref": "#/entities/ProductionJob" },
+      "description": "Persistent production, analysis, classification, and batch audit job tracking queue."
+    },
+    "/classificationPreferences/{prefId}": {
+      "schema": { "$ref": "#/entities/ClassificationPreference" },
+      "description": "Learned teacher classification overrides for automatic text/file curriculum mapping."
     }
   }
 }

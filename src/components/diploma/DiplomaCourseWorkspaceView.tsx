@@ -34,6 +34,7 @@ import {
   deleteDiplomaUnitById,
   duplicateDiplomaLesson,
   duplicateDiplomaUnit,
+  extractDiplomaSourceTextFromFile,
   logDiplomaActivity,
   makeId,
   moveDiplomaLessonToUnit,
@@ -370,40 +371,87 @@ export const DiplomaCourseWorkspaceView: React.FC<DiplomaCourseWorkspaceViewProp
     setLessonModalOpen(true);
   };
 
-  const handleUploadLessonAttachment = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleUploadLessonAttachment = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
-    if (file.size > 480000) {
-      ctx.notify('error', 'الحد الأقصى لحجم الملف المرفق داخل الدرس هو 480 كيلوبايت (يمكنك إضافة رابط خارجي للملفات الكبيرة).');
+    if (file.size > 50 * 1024 * 1024) {
+      ctx.notify('error', 'الحد الأقصى لحجم الملف هو 50 ميجابايت.');
       return;
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = typeof reader.result === 'string' ? reader.result : '';
-      const ext = file.name.toLowerCase();
-      const kind: DiplomaLessonAttachment['kind'] = ext.endsWith('.pdf')
-        ? 'pdf'
-        : ext.endsWith('.doc') || ext.endsWith('.docx')
-        ? 'word'
-        : ext.endsWith('.ppt') || ext.endsWith('.pptx')
-        ? 'presentation'
-        : file.type.startsWith('image/')
-        ? 'image'
-        : 'link';
-      setLessonAttachments((prev) => [
-        ...prev,
-        {
-          id: makeId('dattch'),
-          title: file.name,
-          kind,
-          fileDataUrl: dataUrl,
-          fileName: file.name,
-          fileMime: file.type,
-        },
-      ]);
-    };
-    reader.readAsDataURL(file);
-    e.target.value = '';
+
+    const lower = file.name.toLowerCase();
+    const kind: DiplomaLessonAttachment['kind'] = lower.endsWith('.pdf')
+      ? 'pdf'
+      : lower.endsWith('.doc') || lower.endsWith('.docx')
+      ? 'word'
+      : lower.endsWith('.ppt') || lower.endsWith('.pptx')
+      ? 'presentation'
+      : file.type.startsWith('image/')
+      ? 'image'
+      : 'link';
+
+    if (file.size <= 450000) {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+        setLessonAttachments((prev) => [
+          ...prev,
+          {
+            id: makeId('dattch'),
+            title: file.name,
+            kind,
+            fileDataUrl: dataUrl,
+            fileName: file.name,
+            fileMime: file.type || (kind === 'pdf' ? 'application/pdf' : undefined),
+          },
+        ]);
+        ctx.notify('success', `تم إرفاق "${file.name}" بالدرس بنجاح.`);
+      };
+      reader.readAsDataURL(file);
+    }
+
+    if (file.size > 450000 || kind === 'pdf' || kind === 'word' || kind === 'presentation') {
+      try {
+        const extracted = await extractDiplomaSourceTextFromFile(file);
+        if (extracted.extractedText) {
+          setLessonExplanation((prev) =>
+            prev.trim()
+              ? `${prev.trim()}\n\n=== محتوى مرفق: ${file.name} ===\n${extracted.extractedText}`
+              : extracted.extractedText
+          );
+          if (file.size > 450000) {
+            setLessonAttachments((prev) => [
+              ...prev,
+              {
+                id: makeId('dattch'),
+                title: `${file.name} (تم استخراج النص)`,
+                kind,
+                fileName: file.name,
+                fileMime: file.type || (kind === 'pdf' ? 'application/pdf' : undefined),
+              },
+            ]);
+          }
+          ctx.notify(
+            'success',
+            `تم استخراج نص "${file.name}" وإضافته لمحتوى الدرس تلقائياً${
+              file.size > 450000 ? ' (للملفات الكبيرة >450KB يمكنك أيضاً إضافة رابط Drive إذا رغبت)' : ''
+            }.`
+          );
+        } else if (file.size > 450000) {
+          ctx.notify('info', extracted.warning || 'تعذر استخراج نص الملف — أضف رابط Google Drive في الخانة أعلاه.');
+        }
+      } catch (err) {
+        if (file.size > 450000) {
+          ctx.notify(
+            'error',
+            err instanceof Error
+              ? err.message
+              : 'الملف يتجاوز 450 كيلوبايت وتعذر استخراج نصه تلقائياً — يمكنك إضافة رابط Drive.'
+          );
+        }
+      }
+    }
   };
 
   const handleSaveLesson = async (e: React.FormEvent) => {
@@ -1403,7 +1451,12 @@ export const DiplomaCourseWorkspaceView: React.FC<DiplomaCourseWorkspaceViewProp
                 <label className="cursor-pointer inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1 text-[11px] font-bold">
                   <Paperclip className="w-3 h-3" />
                   <span>إرفاق ملف</span>
-                  <input type="file" onChange={handleUploadLessonAttachment} className="hidden" />
+                  <input
+                    type="file"
+                    accept="application/pdf,.pdf,.docx,.pptx,.txt,.md,image/*"
+                    onChange={handleUploadLessonAttachment}
+                    className="hidden"
+                  />
                 </label>
               </div>
               {lessonAttachments.map((att) => (

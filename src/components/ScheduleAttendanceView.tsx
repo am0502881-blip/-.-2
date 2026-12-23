@@ -2,32 +2,49 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Award,
+  BookOpen,
+  Building2,
   Calendar,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   ClipboardCheck,
   Clock,
+  Copy,
   FileDown,
   MessageCircle,
   Plus,
+  Presentation,
   Printer,
   QrCode,
+  Send,
   Star,
 } from 'lucide-react';
 import { collection, getDocs } from 'firebase/firestore';
 import { db } from '../lib/firebase';
-import { formatUserError } from '../lib/clipboard';
+import { copyTextSafely, formatUserError } from '../lib/clipboard';
 import type {
   Announcement,
   AttendanceRecord,
   AttendanceStatus,
   Evaluation,
+  Exam,
+  ExamAttempt,
   Group,
+  HallBookingEntry,
+  HallSeatCount,
+  LibraryItem,
   MakeupRequest,
+  Payment,
+  PlatformSettings,
   PointReward,
+  QuestionBankItem,
   ScheduleSlot,
+  SmartWhiteboard,
   Student,
   StudentAchievementState,
 } from '../types';
+import type { PublishedPosterDeck } from '../types/poster';
 import { DAYS_OF_WEEK } from '../types';
 import {
   checkAndDispatchConsecutiveAbsenceAlerts,
@@ -45,7 +62,13 @@ import {
 } from '../services/platformService';
 import { buildAbsenceWhatsAppMessage, buildWhatsAppUrl } from '../lib/whatsapp';
 import { QRScannerModal } from './QRScannerModal';
+import { HallBookingsPanel } from './HallBookingsPanel';
 import { ConfirmModal } from './TeacherBrand';
+import { ThursdayDigestModal } from './ThursdayDigestModal';
+import { GroupPrintSheetModal } from './GroupPrintSheetModal';
+import { ClassOpeningModal } from './ClassOpeningModal';
+import { EndSessionSummaryModal } from './EndSessionSummaryModal';
+import { loadCloudPulseFeed, type CloudPulseEntry } from '../lib/cloudSyncHelpers';
 
 interface ScheduleAttendanceViewProps {
   students: Student[];
@@ -55,9 +78,20 @@ interface ScheduleAttendanceViewProps {
   evaluations: Evaluation[];
   announcements?: Announcement[];
   makeupRequests?: MakeupRequest[];
-  initialSubTab?: 'schedule' | 'attendance' | 'evaluations';
+  exams?: Exam[];
+  attempts?: ExamAttempt[];
+  payments?: Payment[];
+  libraryItems?: LibraryItem[];
+  whiteboards?: SmartWhiteboard[];
+  publishedPosterDecks?: PublishedPosterDeck[];
+  questionBank?: QuestionBankItem[];
+  settings?: PlatformSettings;
+  hallBookings?: HallBookingEntry[];
+  hallSeatCounts?: HallSeatCount[];
+  initialSubTab?: 'schedule' | 'attendance' | 'halls' | 'evaluations';
   subAction?: string;
   subActionNonce?: number;
+  onNavigateToSection?: (section: 'library' | 'poster_studio' | 'smart_whiteboard' | 'exams', subAction?: string) => void;
   onRefresh: () => Promise<void>;
   notify: (type: 'success' | 'error' | 'info', text: string) => void;
 }
@@ -70,13 +104,41 @@ export const ScheduleAttendanceView: React.FC<ScheduleAttendanceViewProps> = ({
   evaluations,
   announcements = [],
   makeupRequests = [],
+  exams = [],
+  attempts = [],
+  payments = [],
+  libraryItems = [],
+  whiteboards = [],
+  publishedPosterDecks = [],
+  questionBank = [],
+  settings,
+  hallBookings = [],
+  hallSeatCounts = [],
   initialSubTab = 'schedule',
   subAction,
   subActionNonce,
+  onNavigateToSection,
   onRefresh,
   notify,
 }) => {
-  const [subTab, setSubTab] = useState<'schedule' | 'attendance' | 'evaluations'>(initialSubTab);
+  const [subTab, setSubTab] = useState<'schedule' | 'attendance' | 'halls' | 'evaluations'>(initialSubTab);
+  const [prepCardOpen, setPrepCardOpen] = useState(true);
+  const [quickQuizOpen, setQuickQuizOpen] = useState(false);
+  const [quickQuizRevealMap, setQuickQuizRevealMap] = useState<Record<string, boolean>>({});
+  const [classOpeningOpen, setClassOpeningOpen] = useState(false);
+  const [thursdayDigestOpen, setThursdayDigestOpen] = useState(false);
+  const [groupPrintOpen, setGroupPrintOpen] = useState(false);
+  const [endSessionOpen, setEndSessionOpen] = useState(false);
+  const [pulseFeed, setPulseFeed] = useState<CloudPulseEntry[]>([]);
+  useEffect(() => {
+    let active = true;
+    void loadCloudPulseFeed().then((rows) => {
+      if (active) setPulseFeed(rows);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
   const makeupSectionRef = useRef<HTMLDivElement | null>(null);
   const reportsSectionRef = useRef<HTMLDivElement | null>(null);
   const [qrScannerOpen, setQrScannerOpen] = useState(false);
@@ -133,6 +195,182 @@ export const ScheduleAttendanceView: React.FC<ScheduleAttendanceViewProps> = ({
     [students, attGroupId]
   );
 
+  const quickSessionPrep = useMemo(() => {
+    const group = groups.find((g) => g.id === attGroupId);
+    const groupSlots = schedule.filter((s) => s.groupId === attGroupId);
+    const groupStuIds = new Set(activeStudentsInGroup.map((s) => s.id));
+
+    // Repeat absentees (>= 2 recorded absences)
+    const absenteeCounts = new Map<string, { student: Student; count: number }>();
+    for (const stu of activeStudentsInGroup) {
+      const count = attendance.filter((a) => a.studentId === stu.id && a.status === 'absent').length;
+      if (count >= 2) absenteeCounts.set(stu.id, { student: stu, count });
+    }
+    const repeatAbsentees = Array.from(absenteeCounts.values())
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 5);
+
+    // Recent weak exam topics / low-average exams among students in this group
+    const topicMissStats = new Map<string, { label: string; lowCount: number; avgPctSum: number; total: number }>();
+    for (const att of attempts) {
+      if (!groupStuIds.has(att.studentId) || att.status === 'in_progress' || !att.maxScore) continue;
+      const pct = Math.round(((att.totalScore ?? att.objectiveScore ?? 0) / att.maxScore) * 100);
+      const examObj = exams.find((e) => e.id === att.examId);
+      const label = examObj?.title || att.examTitle || 'امتحان عام';
+      const entry = topicMissStats.get(label) || { label, lowCount: 0, avgPctSum: 0, total: 0 };
+      entry.total += 1;
+      entry.avgPctSum += pct;
+      if (pct < 70) entry.lowCount += 1;
+      topicMissStats.set(label, entry);
+    }
+
+    const weakAreas = Array.from(topicMissStats.values())
+      .map((item) => ({
+        label: item.label,
+        avgPct: item.total > 0 ? Math.round(item.avgPctSum / item.total) : 0,
+        lowCount: item.lowCount,
+      }))
+      .filter((item) => item.lowCount > 0 || item.avgPct < 75)
+      .sort((a, b) => a.avgPct - b.avgPct)
+      .slice(0, 3);
+
+    const curMonth = new Date().toISOString().slice(0, 7);
+    // Last recorded session date for this group
+    const groupAttDates = Array.from(
+      new Set(attendance.filter((a) => a.groupId === attGroupId).map((a) => a.date))
+    ).sort((a, b) => b.localeCompare(a));
+    const lastSessionDate = groupAttDates[0] || '';
+    const lastSessionAbsentees = lastSessionDate
+      ? activeStudentsInGroup.filter((stu) =>
+          attendance.some(
+            (a) =>
+              a.groupId === attGroupId &&
+              a.date === lastSessionDate &&
+              a.studentId === stu.id &&
+              a.status === 'absent'
+          )
+        )
+      : [];
+
+    // Homework defaulters in last session
+    const hwDefaulters = lastSessionDate
+      ? activeStudentsInGroup.filter((stu) =>
+          attendance.some(
+            (a) =>
+              a.groupId === attGroupId &&
+              a.date === lastSessionDate &&
+              a.studentId === stu.id &&
+              (a.homework === 'لم يتم' || a.homework === 'ناقص')
+          )
+        )
+      : [];
+
+    // Payment defaulters for current month
+    const paymentDefaulters = activeStudentsInGroup.filter((stu) => {
+      const paidThisMonth = payments
+        .filter((p) => p.studentId === stu.id && p.monthKey === curMonth)
+        .reduce((sum, p) => sum + (Number(p.paidAmount) || 0), 0);
+      return paidThisMonth < (Number(stu.monthlyFee) || 0);
+    });
+
+    // Ready assets for this group's grade/subject (or matching lessonTitle)
+    const lessonKey = lessonTitle.trim().toLowerCase();
+    const readyLibraries = libraryItems
+      .filter(
+        (it) =>
+          (!group?.grade || it.grade === group.grade) &&
+          (!group?.subject || it.subject === group.subject)
+      )
+      .sort((a, b) => {
+        const aMatch = lessonKey && `${a.title} ${a.lesson || ''}`.toLowerCase().includes(lessonKey) ? 1 : 0;
+        const bMatch = lessonKey && `${b.title} ${b.lesson || ''}`.toLowerCase().includes(lessonKey) ? 1 : 0;
+        return bMatch - aMatch;
+      })
+      .slice(0, 3);
+
+    const readyPosters = publishedPosterDecks
+      .filter(
+        (d) =>
+          (!group?.grade || d.grade === group.grade) &&
+          (!group?.subject || d.subject === group.subject)
+      )
+      .slice(0, 3);
+
+    const readyWhiteboards = whiteboards
+      .filter(
+        (wb) =>
+          (!group?.grade || wb.grade === group.grade) &&
+          (!group?.subject || wb.subject === group.subject)
+      )
+      .slice(0, 3);
+
+    const quickFiveQuestions = questionBank
+      .filter((q) => {
+        if (group?.grade && q.grade !== group.grade) return false;
+        if (group?.subject && q.subject !== group.subject) return false;
+        return true;
+      })
+      .sort((a, b) => {
+        const aMatch = lessonKey && `${a.lesson || ''} ${a.prompt}`.toLowerCase().includes(lessonKey) ? 1 : 0;
+        const bMatch = lessonKey && `${b.lesson || ''} ${b.prompt}`.toLowerCase().includes(lessonKey) ? 1 : 0;
+        return bMatch - aMatch;
+      })
+      .slice(0, 5);
+
+    const summaryText = [
+      `خطة تحضير حصة: ${group?.name || 'المجموعة'} (${attDate})`,
+      lessonTitle ? `عنوان الدرس: ${lessonTitle}` : '',
+      groupSlots.length > 0
+        ? `المواعيد: ${groupSlots.map((s) => `${s.dayOfWeek} (${s.startTime}-${s.endTime})`).join(' · ')}`
+        : '',
+      lastSessionAbsentees.length > 0
+        ? `غياب الحصة الماضية (${lastSessionDate}): ${lastSessionAbsentees.map((s) => s.fullName).join('، ')}`
+        : 'لا يوجد غياب في آخر حصة مسجلة.',
+      hwDefaulters.length > 0
+        ? `متأخرون عن الواجب: ${hwDefaulters.map((s) => s.fullName).join('، ')}`
+        : '',
+      paymentDefaulters.length > 0
+        ? `طلاب عليهم اشتراك مستحق (${curMonth}): ${paymentDefaulters.length}`
+        : '',
+      weakAreas.length > 0
+        ? `موضوعات تحتاج مراجعة سريعة: ${weakAreas.map((w) => `${w.label} (متوسط ${w.avgPct}%)`).join(' | ')}`
+        : 'أداء المجموعة مستقر في الاختبارات المسجلة.',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    return {
+      group,
+      groupSlots,
+      repeatAbsentees,
+      lastSessionDate,
+      lastSessionAbsentees,
+      hwDefaulters,
+      paymentDefaulters,
+      readyLibraries,
+      readyPosters,
+      readyWhiteboards,
+      quickFiveQuestions,
+      weakAreas,
+      summaryText,
+    };
+  }, [
+    groups,
+    schedule,
+    attGroupId,
+    activeStudentsInGroup,
+    attendance,
+    attempts,
+    exams,
+    payments,
+    libraryItems,
+    publishedPosterDecks,
+    whiteboards,
+    questionBank,
+    attDate,
+    lessonTitle,
+  ]);
+
   const openNewSlot = () => {
     setEditingSlot(null);
     setDayOfWeek('السبت');
@@ -156,6 +394,8 @@ export const ScheduleAttendanceView: React.FC<ScheduleAttendanceViewProps> = ({
       openNewSlot();
     } else if (subAction === 'attendance') {
       setSubTab('attendance');
+    } else if (subAction === 'halls') {
+      setSubTab('halls');
     } else if (subAction === 'evaluations') {
       setSubTab('evaluations');
     } else if (subAction === 'makeups') {
@@ -454,7 +694,7 @@ export const ScheduleAttendanceView: React.FC<ScheduleAttendanceViewProps> = ({
           <button
             type="button"
             onClick={() => setSubTab('attendance')}
-            className={`px-4 py-2 rounded-lg text-sm font-semibold transition-colors ${
+            className={`px-4 py-2 rounded-lg text-sm font-semibold transition-colors whitespace-nowrap ${
               subTab === 'attendance'
                 ? 'bg-white dark:bg-[#0A192F] text-slate-900 dark:text-[#D4AF37] shadow-sm'
                 : 'text-slate-600 dark:text-slate-300'
@@ -464,8 +704,20 @@ export const ScheduleAttendanceView: React.FC<ScheduleAttendanceViewProps> = ({
           </button>
           <button
             type="button"
+            onClick={() => setSubTab('halls')}
+            className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-semibold transition-colors whitespace-nowrap ${
+              subTab === 'halls'
+                ? 'bg-white dark:bg-[#0A192F] text-slate-900 dark:text-[#D4AF37] shadow-sm'
+                : 'text-slate-600 dark:text-slate-300'
+            }`}
+          >
+            <Building2 className="w-4 h-4 text-[#C89B3C]" />
+            <span>حجز القاعات والتذاكر ({hallBookings.filter((b) => b.status !== 'cancelled').length})</span>
+          </button>
+          <button
+            type="button"
             onClick={() => setSubTab('evaluations')}
-            className={`px-4 py-2 rounded-lg text-sm font-semibold transition-colors ${
+            className={`px-4 py-2 rounded-lg text-sm font-semibold transition-colors whitespace-nowrap ${
               subTab === 'evaluations'
                 ? 'bg-white dark:bg-[#0A192F] text-slate-900 dark:text-[#D4AF37] shadow-sm'
                 : 'text-slate-600 dark:text-slate-300'
@@ -622,6 +874,198 @@ export const ScheduleAttendanceView: React.FC<ScheduleAttendanceViewProps> = ({
                 className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm"
               />
             </div>
+          </div>
+
+          {/* Quick Session Prep Card */}
+          <div className="rounded-2xl border border-[#C89B3C]/40 bg-gradient-to-br from-[#0A192F]/[0.03] to-[#C89B3C]/[0.06] dark:from-[#0D1B30] dark:to-[#13294B]/70 overflow-hidden">
+            <div className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 border-b border-slate-200/70 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => setPrepCardOpen((prev) => !prev)}
+                className="flex items-center gap-2 text-right"
+              >
+                <BookOpen className="w-4 h-4 text-[#C89B3C]" />
+                <span className="text-sm font-black text-[#0A192F] dark:text-white">
+                  كارت تحضير الحصة السريع — {quickSessionPrep.group?.name || 'المجموعة'}
+                </span>
+                {prepCardOpen ? <ChevronUp className="w-4 h-4 text-slate-400" /> : <ChevronDown className="w-4 h-4 text-slate-400" />}
+              </button>
+              <div className="flex flex-wrap items-center gap-2 no-print">
+                <button
+                  type="button"
+                  onClick={() => setClassOpeningOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#C89B3C] text-[#0A192F] px-3 py-1.5 text-xs font-black whitespace-nowrap"
+                >
+                  <Presentation className="w-3.5 h-3.5" />
+                  <span>افتتاحية الحصة</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEndSessionOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 text-white px-3 py-1.5 text-xs font-black whitespace-nowrap hover:bg-rose-700"
+                >
+                  <MessageCircle className="w-3.5 h-3.5" />
+                  <span>إنهاء الحصة وواتساب</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setThursdayDigestOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 text-white px-3 py-1.5 text-xs font-bold whitespace-nowrap"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>ملخص الخميس</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setGroupPrintOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-bold whitespace-nowrap"
+                >
+                  <FileDown className="w-3.5 h-3.5" />
+                  <span>كشف PDF</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const ok = await copyTextSafely(quickSessionPrep.summaryText);
+                    notify(ok ? 'success' : 'error', ok ? 'تم نسخ خطة تحضير الحصة.' : 'تعذر نسخ الخطة.');
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-bold whitespace-nowrap"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>نسخ خطة الحصة</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#0A192F] text-[#D4AF37] px-3 py-1.5 text-xs font-black whitespace-nowrap"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>طباعة الكارت</span>
+                </button>
+              </div>
+            </div>
+
+            {prepCardOpen && (
+              <div className="p-5 space-y-4 text-xs">
+                {/* Quick Post-Session Understanding Check Feedback Summary (Cloud Synced) */}
+                {(() => {
+                  const needHelp = pulseFeed.filter((f) => f.rating === 'confused').slice(0, 4);
+                  if (needHelp.length === 0) return null;
+                  return (
+                    <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/25 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="font-bold text-amber-900 dark:text-amber-200">
+                        استطلاع الفهم بعد آخر حصة (متزامن سحابياً): {needHelp.length} طلاب طلبوا إعادة شرح سريعة
+                        {needHelp.some((h) => h.note) && (
+                          <span className="font-normal block text-[11px] mt-0.5">
+                            أبرز النقاط: {needHelp.filter((h) => h.note).map((h) => `${h.studentName}: «${h.note}»`).join(' · ')}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3.5">
+                  <div className="rounded-xl bg-white dark:bg-[#0D1B30] border border-slate-200 dark:border-slate-800 p-3.5 space-y-1.5">
+                    <div className="font-bold text-[#0A192F] dark:text-[#D4AF37]">بيانات الحصة والجدول</div>
+                    <p className="font-bold text-slate-700 dark:text-slate-200">
+                      الدرس: {lessonTitle || 'لم يُحدد عنوان الدرس بعد'}
+                    </p>
+                    {quickSessionPrep.groupSlots.length > 0 ? (
+                      <div className="space-y-0.5 text-[11px] text-slate-500">
+                        {quickSessionPrep.groupSlots.map((sl) => (
+                          <div key={sl.id}>
+                            {sl.dayOfWeek}: {sl.startTime} — {sl.endTime}
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-slate-400">لا توجد مواعيد مجدولة لهذه المجموعة.</p>
+                    )}
+                  </div>
+
+                  <div className="rounded-xl bg-white dark:bg-[#0D1B30] border border-slate-200 dark:border-slate-800 p-3.5 space-y-1.5">
+                    <div className="font-bold text-rose-700 dark:text-rose-400">
+                      غياب الحصة الماضية ({quickSessionPrep.lastSessionAbsentees.length})
+                    </div>
+                    {quickSessionPrep.lastSessionAbsentees.length === 0 ? (
+                      <p className="text-[11px] text-emerald-600 dark:text-emerald-400">
+                        حضور كامل في آخر حصة مسجلة.
+                      </p>
+                    ) : (
+                      <ul className="space-y-1 text-[11px]">
+                        {quickSessionPrep.lastSessionAbsentees.slice(0, 4).map((s) => (
+                          <li key={s.id} className="font-semibold truncate text-slate-700 dark:text-slate-200">
+                            {s.fullName}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    {quickSessionPrep.lastSessionDate && (
+                      <p className="text-[10px] text-slate-400 font-mono">بتاريخ {quickSessionPrep.lastSessionDate}</p>
+                    )}
+                  </div>
+
+                  <div className="rounded-xl bg-white dark:bg-[#0D1B30] border border-slate-200 dark:border-slate-800 p-3.5 space-y-1.5">
+                    <div className="font-bold text-amber-700 dark:text-amber-400">
+                      المتأخرون (واجب / اشتراك)
+                    </div>
+                    <p className="text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
+                      تقصير واجب آخر حصة: <strong>{quickSessionPrep.hwDefaulters.length}</strong> طالب
+                    </p>
+                    <p className="text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
+                      اشتراك الشهر غير مكتمل: <strong>{quickSessionPrep.paymentDefaulters.length}</strong> طالب
+                    </p>
+                    {quickSessionPrep.weakAreas[0] && (
+                      <p className="text-[11px] text-amber-700 dark:text-amber-300 truncate">
+                        للمراجعة: {quickSessionPrep.weakAreas[0].label} ({quickSessionPrep.weakAreas[0].avgPct}%)
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="rounded-xl bg-white dark:bg-[#0D1B30] border border-slate-200 dark:border-slate-800 p-3.5 space-y-2">
+                    <div className="font-bold text-emerald-700 dark:text-emerald-400">
+                      أدوات الدرس الجاهزة
+                    </div>
+                    <div className="space-y-1 text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
+                      <div>ملخصات مكتبة: {quickSessionPrep.readyLibraries.length}</div>
+                      <div>إنفوجرافيك جاهز: {quickSessionPrep.readyPosters.length}</div>
+                      <div>سبورات ذكية: {quickSessionPrep.readyWhiteboards.length}</div>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5 pt-1 no-print">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setQuickQuizRevealMap({});
+                          setQuickQuizOpen(true);
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg bg-[#0A192F] text-[#FDE68A] px-2.5 py-1.5 text-[11px] font-bold whitespace-nowrap"
+                      >
+                        <Star className="w-3 h-3" />
+                        <span>اختبار سريع ({quickSessionPrep.quickFiveQuestions.length} أسئلة)</span>
+                      </button>
+                      {onNavigateToSection && quickSessionPrep.readyPosters.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => onNavigateToSection('poster_studio')}
+                          className="rounded-lg border border-slate-300 dark:border-slate-700 px-2 py-1 text-[11px] font-bold"
+                        >
+                          الإنفوجرافيك
+                        </button>
+                      )}
+                      {onNavigateToSection && quickSessionPrep.readyWhiteboards.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => onNavigateToSection('smart_whiteboard')}
+                          className="rounded-lg border border-slate-300 dark:border-slate-700 px-2 py-1 text-[11px] font-bold"
+                        >
+                          السبورة
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1B30] overflow-hidden">
@@ -1053,6 +1497,19 @@ export const ScheduleAttendanceView: React.FC<ScheduleAttendanceViewProps> = ({
         </div>
       )}
 
+      {/* TAB 2B: HALL BOOKINGS & QR TICKETS */}
+      {subTab === 'halls' && (
+        <HallBookingsPanel
+          settings={settings}
+          students={students}
+          groups={groups}
+          hallBookings={hallBookings}
+          hallSeatCounts={hallSeatCounts}
+          onRefresh={onRefresh}
+          notify={notify}
+        />
+      )}
+
       {/* TAB 3: EVALUATIONS */}
       {subTab === 'evaluations' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
@@ -1326,6 +1783,148 @@ export const ScheduleAttendanceView: React.FC<ScheduleAttendanceViewProps> = ({
           setSlotModalOpen(false);
           await onRefresh();
         }}
+      />
+
+      {/* Quick 5-Question Classroom Projector Modal */}
+      {quickQuizOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 backdrop-blur-sm p-4 overflow-y-auto no-print">
+          <div className="w-full max-w-2xl rounded-2xl border-2 border-[#D4AF37] bg-white dark:bg-[#0D1B30] p-6 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+              <div>
+                <h3 className="text-lg font-display font-bold text-[#0A192F] dark:text-[#FDE68A]">
+                  اختبار الحصة السريع — {quickSessionPrep.group?.name || 'المجموعة'}
+                </h3>
+                <p className="text-xs text-slate-500">
+                  {lessonTitle || 'مراجعة سريعة قبل بدء الشرح'} · اضغط على أي سؤال لإظهار الإجابة للطلاب
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setQuickQuizOpen(false)}
+                className="rounded-xl border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-bold"
+              >
+                إغلاق
+              </button>
+            </div>
+
+            {quickSessionPrep.quickFiveQuestions.length === 0 ? (
+              <div className="py-8 text-center text-xs text-slate-500 space-y-2">
+                <p>لا توجد أسئلة مطابقة لهذا الصف والمادة في بنك الأسئلة بعد.</p>
+                {onNavigateToSection && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQuickQuizOpen(false);
+                      onNavigateToSection('exams', 'factory');
+                    }}
+                    className="rounded-xl bg-[#0A192F] text-[#FDE68A] px-4 py-2 font-bold"
+                  >
+                    إنشاء أسئلة سريعة الآن
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div className="space-y-3 max-h-[65vh] overflow-y-auto">
+                {quickSessionPrep.quickFiveQuestions.map((q, idx) => {
+                  const revealed = Boolean(quickQuizRevealMap[q.id]);
+                  return (
+                    <div
+                      key={q.id}
+                      className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 p-4 space-y-2"
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <p className="text-sm font-bold text-slate-900 dark:text-white leading-relaxed">
+                          <span className="text-[#C89B3C] ml-1.5 tabular-nums">{idx + 1}.</span>
+                          {q.prompt}
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setQuickQuizRevealMap((prev) => ({ ...prev, [q.id]: !prev[q.id] }))
+                          }
+                          className="shrink-0 rounded-lg border border-[#C89B3C]/60 px-2.5 py-1 text-[11px] font-bold text-[#0A192F] dark:text-[#FDE68A] whitespace-nowrap"
+                        >
+                          {revealed ? 'إخفاء الإجابة' : 'إظهار الإجابة'}
+                        </button>
+                      </div>
+                      {q.options && q.options.length > 0 && (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-xs pt-1">
+                          {q.options.map((opt, oi) => (
+                            <div
+                              key={oi}
+                              className={`rounded-lg border px-3 py-1.5 ${
+                                revealed && opt === q.correctAnswer
+                                  ? 'border-emerald-500 bg-emerald-50 dark:bg-emerald-950/30 font-bold text-emerald-800 dark:text-emerald-200'
+                                  : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1B30]'
+                              }`}
+                            >
+                              {opt}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      {revealed && (
+                        <div className="pt-1 text-xs font-bold text-emerald-700 dark:text-emerald-300">
+                          الإجابة الصحيحة: {q.correctAnswer}
+                          {q.explanation && (
+                            <p className="font-normal text-slate-600 dark:text-slate-300 mt-0.5">
+                              {q.explanation}
+                            </p>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      <ThursdayDigestModal
+        open={thursdayDigestOpen}
+        onClose={() => setThursdayDigestOpen(false)}
+        groups={groups}
+        students={students}
+        attendance={attendance}
+        attempts={attempts}
+        teacherName={settings?.teacherName}
+        notify={notify}
+      />
+
+      <GroupPrintSheetModal
+        open={groupPrintOpen}
+        onClose={() => setGroupPrintOpen(false)}
+        groups={groups}
+        students={students}
+        attendance={attendance}
+        payments={payments}
+        teacherName={settings?.teacherName}
+      />
+
+      <ClassOpeningModal
+        open={classOpeningOpen}
+        onClose={() => setClassOpeningOpen(false)}
+        defaultLessonTitle={lessonTitle || quickSessionPrep.group?.name || 'درس اليوم'}
+        questionBank={questionBank}
+        attempts={attempts}
+        students={students}
+        teacherName={settings?.teacherName}
+      />
+
+      <EndSessionSummaryModal
+        open={endSessionOpen}
+        onClose={() => setEndSessionOpen(false)}
+        group={quickSessionPrep.group || null}
+        dateIso={attDate}
+        lessonTitle={lessonTitle}
+        groupStudents={activeStudentsInGroup}
+        savedAttendance={attendance}
+        draftStatuses={attDrafts}
+        scheduleSlots={quickSessionPrep.groupSlots}
+        teacherName={settings?.teacherName}
+        notify={notify}
       />
     </div>
   );

@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Brain,
@@ -10,15 +10,20 @@ import {
   MicOff,
   Send,
   Sparkles,
+  Wand2,
   Wrench,
 } from 'lucide-react';
 import { getAuthHeader } from '../lib/firebase';
+import { safeParseJsonResponse } from '../lib/clipboard';
 import type {
+  DiplomaCourse,
+  DiplomaDepartment,
   Exam,
   ExamAttempt,
   Group,
   LibraryItem,
   LiveQuizSessionSummary,
+  PlatformSettings,
   PointReward,
   QuestionBankItem,
   QuestionItem,
@@ -27,13 +32,26 @@ import type {
   StudentAchievementState,
 } from '../types';
 import { ALL_GRADES } from '../types';
+import type { CurriculumEntry } from '../types/curriculum';
+import type { DesignCatalogTemplate } from '../types/designCatalog';
+import type { PosterLaunchPrefill } from '../types/poster';
 import { makeId, saveQuestionBankItem, saveRemedialAssignment } from '../services/platformService';
 import {
   GooglePasteAnalyzerPanel,
   GoogleWebSearchPanel,
 } from './GoogleAIAssistantBar';
 import { LiveQuizArena } from './LiveQuizArena';
+import { SmartContentAutoAssistant } from './SmartLibraryIngestionModal';
 import { SubjectLabView } from './SubjectLabView';
+
+export type AssistantTabId =
+  | 'file_pipeline'
+  | 'paste_analyze'
+  | 'revision_plan'
+  | 'subject_lab'
+  | 'live_quiz'
+  | 'google_search'
+  | 'tools';
 
 interface TeacherAIAssistantViewProps {
   libraryItems: LibraryItem[];
@@ -45,6 +63,12 @@ interface TeacherAIAssistantViewProps {
   achievementsList?: StudentAchievementState[];
   pointRewards?: PointReward[];
   liveQuizSessions?: LiveQuizSessionSummary[];
+  settings?: PlatformSettings;
+  curriculumEntries?: CurriculumEntry[];
+  designCatalog?: DesignCatalogTemplate[];
+  diplomaDepartments?: DiplomaDepartment[];
+  diplomaCourses?: DiplomaCourse[];
+  initialTab?: AssistantTabId;
   onOpenDraftInExamFactory: (draft: {
     title: string;
     subject: string;
@@ -53,6 +77,8 @@ interface TeacherAIAssistantViewProps {
     lesson?: string;
     questions: Array<QuestionItem & { correctAnswer: string; explanation: string }>;
   }) => void;
+  onCreateExamFromLibraryItems?: (items: LibraryItem[]) => void;
+  onOpenPosterInStudio?: (prefill: PosterLaunchPrefill) => void;
   onRefresh: () => Promise<void>;
   notify: (type: 'success' | 'error' | 'info', text: string) => void;
   onOpenSmartAssistant?: (initialPrompt?: string) => void;
@@ -95,14 +121,33 @@ export const TeacherAIAssistantView: React.FC<TeacherAIAssistantViewProps> = ({
   achievementsList = [],
   pointRewards = [],
   liveQuizSessions = [],
+  settings,
+  curriculumEntries = [],
+  designCatalog = [],
+  diplomaDepartments = [],
+  diplomaCourses = [],
+  initialTab,
   onOpenDraftInExamFactory,
+  onCreateExamFromLibraryItems,
+  onOpenPosterInStudio,
   onRefresh,
   notify,
   onOpenSmartAssistant,
 }) => {
-  const [assistantTab, setAssistantTab] = useState<
-    'paste_analyze' | 'revision_plan' | 'subject_lab' | 'live_quiz' | 'google_search' | 'tools'
-  >('paste_analyze');
+  const approvedCurriculumEntries = useMemo(
+    () =>
+      curriculumEntries.filter(
+        (c) => c.status === 'معتمد' || c.approvalStatus === 'approved' || c.approvedForOutputs
+      ),
+    [curriculumEntries]
+  );
+  const [assistantTab, setAssistantTab] = useState<AssistantTabId>(initialTab || 'file_pipeline');
+
+  useEffect(() => {
+    if (initialTab) {
+      setAssistantTab(initialTab);
+    }
+  }, [initialTab]);
   const [pastedDraftFromSearch, setPastedDraftFromSearch] = useState('');
   const [prompt, setPrompt] = useState('');
   const [running, setRunning] = useState(false);
@@ -195,23 +240,36 @@ export const TeacherAIAssistantView: React.FC<TeacherAIAssistantViewProps> = ({
     });
 
     return {
-      librarySummary: libraryItems.map((l) => ({
-        id: l.id,
-        title: l.title,
-        subject: l.subject,
-        grade: l.grade,
-        unit: l.unit,
-        lesson: l.lesson,
-        snippet: l.extractedText.slice(0, 3500),
-      })),
+      librarySummary: [
+        ...approvedCurriculumEntries.slice(0, 15).map((c) => ({
+          id: `cur_${c.id}`,
+          title: `[منهج معتمد ${c.academicYear} · ${c.educationSystem}] ${c.unit} — ${c.lesson}`,
+          subject: c.subject,
+          grade: c.grade,
+          unit: c.unit,
+          lesson: c.lesson,
+          snippet: `${c.summary || ''}\n${c.extractedText || ''}`.slice(0, 2800),
+        })),
+        ...libraryItems.map((l) => ({
+          id: l.id,
+          title: l.title,
+          subject: l.subject,
+          grade: l.grade,
+          unit: l.unit,
+          lesson: l.lesson,
+          snippet: l.extractedText.slice(0, 3500),
+        })),
+      ],
       unusedQuestionIds: unusedQuestions.map((q) => q.id),
       unusedBankCount: unusedQuestions.length,
       totalBankCount: questionBank.length,
       weakStudents,
       recentExams,
       groups: groups.map((g) => ({ id: g.id, name: g.name, grade: g.grade, subject: g.subject })),
+      approvedCurriculumCount: approvedCurriculumEntries.length,
+      designCatalogCount: designCatalog.filter((d) => d.enabled).length,
     };
-  }, [libraryItems, questionBank, exams, attempts, students, groups]);
+  }, [approvedCurriculumEntries, designCatalog, libraryItems, questionBank, exams, attempts, students, groups]);
 
   const toggleVoiceCommand = async () => {
     if (recording && mediaRecorderRef.current) {
@@ -241,7 +299,7 @@ export const TeacherAIAssistantView: React.FC<TeacherAIAssistantViewProps> = ({
               headers: { 'Content-Type': 'application/json', ...headers },
               body: JSON.stringify({ audioBase64, mimeType: blob.type || 'audio/webm' }),
             });
-            const data = (await resp.json()) as { text?: string; error?: string };
+            const data = await safeParseJsonResponse<{ text?: string; error?: string }>(resp);
             if (resp.ok && data.text) {
               setPrompt(data.text);
               notify('success', 'تم تحويل الأمر الصوتي إلى نص جاهز للتنفيذ.');
@@ -275,7 +333,7 @@ export const TeacherAIAssistantView: React.FC<TeacherAIAssistantViewProps> = ({
         headers: { 'Content-Type': 'application/json', ...headers },
         body: JSON.stringify({ prompt: queryText, context: contextSnapshot }),
       });
-      const data = (await resp.json()) as AssistantExecutionResult & { error?: string };
+      const data = await safeParseJsonResponse<AssistantExecutionResult & { error?: string }>(resp);
       if (!resp.ok) {
         notify('error', data.error || 'تعذر تنفيذ الطلب عبر المساعد الذكي.');
         return;
@@ -392,7 +450,9 @@ export const TeacherAIAssistantView: React.FC<TeacherAIAssistantViewProps> = ({
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500 tabular-nums">
-            <span>المصادر المتاحة: {libraryItems.length} · غير المستخدمة بالبنك: {contextSnapshot.unusedBankCount}</span>
+            <span>
+              المصادر: {libraryItems.length} · المناهج المعتمدة: {approvedCurriculumEntries.length} · غير المستخدمة بالبنك: {contextSnapshot.unusedBankCount}
+            </span>
             {onOpenSmartAssistant && (
               <button
                 type="button"
@@ -408,6 +468,18 @@ export const TeacherAIAssistantView: React.FC<TeacherAIAssistantViewProps> = ({
 
         {/* Mode Switcher */}
         <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-900">
+          <button
+            type="button"
+            onClick={() => setAssistantTab('file_pipeline')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold transition-colors whitespace-nowrap ${
+              assistantTab === 'file_pipeline'
+                ? 'bg-[#0A192F] text-[#D4AF37] shadow-sm'
+                : 'text-slate-700 dark:text-slate-200'
+            }`}
+          >
+            <Wand2 className="w-3.5 h-3.5" />
+            <span>المساعد التلقائي للملفات والنصوص (تلخيص + انفوجرافيك)</span>
+          </button>
           <button
             type="button"
             onClick={() => setAssistantTab('paste_analyze')}
@@ -482,6 +554,27 @@ export const TeacherAIAssistantView: React.FC<TeacherAIAssistantViewProps> = ({
           </button>
         </div>
 
+        {assistantTab === 'file_pipeline' && (
+          <SmartContentAutoAssistant
+            variant="inline"
+            initialMode="paste_only"
+            groups={groups}
+            subjects={settings?.subjects}
+            folders={settings?.customLibraryFolders}
+            settings={settings}
+            diplomaDepartments={diplomaDepartments}
+            diplomaCourses={diplomaCourses}
+            onSaved={onRefresh}
+            onSavedAndCreateExam={(savedItems) => {
+              if (onCreateExamFromLibraryItems) {
+                onCreateExamFromLibraryItems(savedItems);
+              }
+            }}
+            onOpenPosterInStudio={onOpenPosterInStudio}
+            notify={notify}
+          />
+        )}
+
         {assistantTab === 'paste_analyze' && (
           <GooglePasteAnalyzerPanel
             initialText={pastedDraftFromSearch}
@@ -550,7 +643,7 @@ export const TeacherAIAssistantView: React.FC<TeacherAIAssistantViewProps> = ({
                   questionCount: Math.min(15, Math.max(6, wrongQuestions.length + 2)),
                 }),
               });
-              const data = await resp.json();
+              const data = await safeParseJsonResponse<SmartRevisionPlanResult & { error?: string }>(resp);
               if (!resp.ok) throw new Error(data.error || 'تعذر توليد خطة المراجعة.');
               setRevPlan(data as SmartRevisionPlanResult);
               notify('success', 'تم تحليل كافة الأخطاء عبر الامتحانات وبناء خطة المراجعة والاختبار التجميعي!');

@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { getAuthHeader } from '../lib/firebase';
+import { safeParseJsonResponse } from '../lib/clipboard';
 import {
   logAudit,
   makeId,
@@ -34,7 +35,7 @@ import {
 } from '../types';
 
 export interface AuditPanelProps {
-  mode: 'exam' | 'question_bank' | 'library_note' | 'revision';
+  mode: 'exam' | 'question_bank' | 'library_note' | 'revision' | 'notebook' | 'poster_deck' | 'curriculum_entry';
   title?: string;
   subject?: string;
   grade?: string;
@@ -53,6 +54,13 @@ export interface AuditPanelProps {
   notify: (type: 'success' | 'error' | 'info', text: string) => void;
   compactLabel?: string;
 }
+
+const DIRECTIVE_PRESET_CHIPS = [
+  'تدقيق الحقائق والتواريخ والأرقام بالويب',
+  'تبسيط الصياغة اللغوية ومراجعة النحو والإملاء',
+  'إثراء الشرح بأمثلة وتطبيقات واضحة للطلاب',
+  'التأكد من مطابقة الإجابات النموذجية وعدم التكرار',
+];
 
 export const GoogleAiAuditPanel: React.FC<AuditPanelProps> = ({
   mode,
@@ -74,13 +82,22 @@ export const GoogleAiAuditPanel: React.FC<AuditPanelProps> = ({
   const [snapshotItems, setSnapshotItems] = useState<AuditPanelProps['items'] | undefined>(undefined);
   const [snapshotText, setSnapshotText] = useState<string | undefined>(undefined);
   const [reviewLog, setReviewLog] = useState<Array<{ label: string; decision: string; at: string }>>([]);
+  const [customDirective, setCustomDirective] = useState('');
+  const [useGoogleSearch, setUseGoogleSearch] = useState(true);
+
+  const isTextAuditMode =
+    mode === 'library_note' ||
+    mode === 'revision' ||
+    mode === 'notebook' ||
+    mode === 'poster_deck' ||
+    mode === 'curriculum_entry';
 
   const handleAudit = async () => {
-    if ((mode === 'library_note' || mode === 'revision') && (!text || text.trim().length < 15)) {
+    if (isTextAuditMode && (!text || text.trim().length < 15)) {
       notify('error', 'النص قصير جداً للفحص (أضف 15 حرفاً على الأقل).');
       return;
     }
-    if ((mode === 'exam' || mode === 'question_bank') && (!items || items.length === 0)) {
+    if (!isTextAuditMode && (!items || items.length === 0)) {
       notify('error', 'لا توجد أسئلة لفحصها حالياً.');
       return;
     }
@@ -91,12 +108,24 @@ export const GoogleAiAuditPanel: React.FC<AuditPanelProps> = ({
     setSnapshotText(text);
     try {
       const headers = await getAuthHeader();
+      const clientTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Africa/Cairo';
       const resp = await fetch('/api/ai/audit-content', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...headers },
-        body: JSON.stringify({ mode, title, subject, grade, text, items }),
+        body: JSON.stringify({
+          mode,
+          title,
+          subject,
+          grade,
+          text,
+          items,
+          customDirective: customDirective.trim() || undefined,
+          useGoogleSearch,
+          clientDate: new Date().toISOString().slice(0, 10),
+          clientTimeZone,
+        }),
       });
-      const data = (await resp.json()) as AiAuditResult & { error?: string };
+      const data = await safeParseJsonResponse<AiAuditResult & { error?: string }>(resp);
       if (!resp.ok) {
         notify('error', data.error || 'تعذر إتمام الفحص الذكي.');
         return;
@@ -173,10 +202,10 @@ export const GoogleAiAuditPanel: React.FC<AuditPanelProps> = ({
           </div>
           <div>
             <p className="text-xs font-bold text-slate-900 dark:text-white">
-              {compactLabel || 'مدقق مساعد جوجل العلمي واللغوي'}
+              {compactLabel || 'مدقق مساعد جوجل العلمي واللغوي الموجه'}
             </p>
             <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              يفحص الأخطاء العلمية والنحوية وتطابق الإجابات ويعرض تعديلاً فورياً بنقرة واحدة
+              يفحص الأخطاء العلمية والنحوية، يتحقق عبر بحث جوجل الحي بتاريخ اليوم، ويطبق توجيهك المخصص فوراً
             </p>
           </div>
         </div>
@@ -187,14 +216,55 @@ export const GoogleAiAuditPanel: React.FC<AuditPanelProps> = ({
           className="inline-flex items-center gap-1.5 rounded-lg bg-[#0A192F] hover:bg-[#102A43] text-white px-3.5 py-2 text-xs font-bold disabled:opacity-60 whitespace-nowrap shrink-0"
         >
           <Sparkles className="w-3.5 h-3.5 text-[#D4AF37]" />
-          <span>{loading ? 'جاري الفحص والتدقيق...' : 'فحص واقتراح تعديلات'}</span>
+          <span>
+            {loading
+              ? 'جاري الفحص والتحقق...'
+              : result || customDirective.trim()
+              ? 'إعادة الفحص والتعديل الموجّه'
+              : 'فحص واقتراح تعديلات'}
+          </span>
         </button>
+      </div>
+
+      {/* Guided Re-Audit Directive & Live Google Search Toggle */}
+      <div className="space-y-2 pt-1">
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            type="text"
+            value={customDirective}
+            onChange={(e) => setCustomDirective(e.target.value)}
+            placeholder="توجيه تعديل موجّه (اختياري): مثال: بسّط الشرح وأضف تواريخ دقيقة..."
+            className="flex-1 min-w-[220px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs"
+          />
+          <label className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300/70 dark:border-emerald-800 bg-emerald-50/60 dark:bg-emerald-950/25 px-2.5 py-1.5 text-[11px] font-bold text-emerald-800 dark:text-emerald-300 cursor-pointer whitespace-nowrap">
+            <input
+              type="checkbox"
+              checked={useGoogleSearch}
+              onChange={(e) => setUseGoogleSearch(e.target.checked)}
+              className="rounded border-emerald-400 accent-emerald-600"
+            />
+            <Globe className="w-3.5 h-3.5" />
+            <span>تحقق ببحث جوجل الحي</span>
+          </label>
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {DIRECTIVE_PRESET_CHIPS.map((chip) => (
+            <button
+              key={chip}
+              type="button"
+              onClick={() => setCustomDirective(chip)}
+              className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-[#C89B3C] px-2 py-1 text-[10px] font-semibold text-slate-600 dark:text-slate-300"
+            >
+              {chip}
+            </button>
+          ))}
+        </div>
       </div>
 
       {result && (
         <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
               {result.overallStatus === 'clean' || result.issues.length === 0 ? (
                 <span className="inline-flex items-center gap-1 font-bold text-emerald-700 dark:text-emerald-400">
                   <CheckCircle2 className="w-4 h-4" />
@@ -210,6 +280,14 @@ export const GoogleAiAuditPanel: React.FC<AuditPanelProps> = ({
               <span className="font-mono tabular-nums text-slate-600 dark:text-slate-300">
                 تقييم الجودة: {result.scoreOutOf10}/10
               </span>
+              {result.searchedAtArabic && (
+                <>
+                  <span aria-hidden="true" className="text-slate-400">·</span>
+                  <span className="text-[11px] font-bold text-emerald-700 dark:text-emerald-300">
+                    تم التحقق ببحث جوجل ({result.searchedAtArabic})
+                  </span>
+                </>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
@@ -236,6 +314,29 @@ export const GoogleAiAuditPanel: React.FC<AuditPanelProps> = ({
           </div>
 
           <p className="text-xs text-slate-700 dark:text-slate-200 leading-relaxed">{result.summary}</p>
+
+          {result.citations && result.citations.length > 0 && (
+            <div className="rounded-lg border border-emerald-200 dark:border-emerald-900/50 bg-emerald-50/40 dark:bg-emerald-950/20 p-2.5 space-y-1 text-[11px]">
+              <p className="font-bold text-emerald-800 dark:text-emerald-300 flex items-center gap-1">
+                <Globe className="w-3.5 h-3.5" />
+                <span>مصادر التحقق المرجعية عبر Google:</span>
+              </p>
+              <div className="flex flex-wrap gap-2">
+                {result.citations.slice(0, 5).map((c, idx) => (
+                  <a
+                    key={idx}
+                    href={c.uri}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-300 hover:underline font-medium"
+                  >
+                    <ExternalLink className="w-3 h-3 shrink-0" />
+                    <span className="truncate max-w-[200px]">{c.title}</span>
+                  </a>
+                ))}
+              </div>
+            </div>
+          )}
 
           {result.issues.length > 0 && (
             <div className="space-y-2.5 max-h-80 overflow-y-auto">
@@ -354,8 +455,8 @@ export interface GoogleWebSearchPanelProps {
 }
 
 export const GoogleWebSearchPanel: React.FC<GoogleWebSearchPanelProps> = ({
-  defaultGrade = 'الصف الأول الإعدادي',
-  defaultSubject = 'اللغة العربية',
+  defaultGrade = '',
+  defaultSubject = '',
   onUseAsPastedText,
   onRefresh,
   notify,
@@ -363,35 +464,86 @@ export const GoogleWebSearchPanel: React.FC<GoogleWebSearchPanelProps> = ({
   const [queryText, setQueryText] = useState('');
   const [grade, setGrade] = useState(defaultGrade);
   const [subject, setSubject] = useState(defaultSubject);
+  const [searchScope, setSearchScope] = useState<'live_today' | 'curriculum_latest' | 'general_web'>('live_today');
   const [searching, setSearching] = useState(false);
   const [savingLib, setSavingLib] = useState(false);
   const [answer, setAnswer] = useState('');
   const [citations, setCitations] = useState<GoogleSearchCitation[]>([]);
+  const [searchQueries, setSearchQueries] = useState<string[]>([]);
+  const [searchedAtLabel, setSearchedAtLabel] = useState('');
+  const [groundingVerified, setGroundingVerified] = useState(false);
+  const [fallbackNotice, setFallbackNotice] = useState('');
+  const [searchError, setSearchError] = useState('');
+
+  const todayDisplay = useMemo(() => {
+    try {
+      return new Intl.DateTimeFormat('ar-EG', {
+        weekday: 'long',
+        year: 'numeric',
+        month: 'long',
+        day: 'numeric',
+      }).format(new Date());
+    } catch {
+      return new Date().toISOString().slice(0, 10);
+    }
+  }, []);
 
   const handleSearch = async (e?: React.FormEvent) => {
     e?.preventDefault();
     if (!queryText.trim()) return;
     setSearching(true);
+    setSearchError('');
+    setFallbackNotice('');
+    setSearchQueries([]);
+    setGroundingVerified(false);
+
+    const now = new Date();
+    const clientDate = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    const clientTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Africa/Cairo';
+
     try {
       const headers = await getAuthHeader();
       const resp = await fetch('/api/ai/google-search', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...headers },
-        body: JSON.stringify({ query: queryText.trim(), grade, subject }),
+        body: JSON.stringify({
+          query: queryText.trim(),
+          grade: grade.trim(),
+          subject: subject.trim(),
+          searchScope,
+          clientDate,
+          clientTimeZone,
+        }),
       });
-      const data = (await resp.json()) as {
+      const data = await safeParseJsonResponse<{
         answer?: string;
         citations?: GoogleSearchCitation[];
+        searchQueries?: string[];
+        searchedAtIso?: string;
+        searchedAtArabic?: string;
+        groundingVerified?: boolean;
+        fallbackNotice?: string;
         error?: string;
-      };
+      }>(resp);
       if (!resp.ok) {
-        notify('error', data.error || 'تعذر تنفيذ بحث جوجل التعليمي.');
+        const errMsg = data.error || 'تعذر تنفيذ بحث جوجل التعليمي.';
+        setSearchError(errMsg);
+        notify('error', errMsg);
         return;
       }
       setAnswer(data.answer || '');
       setCitations(Array.isArray(data.citations) ? data.citations : []);
+      setSearchQueries(Array.isArray(data.searchQueries) ? data.searchQueries : []);
+      setSearchedAtLabel(data.searchedAtArabic || data.searchedAtIso || todayDisplay);
+      setGroundingVerified(Boolean(data.groundingVerified));
+      if (data.fallbackNotice) {
+        setFallbackNotice(data.fallbackNotice);
+        notify('info', data.fallbackNotice);
+      }
     } catch {
-      notify('error', 'فشل الاتصال بخدمة البحث عبر جوجل.');
+      const errMsg = 'فشل الاتصال بخدمة البحث التعليمية.';
+      setSearchError(errMsg);
+      notify('error', errMsg);
     } finally {
       setSearching(false);
     }
@@ -401,18 +553,24 @@ export const GoogleWebSearchPanel: React.FC<GoogleWebSearchPanelProps> = ({
     if (!answer.trim()) return;
     setSavingLib(true);
     try {
-      const stage = grade.includes('الابتدائي')
+      const effGrade = grade.trim() || 'الصف الأول الإعدادي';
+      const effSubject = subject.trim() || 'اللغة العربية';
+      const stage = effGrade.includes('KG') || effGrade.includes('رياض')
+        ? 'رياض الأطفال (KG)'
+        : effGrade.includes('الدبلومة') || effGrade.includes('التربوي')
+        ? 'الدبلومة التربوية (التربوي)'
+        : effGrade.includes('الابتدائي')
         ? 'المرحلة الابتدائية'
-        : grade.includes('الإعدادي')
+        : effGrade.includes('الإعدادي')
         ? 'المرحلة الإعدادية'
         : 'المرحلة الثانوية';
       await saveLibraryItem({
         id: makeId('lib'),
-        title: queryText.trim().slice(0, 80) || `بحث جوجل: ${subject}`,
+        title: queryText.trim().slice(0, 80) || `بحث جوجل: ${effSubject}`,
         stage,
-        grade,
-        system: 'التربية والتعليم',
-        subject,
+        grade: effGrade,
+        system: stage === 'الدبلومة التربوية (التربوي)' ? 'الدبلومة التربوية' : 'التعليم العام',
+        subject: effSubject,
         contentType: 'ملخص',
         extractedText: answer,
         sharedWithStudents: false,
@@ -434,31 +592,70 @@ export const GoogleWebSearchPanel: React.FC<GoogleWebSearchPanelProps> = ({
           </div>
           <div>
             <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-              محرك بحث جوجل التعليمي المباشر (Google Search Grounding)
+              محرك بحث جوجل الحي المباشر (Google Search Grounding)
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              ابحث في مناهج وزارة التربية والتعليم والمصادر الموثوقة بالمصادر وحوّل النتيجة فوراً لدرس أو امتحان
+              يجلب أحدث المعلومات والقرارات والمناهج من الويب بتاريخ اليوم مباشرةً مع توثيق المصادر
             </p>
           </div>
         </div>
+        <span className="px-3 py-1 rounded-xl border border-[#C89B3C]/40 bg-amber-50/70 dark:bg-amber-950/30 text-[11px] font-bold text-[#0A192F] dark:text-[#D4AF37]">
+          محدّث بتاريخ اليوم: {todayDisplay}
+        </span>
       </div>
 
       <form onSubmit={handleSearch} className="space-y-3">
+        <div className="flex flex-wrap items-center gap-2">
+          {[
+            { id: 'live_today', label: 'بحث حي بأحدث معلومات اليوم' },
+            { id: 'curriculum_latest', label: 'أحدث مناهج وقرارات الوزارة الحالية' },
+            { id: 'general_web', label: 'بحث ويب عام شامل' },
+          ].map((mode) => (
+            <button
+              key={mode.id}
+              type="button"
+              onClick={() => setSearchScope(mode.id as typeof searchScope)}
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-colors ${
+                searchScope === mode.id
+                  ? 'bg-[#0A192F] text-[#D4AF37] border-[#0A192F]'
+                  : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              {mode.label}
+            </button>
+          ))}
+        </div>
+
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
           <input
             type="text"
             value={subject}
             onChange={(e) => setSubject(e.target.value)}
-            placeholder="المادة (مثلاً: التاريخ)"
+            placeholder="المادة (اختياري — اتركه فارغاً للبحث الحر)"
             className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2 text-xs"
           />
-          <input
-            type="text"
-            value={grade}
-            onChange={(e) => setGrade(e.target.value)}
-            placeholder="الصف الدراسي"
-            className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2 text-xs"
-          />
+          <div className="flex items-center gap-2">
+            <input
+              type="text"
+              value={grade}
+              onChange={(e) => setGrade(e.target.value)}
+              placeholder="الصف الدراسي (اختياري — اتركه فارغاً للبحث الحر)"
+              className="flex-1 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2 text-xs"
+            />
+            {(grade.trim() || subject.trim()) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setGrade('');
+                  setSubject('');
+                }}
+                className="px-2.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-[11px] font-bold text-slate-500 hover:text-slate-800 whitespace-nowrap"
+                title="إلغاء فلتر الصف والمادة للبحث الحر"
+              >
+                بحث حر
+              </button>
+            )}
+          </div>
         </div>
         <div className="flex flex-col sm:flex-row gap-2.5">
           <div className="relative flex-1">
@@ -467,7 +664,7 @@ export const GoogleWebSearchPanel: React.FC<GoogleWebSearchPanelProps> = ({
               type="text"
               value={queryText}
               onChange={(e) => setQueryText(e.target.value)}
-              placeholder="ابحث عن درس أو امتحان أو أحداث تاريخية: مثلاً معاهدة 1936 أو إعراب المنادى للصف الثالث الإعدادي..."
+              placeholder="ابحث عن أي خبر حديث، تعديل منهج، قرار وزاري، أو درس محدث بتاريخ اليوم..."
               className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 pr-10 pl-4 py-2.5 text-sm"
             />
           </div>
@@ -477,17 +674,37 @@ export const GoogleWebSearchPanel: React.FC<GoogleWebSearchPanelProps> = ({
             className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#0A192F] hover:bg-[#102A43] text-white px-5 py-2.5 text-xs font-bold disabled:opacity-60 whitespace-nowrap"
           >
             <Globe className="w-4 h-4 text-[#D4AF37]" />
-            <span>{searching ? 'جاري البحث عبر جوجل...' : 'بحث في جوجل'}</span>
+            <span>{searching ? 'جاري البحث الحي عبر جوجل...' : 'بحث في جوجل'}</span>
           </button>
         </div>
       </form>
 
+      {searchError && (
+        <div className="rounded-xl border border-red-200 dark:border-red-900 bg-red-50/90 dark:bg-red-950/40 p-3.5 text-xs text-red-800 dark:text-red-200 flex items-start gap-2.5">
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
+          <p className="min-w-0 flex-1 break-words [overflow-wrap:anywhere] leading-relaxed">{searchError}</p>
+        </div>
+      )}
+
+      {fallbackNotice && (
+        <div className="rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50/90 dark:bg-amber-950/35 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+          <p className="min-w-0 flex-1 break-words leading-relaxed">{fallbackNotice}</p>
+        </div>
+      )}
+
       {answer && (
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 p-4 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-200 dark:border-slate-800">
-            <span className="text-xs font-bold text-emerald-700 dark:text-emerald-400">
-              نتيجة البحث الموثقة من الويب
-            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className={`text-xs font-bold ${fallbackNotice ? 'text-amber-700 dark:text-amber-400' : 'text-emerald-700 dark:text-emerald-400'}`}>
+                {fallbackNotice
+                  ? 'نتيجة البحث (الوضع المرجعي البديل)'
+                  : groundingVerified
+                  ? `نتيجة بحث جوجل الحي الموثقة (${searchedAtLabel || todayDisplay})`
+                  : `نتيجة البحث (${searchedAtLabel || todayDisplay})`}
+              </span>
+            </div>
             <div className="flex flex-wrap items-center gap-2">
               {onUseAsPastedText && (
                 <button
@@ -510,6 +727,20 @@ export const GoogleWebSearchPanel: React.FC<GoogleWebSearchPanelProps> = ({
               </button>
             </div>
           </div>
+
+          {searchQueries.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+              <span className="font-bold">عبارات البحث الحية في جوجل:</span>
+              {searchQueries.map((sq, i) => (
+                <span
+                  key={`${sq}_${i}`}
+                  className="px-2 py-0.5 rounded-md bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200"
+                >
+                  {sq}
+                </span>
+              ))}
+            </div>
+          )}
 
           <div className="text-xs sm:text-sm text-slate-800 dark:text-slate-100 leading-relaxed whitespace-pre-line">
             {answer}
@@ -618,7 +849,7 @@ export const GooglePasteAnalyzerPanel: React.FC<GooglePasteAnalyzerPanelProps> =
               headers: { 'Content-Type': 'application/json', ...headers },
               body: JSON.stringify({ audioBase64, mimeType: blob.type || 'audio/webm' }),
             });
-            const data = (await resp.json()) as { text?: string; error?: string };
+            const data = await safeParseJsonResponse<{ text?: string; error?: string }>(resp);
             if (resp.ok && data.text) {
               setRawText((prev) => (prev ? `${prev}\n${data.text}` : data.text || ''));
               notify('success', 'تم تفريغ الصوت باللغة العربية وإضافته للنص.');
@@ -659,7 +890,7 @@ export const GooglePasteAnalyzerPanel: React.FC<GooglePasteAnalyzerPanelProps> =
           questionTypes: selectedTypes,
         }),
       });
-      const data = (await resp.json()) as AnalyzeBuildResult & { error?: string };
+      const data = await safeParseJsonResponse<AnalyzeBuildResult & { error?: string }>(resp);
       if (!resp.ok) {
         notify('error', data.error || 'تعذر تحليل النص.');
         return;

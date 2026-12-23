@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight,
   BookmarkPlus,
@@ -14,6 +14,7 @@ import {
   FolderPlus,
   Heart,
   History,
+  Image as ImageIcon,
   Library,
   Lock,
   Pencil,
@@ -42,6 +43,7 @@ import {
   extractDiplomaSourceTextFromDataUrl,
   extractDiplomaSourceTextFromFile,
   fetchDiplomaFocusPoints,
+  fetchPublishedPosterDecks,
   logDiplomaActivity,
   makeId,
   reviewDiplomaStudentSource,
@@ -51,6 +53,8 @@ import {
   sendScopedDiplomaNotification,
   submitDiplomaContentReport,
 } from '../../services/platformService';
+import { PublishedPostersGallery } from '../poster/PublishedPostersGallery';
+import type { PublishedPosterDeck } from '../../types/poster';
 import {
   APPROVAL_STATUS_LABELS,
   canAccessCourse,
@@ -205,11 +209,31 @@ export const DiplomaLibrariesView: React.FC<DiplomaLibrariesViewProps> = ({ ctx 
   const [extractingFile, setExtractingFile] = useState(false);
   const [extractingTextId, setExtractingTextId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [publishedPosters, setPublishedPosters] = useState<PublishedPosterDeck[]>([]);
 
   const canManageSources = ctx.isOwner || hasDiplomaPerm(ctx, 'sources');
   const canApproveContent = ctx.isOwner || hasDiplomaPerm(ctx, 'content_approval');
 
   const canManageExams = ctx.isOwner || hasDiplomaPerm(ctx, 'exams');
+
+  useEffect(() => {
+    let active = true;
+    void fetchPublishedPosterDecks('diploma')
+      .then((list) => {
+        if (!active) return;
+        setPublishedPosters(
+          list.filter(
+            (p) =>
+              p.sharedWithDiploma &&
+              (!p.departmentId || canAccessDepartment(ctx, p.departmentId))
+          )
+        );
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [ctx.sources.length, ctx.currentUserUid]);
 
   const accessibleCourses = useMemo(
     () => ctx.courses.filter((c) => canAccessCourse(ctx, c) && !c.archived),
@@ -1572,6 +1596,29 @@ export const DiplomaLibrariesView: React.FC<DiplomaLibrariesViewProps> = ({ ctx 
         </div>
       )}
 
+      {/* Published Illustrated Posters for Diploma */}
+      {activeTab === 'course_library' && !activeSubject && (
+        <PublishedPostersGallery
+          posters={publishedPosters}
+          title="البوسترات والملخصات المصوّرة المنشورة للدبلومة التربوية"
+          subtitle="بوسترات المراجعة النهائية وملخصات المقررات التربوية مع بطاقات الحفظ والملخص الصوتي وتحدي 5 دقائق وتصدير PDF"
+          canManage={canManageSources || ctx.isOwner}
+          userKey={ctx.currentUserUid || 'diploma_user'}
+          watermarkText={`الدبلومة التربوية · ${ctx.currentUserName || 'MR. Ahmed Aboo'}`}
+          emptyText="لا توجد بوسترات مصوّرة منشورة للدبلومة التربوية حالياً."
+          onDeleted={(posterId) =>
+            setPublishedPosters((prev) => prev.filter((p) => p.id !== posterId))
+          }
+          onPosterQuizFinished={({ poster, scorePct }) => {
+            ctx.notify(
+              'success',
+              `أنهيت تحدي بوستر "${poster.title}" بنسبة ${scorePct}%! أحسنت.`
+            );
+          }}
+          notify={ctx.notify}
+        />
+      )}
+
       {/* STEP 1: Subject Cards Grid (Each Subject Isolated & Clean) */}
       {activeTab === 'course_library' && !activeSubject && (
         <div className="space-y-4">
@@ -2174,6 +2221,33 @@ export const DiplomaLibrariesView: React.FC<DiplomaLibrariesViewProps> = ({ ctx 
                                     <span>تعديل / نقل</span>
                                   </button>
                                 )}
+                                {ctx.openInPosterStudio && (canManageSources || canManageExams || ctx.isOwner) && (s.extractedText || '').trim().length >= 10 && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      ctx.openInPosterStudio?.({
+                                        title: s.title,
+                                        rawText: s.extractedText || '',
+                                        mode:
+                                          s.docCategory === 'revision'
+                                            ? 'final_revision'
+                                            : s.docCategory === 'summary'
+                                            ? 'infographic_split'
+                                            : 'auto',
+                                        subject: s.courseName,
+                                        grade: s.departmentName || 'الدبلومة التربوية',
+                                        stage: 'الدبلومة التربوية',
+                                        departmentId: s.departmentId,
+                                        courseId: s.courseId,
+                                        audience: 'diploma',
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1 rounded-lg border border-[#C89B3C]/70 bg-amber-50/40 dark:bg-amber-950/20 px-2.5 py-1 text-[11px] font-bold text-[#0A192F] dark:text-[#D4AF37]"
+                                  >
+                                    <ImageIcon className="w-3 h-3 text-[#C89B3C]" />
+                                    <span>تحويل لبوستر مصوّر</span>
+                                  </button>
+                                )}
                                 {s.fileDataUrl &&
                                   (!s.extractedText?.trim() || /^--\s*\d+\s+of\s+\d+\s*--/m.test(s.extractedText)) &&
                                   (canManageSources || canApproveContent || ctx.isOwner || s.createdByUid === ctx.currentUserUid) && (
@@ -2623,11 +2697,11 @@ export const DiplomaLibrariesView: React.FC<DiplomaLibrariesViewProps> = ({ ctx 
                     ? 'جاري استخراج النص من الملف...'
                     : srcFileDataUrl
                     ? `تم إرفاق: ${srcFileName || 'ملف PDF'}`
-                    : 'رفع ملف PDF / Word / صورة (حتى 450 كيلوبايت)'}
+                    : 'رفع ملف PDF / Word / صورة (حتى 50 ميجابايت)'}
                 </span>
                 <input
                   type="file"
-                  accept=".pdf,.docx,.pptx,.txt,.md,.csv,.rtf,.json,.html,.htm,image/*"
+                  accept="application/pdf,.pdf,.docx,.pptx,.txt,.md,.csv,.rtf,.json,.html,.htm,image/*"
                   onChange={handleFileUpload}
                   className="hidden"
                 />
@@ -3333,11 +3407,11 @@ export const DiplomaLibrariesView: React.FC<DiplomaLibrariesViewProps> = ({ ctx 
                     ? 'جاري استخراج النص...'
                     : editSrcFileDataUrl
                     ? `استبدال الملف (${editSrcFileName || 'مرفق حالي'})`
-                    : 'رفع / استبدال PDF (حتى 450 كيلوبايت)'}
+                    : 'رفع / استبدال PDF / Word (حتى 50 ميجابايت)'}
                 </span>
                 <input
                   type="file"
-                  accept=".pdf,.docx,.pptx,.txt,.md,.csv,.rtf,.json,.html,.htm,image/*"
+                  accept="application/pdf,.pdf,.docx,.pptx,.txt,.md,.csv,.rtf,.json,.html,.htm,image/*"
                   onChange={handleEditSourceFileUpload}
                   className="hidden"
                 />

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Bell, CalendarCheck, CheckCircle2, Info, Megaphone, MessageCircle, Pin, RefreshCw, Send, Trash2 } from 'lucide-react';
+import { Bell, CalendarCheck, CheckCircle2, Copy, Info, Megaphone, MessageCircle, Pin, RefreshCw, Send, SkipForward, Trash2 } from 'lucide-react';
 import type { Announcement, AttendanceRecord, Exam, ExamAttempt, Group, Payment, ScheduleSlot, Student } from '../types';
 import { ALL_GRADES } from '../types';
 import {
@@ -9,6 +9,7 @@ import {
   saveAnnouncement,
 } from '../services/platformService';
 import { buildWhatsAppUrl } from '../lib/whatsapp';
+import { copyTextSafely } from '../lib/clipboard';
 
 interface AnnouncementsViewProps {
   announcements: Announcement[];
@@ -57,9 +58,13 @@ export const AnnouncementsView: React.FC<AnnouncementsViewProps> = ({
       setSubTab('announcements');
     }
   }, [subAction, subActionNonce]);
-  const [waSegment, setWaSegment] = useState<'defaulters' | 'absentees' | 'top_scorers' | 'group_report'>('defaulters');
+  const [waSegment, setWaSegment] = useState<
+    'defaulters' | 'absentees' | 'top_scorers' | 'group_report' | 'full_parent_report'
+  >('defaulters');
   const [waGroupId, setWaGroupId] = useState(groups[0]?.id || '');
   const [sentIds, setSentIds] = useState<Record<string, boolean>>({});
+  const [skippedIds, setSkippedIds] = useState<Record<string, boolean>>({});
+  const [hideSent, setHideSent] = useState(false);
   const [title, setTitle] = useState('');
   const [body, setBody] = useState('');
   const [category, setCategory] = useState(CATEGORIES[0]);
@@ -131,6 +136,51 @@ export const AnnouncementsView: React.FC<AnnouncementsViewProps> = ({
         });
     }
 
+    if (waSegment === 'full_parent_report') {
+      return activeStudents
+        .filter((s) => !waGroupId || s.groupIds.includes(waGroupId))
+        .map((s) => {
+          const stuAtt = attendance.filter((a) => a.studentId === s.id);
+          const presentCount = stuAtt.filter((a) => a.status === 'present').length;
+          const absentCount = stuAtt.filter((a) => a.status === 'absent').length;
+          const stuAttempts = attempts
+            .filter((att) => att.studentId === s.id && att.status !== 'in_progress' && (att.maxScore ?? 0) > 0)
+            .sort((a, b) => (b.submittedAt || b.startedAt || '').localeCompare(a.submittedAt || a.startedAt || ''));
+          const latestAtt = stuAttempts[0];
+          const latestMax = latestAtt?.maxScore ?? 0;
+          const latestVal = latestAtt ? (latestAtt.totalScore ?? latestAtt.objectiveScore ?? 0) : 0;
+          const latestPct = latestMax > 0 ? Math.round((latestVal / latestMax) * 100) : 0;
+          const latestScore = latestAtt && latestMax > 0
+            ? `${latestVal}/${latestMax} (${latestPct}%) في "${latestAtt.examTitle || 'الاختبار'}"`
+            : 'لا توجد اختبارات مصححة بعد';
+          const monthPaid = payments
+            .filter((p) => p.studentId === s.id && p.monthKey === curMonth)
+            .reduce((acc, p) => acc + p.paidAmount, 0);
+          const expectedFee = s.monthlyFee || 250;
+          const remFee = Math.max(0, expectedFee - monthPaid);
+          const feeStatus =
+            remFee === 0
+              ? `مسدد بالكامل (${monthPaid} ج.م)`
+              : `مدفوع ${monthPaid} ج.م — متبقي ${remFee} ج.م`;
+
+          return {
+            id: `wa_full_${s.id}_${curMonth}`,
+            student: s,
+            badge: latestAtt && latestMax > 0
+              ? `${latestPct}% · حضور ${presentCount}`
+              : `حضور ${presentCount} · غياب ${absentCount}`,
+            message: [
+              `السلام عليكم أ/ ${s.parentName || 'ولي الأمر المحترم'}،`,
+              `التقرير الشامل من منصة الأستاذ 𝓜𝓡. 𝒜𝒽𝓂𝑒𝒹 𝒜𝒷𝑜𝑜 للطالب/ة: ${s.fullName} (${s.grade}):`,
+              `• آخر تقييم/اختبار: ${latestScore}`,
+              `• سجل الحضور: حضر (${presentCount}) حصة | غاب (${absentCount}) حصة`,
+              `• الموقف المالي (${curMonth}): ${feeStatus}`,
+              `شكراً لحرصكم المستمر على متابعة مستوى الطالب معنا.`,
+            ].join('\n'),
+          };
+        });
+    }
+
     return activeStudents
       .filter((s) => !waGroupId || s.groupIds.includes(waGroupId))
       .map((s) => {
@@ -144,6 +194,21 @@ export const AnnouncementsView: React.FC<AnnouncementsViewProps> = ({
         };
       });
   }, [students, payments, attendance, attempts, waSegment, waGroupId]);
+
+  const sentCount = useMemo(
+    () => waQueueItems.filter((item) => Boolean(sentIds[item.id])).length,
+    [waQueueItems, sentIds]
+  );
+
+  const nextPendingItem = useMemo(
+    () => waQueueItems.find((item) => !sentIds[item.id] && !skippedIds[item.id]) || waQueueItems.find((item) => !sentIds[item.id]) || null,
+    [waQueueItems, sentIds, skippedIds]
+  );
+
+  const visibleQueueItems = useMemo(
+    () => (hideSent ? waQueueItems.filter((item) => !sentIds[item.id]) : waQueueItems),
+    [waQueueItems, hideSent, sentIds]
+  );
 
   const handlePublish = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -234,6 +299,7 @@ export const AnnouncementsView: React.FC<AnnouncementsViewProps> = ({
             </div>
             <div className="flex flex-wrap items-center gap-2">
               {[
+                { id: 'full_parent_report', label: 'تقرير شامل لولي الأمر (درجات + حضور + مصروفات)' },
                 { id: 'defaulters', label: 'المتأخرون عن السداد' },
                 { id: 'absentees', label: 'المتغيبون مؤخراً' },
                 { id: 'top_scorers', label: 'تهنئة المتفوقين (90%+)' },
@@ -255,28 +321,114 @@ export const AnnouncementsView: React.FC<AnnouncementsViewProps> = ({
             </div>
           </div>
 
-          {waSegment === 'group_report' && (
-            <div className="max-w-xs">
-              <select
-                value={waGroupId}
-                onChange={(e) => setWaGroupId(e.target.value)}
-                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-bold"
-              >
-                <option value="">كل المجموعات</option>
-                {groups.map((g) => (
-                  <option key={g.id} value={g.id}>{g.name}</option>
-                ))}
-              </select>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            {(waSegment === 'group_report' || waSegment === 'full_parent_report') ? (
+              <div className="max-w-xs flex-1">
+                <select
+                  value={waGroupId}
+                  onChange={(e) => setWaGroupId(e.target.value)}
+                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-bold"
+                >
+                  <option value="">كل المجموعات</option>
+                  {groups.map((g) => (
+                    <option key={g.id} value={g.id}>{g.name}</option>
+                  ))}
+                </select>
+              </div>
+            ) : <div />}
+
+            {waQueueItems.length > 0 && (
+              <div className="flex flex-wrap items-center gap-3 text-xs">
+                <span className="font-black text-[#0A192F] dark:text-[#D4AF37] tabular-nums">
+                  تم فتح {sentCount} من أصل {waQueueItems.length} رسالة
+                </span>
+                <label className="inline-flex items-center gap-1.5 cursor-pointer font-bold text-slate-600 dark:text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={hideSent}
+                    onChange={(e) => setHideSent(e.target.checked)}
+                    className="rounded border-slate-300"
+                  />
+                  <span>إخفاء المُرسل إليهم</span>
+                </label>
+              </div>
+            )}
+          </div>
+
+          {waQueueItems.length > 0 && (
+            <div className="space-y-3">
+              <div className="h-2 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                <div
+                  className="h-full bg-emerald-600 transition-all duration-300"
+                  style={{ width: `${waQueueItems.length ? Math.round((sentCount / waQueueItems.length) * 100) : 0}%` }}
+                />
+              </div>
+
+              {nextPendingItem ? (
+                <div className="p-4 rounded-2xl border-2 border-emerald-400/70 bg-emerald-50/50 dark:bg-emerald-950/20 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                  <div className="space-y-1 flex-1 min-w-0">
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="px-2 py-0.5 rounded-lg bg-emerald-600 text-white font-black">
+                        المرسل التالي في الطابور
+                      </span>
+                      <span className="font-black text-[#0A192F] dark:text-white">
+                        {nextPendingItem.student.fullName} ({nextPendingItem.student.parentName})
+                      </span>
+                      <span className="text-[11px] font-bold text-[#C89B3C]">{nextPendingItem.badge}</span>
+                    </div>
+                    <p className="text-xs text-slate-700 dark:text-slate-200 whitespace-pre-line leading-relaxed">
+                      {nextPendingItem.message}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <a
+                      href={buildWhatsAppUrl(nextPendingItem.student.parentPhone, nextPendingItem.message)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={() => setSentIds((prev) => ({ ...prev, [nextPendingItem.id]: true }))}
+                      className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black shadow-sm"
+                    >
+                      <MessageCircle className="w-4 h-4" />
+                      <span>فتح رسالة ولي الأمر التالي ←</span>
+                    </a>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const ok = await copyTextSafely(nextPendingItem.message);
+                        notify(ok ? 'success' : 'error', ok ? 'تم نسخ نص الرسالة بنجاح.' : 'تعذر نسخ الرسالة.');
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-bold"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>نسخ</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSkippedIds((prev) => ({ ...prev, [nextPendingItem.id]: true }))}
+                      className="inline-flex items-center gap-1 px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-500"
+                    >
+                      <SkipForward className="w-3.5 h-3.5" />
+                      <span>تخطي</span>
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="p-3.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-xs font-black text-emerald-800 dark:text-emerald-300 text-center">
+                  تمت معالجة جميع رسائل هذا الطابور ({waQueueItems.length} من {waQueueItems.length}) بنجاح!
+                </div>
+              )}
             </div>
           )}
 
-          {waQueueItems.length === 0 ? (
+          {visibleQueueItems.length === 0 ? (
             <p className="text-sm text-slate-400 text-center py-8">
-              لا يوجد أولياء أمور مطابقون لهذه الفئة حالياً.
+              {waQueueItems.length === 0
+                ? 'لا يوجد أولياء أمور مطابقون لهذه الفئة حالياً.'
+                : 'تم إرسال جميع الرسائل في هذه القائمة.'}
             </p>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              {waQueueItems.map((item) => {
+              {visibleQueueItems.map((item) => {
                 const isSent = Boolean(sentIds[item.id]);
                 const url = buildWhatsAppUrl(item.student.parentPhone, item.message);
                 return (
@@ -294,23 +446,36 @@ export const AnnouncementsView: React.FC<AnnouncementsViewProps> = ({
                       </span>
                       <span className="text-[11px] font-bold text-[#C89B3C]">{item.badge}</span>
                     </div>
-                    <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">{item.message}</p>
+                    <p className="text-xs text-slate-600 dark:text-slate-300 whitespace-pre-line leading-relaxed">{item.message}</p>
                     <div className="flex items-center justify-between gap-2 pt-1">
                       <span className="text-[11px] font-mono text-slate-400">{item.student.parentPhone}</span>
-                      <a
-                        href={url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        onClick={() => setSentIds((prev) => ({ ...prev, [item.id]: true }))}
-                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-black ${
-                          isSent
-                            ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300'
-                            : 'bg-emerald-600 text-white hover:bg-emerald-700'
-                        }`}
-                      >
-                        {isSent ? <CheckCircle2 className="w-3.5 h-3.5" /> : <MessageCircle className="w-3.5 h-3.5" />}
-                        <span>{isSent ? 'تم فتح الإرسال ✓' : 'إرسال عبر واتساب'}</span>
-                      </a>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const ok = await copyTextSafely(item.message);
+                            notify(ok ? 'success' : 'error', ok ? 'تم نسخ الرسالة.' : 'تعذر النسخ.');
+                          }}
+                          className="px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-[11px] font-bold"
+                          title="نسخ نص الرسالة"
+                        >
+                          <Copy className="w-3.5 h-3.5" />
+                        </button>
+                        <a
+                          href={url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={() => setSentIds((prev) => ({ ...prev, [item.id]: true }))}
+                          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-black ${
+                            isSent
+                              ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300'
+                              : 'bg-emerald-600 text-white hover:bg-emerald-700'
+                          }`}
+                        >
+                          {isSent ? <CheckCircle2 className="w-3.5 h-3.5" /> : <MessageCircle className="w-3.5 h-3.5" />}
+                          <span>{isSent ? 'تم فتح الإرسال ✓' : 'إرسال عبر واتساب'}</span>
+                        </a>
+                      </div>
                     </div>
                   </div>
                 );

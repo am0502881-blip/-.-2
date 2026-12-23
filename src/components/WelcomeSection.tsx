@@ -740,7 +740,10 @@ export const WelcomeSection: React.FC<WelcomeSectionProps> = ({
         if (!resp.ok || !data.summary) {
           setAiModeStatus({
             source: 'local',
-            error: data.error || 'تعذر الاتصال بخدمة الصياغة الذكية على الخادم؛ تم عرض الملخص المحلي.',
+            error:
+              data.error && !data.error.startsWith('{')
+                ? data.error
+                : 'تعذر الاتصال بخدمة الصياغة الذكية على الخادم؛ تم عرض الملخص المحلي.',
           });
           return;
         }

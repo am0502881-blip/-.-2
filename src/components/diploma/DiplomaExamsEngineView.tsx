@@ -12,6 +12,7 @@ import {
   FileText,
   Flag,
   FolderOpen,
+  Image as ImageIcon,
   Layers,
   Lock,
   MessageCircle,
@@ -2114,6 +2115,37 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
                           <Layers className="w-3.5 h-3.5 text-[#C89B3C]" />
                           <span>نماذج أ/ب/ج</span>
                         </button>
+                        {ctx.openInPosterStudio && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const formatted = ex.questions
+                                .map((q, idx) => {
+                                  const opts = (q.options || [])
+                                    .map((o, oIdx) => `   ${['أ', 'ب', 'ج', 'د'][oIdx] || oIdx + 1}) ${o}`)
+                                    .join('\n');
+                                  const ans = q.correctAnswer ? `\n   الإجابة: ${q.correctAnswer}` : '';
+                                  return `${idx + 1}. ${q.prompt}${opts ? `\n${opts}` : ''}${ans}`;
+                                })
+                                .join('\n\n');
+                              ctx.openInPosterStudio?.({
+                                title: ex.title,
+                                rawText: formatted,
+                                mode: 'exam_sheet',
+                                subject: ex.courseName,
+                                grade: ex.departmentName || 'الدبلومة التربوية',
+                                stage: 'الدبلومة التربوية',
+                                departmentId: ex.departmentId,
+                                courseId: ex.courseId,
+                                audience: 'diploma',
+                              });
+                            }}
+                            className="inline-flex items-center gap-1 rounded-xl border border-[#C89B3C]/70 px-3 py-2 text-xs font-bold text-[#0A192F] dark:text-[#D4AF37]"
+                          >
+                            <ImageIcon className="w-3.5 h-3.5 text-[#C89B3C]" />
+                            <span>تصميم كبوستر</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => {
@@ -2399,7 +2431,7 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
                   </span>
                   <input
                     type="file"
-                    accept=".pdf,.docx,.pptx,.txt,.md,.csv,.rtf,.json,.html,.htm,image/*"
+                    accept="application/pdf,.pdf,.docx,.pptx,.txt,.md,.csv,.rtf,.json,.html,.htm,image/*"
                     onChange={handleSelfFileUpload}
                     className="hidden"
                   />
@@ -3127,7 +3159,7 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
                     </span>
                     <input
                       type="file"
-                      accept=".pdf,.docx,.pptx,.txt,.md,.csv,.rtf,.json,.html,.htm,image/*"
+                      accept="application/pdf,.pdf,.docx,.pptx,.txt,.md,.csv,.rtf,.json,.html,.htm,image/*"
                       onChange={handleBuilderFileUpload}
                       className="hidden"
                     />

@@ -10,8 +10,12 @@ export type StageType =
 export type SystemType =
   | 'الأزهر الشريف'
   | 'التربية والتعليم'
+  | 'التعليم العام'
+  | 'التعليم الأزهري'
   | 'الثانوية العامة'
   | 'البكالوريا'
+  | 'نظام البكالوريا المصرية'
+  | 'البكالوريا الأزهرية'
   | 'الدبلومة التربوية';
 export type SubjectType = 'اللغة العربية' | 'الدراسات الاجتماعية' | 'التاريخ' | 'التربوي';
 
@@ -51,8 +55,12 @@ export const GRADES_BY_STAGE: Record<StageType, string[]> = {
 export const ALL_GRADES: string[] = STAGES.flatMap((st) => GRADES_BY_STAGE[st]);
 
 export const SYSTEMS: SystemType[] = [
-  'الأزهر الشريف',
+  'التعليم العام',
+  'التعليم الأزهري',
+  'نظام البكالوريا المصرية',
+  'البكالوريا الأزهرية',
   'التربية والتعليم',
+  'الأزهر الشريف',
   'الثانوية العامة',
   'البكالوريا',
   'الدبلومة التربوية',
@@ -93,6 +101,9 @@ export const QUESTION_TYPES = [
   'ما النتائج المترتبة على؟',
   'قارن',
   'ما المقصود؟',
+  'اذكر',
+  'علل',
+  'أسئلة الخرائط والصور',
   'أسئلة مقالية',
   'التوصيل',
   'الترتيب',
@@ -421,6 +432,7 @@ export interface LibraryItem {
   subject: string;
   unit?: string;
   lesson?: string;
+  topic?: string;
   contentType: string;
   folder?: string;
   description?: string;
@@ -429,6 +441,14 @@ export interface LibraryItem {
   fileMime?: string;
   sharedWithStudents?: boolean;
   targetGroupIds?: string[];
+  academicYear?: string;
+  curriculumId?: string;
+  curriculumVersionId?: number;
+  curriculumSourceIds?: string[];
+  designTemplateId?: string;
+  confidenceScore?: number;
+  classificationSource?: 'ai' | 'manual' | 'preference';
+  updatedAt?: string;
   createdAt: string;
 }
 
@@ -444,6 +464,8 @@ export interface QuestionItem {
   skill?: string;
   unit?: string;
   lesson?: string;
+  imageDataUrl?: string;
+  imageCaption?: string;
 }
 
 export interface QuestionBankItem extends QuestionItem {
@@ -463,6 +485,10 @@ export interface QuestionBankItem extends QuestionItem {
   clarityFlag?: 'clear' | 'needs_review' | 'ambiguous';
   attemptCount?: number;
   correctCount?: number;
+  academicYear?: string;
+  curriculumId?: string;
+  curriculumVersionId?: number;
+  curriculumSourceIds?: string[];
   createdAt: string;
 }
 
@@ -554,6 +580,11 @@ export interface Exam {
   linkedWhiteboardId?: string;
   versionNumber?: number;
   revisionHistory?: ContentRevisionEntry[];
+  academicYear?: string;
+  curriculumId?: string;
+  curriculumVersionId?: number;
+  curriculumSourceIds?: string[];
+  designTemplateId?: string;
   createdAt: string;
   updatedAt?: string;
 }
@@ -659,6 +690,10 @@ export interface RemedialAssignment {
   studentAnswers?: Record<string, string>;
   createdAt: string;
   completedAt?: string;
+  curriculumId?: string;
+  curriculumVersionId?: number;
+  curriculumSourceIds?: string[];
+  designTemplateId?: string;
 }
 
 export interface AdaptivePracticeSession {
@@ -905,7 +940,123 @@ export interface PlatformSettings {
   sessionRevokedBefore?: number;
   autoBackupEnabled?: boolean;
   lastAutoBackupAt?: string;
+  academicYears?: string[];
+  customEducationSystems?: string[];
+  curriculumSchedule?: {
+    enabled: boolean;
+    intervalDays: 7 | 14 | 30 | 90;
+    lastAutoRunAt?: string;
+    nextPlannedRunAt?: string;
+    defaultAcademicYear: string;
+    autoFlagDiffsOnly: boolean;
+  };
+  aiWorkflowConfig?: {
+    autoClassifyOnInput: boolean;
+    autoMergeCurriculum: boolean;
+    autoFlagMasterNotebookOnChange: boolean;
+    autoSuggestInfographics: boolean;
+    autoSuggestExams: boolean;
+    requireTeacherApprovalBeforePublish: boolean;
+    certaintyThresholdPct: number;
+  };
+  identityPrintConfig?: {
+    brandTitle: string;
+    phones: string[];
+    showCoverLogo: boolean;
+    showCoverTeacherPhoto: boolean;
+    showCoverSignature: boolean;
+    showCoverStamp: boolean;
+    showInnerHeader: boolean;
+    showInnerFooter: boolean;
+    showInnerLogo: boolean;
+    showInnerStamp: boolean;
+    watermarkText?: string;
+    customTagline?: string;
+  };
+  promoCoupons?: PromoCoupon[];
+  subscriptionPackages?: SubscriptionPackage[];
+  hallSessions?: HallBookingSession[];
+  pinnedLessonFaqs?: PinnedLessonFaq[];
   updatedAt: string;
+}
+
+export interface PromoCoupon {
+  id: string;
+  code: string;
+  discountPercent: number;
+  title?: string;
+  active: boolean;
+  expiresAt?: string;
+  maxUses?: number;
+  usedCount?: number;
+  createdAt: string;
+}
+
+export interface SubscriptionPackage {
+  id: string;
+  title: string;
+  description?: string;
+  price: number;
+  originalPrice?: number;
+  durationMonths: number;
+  monthsCount?: number;
+  features?: string[];
+  includesBooklet?: boolean;
+  grade?: string;
+  subject?: string;
+  active: boolean;
+  createdAt: string;
+}
+
+export interface HallBookingSession {
+  id: string;
+  title: string;
+  hallName: string;
+  sessionDate: string; // YYYY-MM-DD
+  startTime: string;   // HH:mm
+  endTime?: string;
+  grade: string;
+  subject: string;
+  maxSeats: number;
+  notes?: string;
+  active: boolean;
+  createdAt: string;
+}
+
+export interface HallBookingEntry {
+  id: string;
+  sessionId: string;
+  sessionTitle: string;
+  hallName: string;
+  sessionDate: string;
+  startTime?: string;
+  studentId: string;
+  studentName: string;
+  studentUid: string;
+  grade: string;
+  seatNumber: number;
+  ticketCode: string;
+  status: 'reserved' | 'checked_in' | 'cancelled';
+  checkedInAt?: string;
+  createdAt: string;
+}
+
+export interface HallSeatCount {
+  sessionId: string;
+  bookedCount: number;
+  updatedAt: string;
+}
+
+export interface PinnedLessonFaq {
+  id: string;
+  sourceQuestionId?: string;
+  lessonTitle: string;
+  subject: string;
+  grade: string;
+  questionText: string;
+  answerText: string;
+  studentName?: string;
+  pinnedAt: string;
 }
 
 export interface UserLink {
@@ -958,6 +1109,9 @@ export interface HomeworkSubmission {
   maxScore?: number;
   teacherFeedback?: string;
   aiFeedback?: string;
+  aiRecognizedText?: string;
+  aiStrengths?: string[];
+  aiImprovements?: string[];
   createdAt: string;
   reviewedAt?: string;
 }
@@ -992,6 +1146,7 @@ export interface JoinRequest {
   universityName?: string;
   facultyName?: string;
   azharCampus?: string;
+  referredByCode?: string;
   notes?: string;
   status: 'pending' | 'approved' | 'rejected';
   createdAt: string;
@@ -1025,6 +1180,9 @@ export interface AiAuditResult {
   scoreOutOf10: number;
   summary: string;
   issues: AiAuditIssue[];
+  citations?: GoogleSearchCitation[];
+  searchedAtArabic?: string;
+  appliedDirective?: string;
 }
 
 export interface AnalyzeBuildResult {
@@ -2949,6 +3107,8 @@ export interface CurriculumIngestionClassification {
   subject: string;
   contentType: string;
   folder: string;
+  recommendedPosterMode?: 'infographic_split' | 'final_revision' | 'exam_sheet' | 'lesson_cards' | 'cover';
+  summaryKindLabel?: string;
   reasoning: string;
   confidence?: 'high' | 'medium' | 'low';
   needsClarification?: boolean;
@@ -3096,6 +3256,7 @@ export interface DiplomaPointsConfig {
 
 export type PlatformFeatureKey =
   | 'library'
+  | 'poster_studio'
   | 'video_lessons'
   | 'whiteboard'
   | 'exams'
@@ -3118,6 +3279,7 @@ export interface PlatformFeatureMeta {
 
 export const PLATFORM_FEATURE_CATALOG: PlatformFeatureMeta[] = [
   { key: 'library', label: 'المكتبة التعليمية والمصادر', shortLabel: 'المكتبة', description: 'الكتب والمذكرات والملفات المصنفة حسب المادة والدرس' },
+  { key: 'poster_studio', label: 'استوديو البوسترات والانفوجرافيك المصوّر', shortLabel: 'البوسترات المصوّرة', description: 'تحويل الملخصات والامتحانات لبوسترات مصوّرة ونشرها للطلاب والدبلومة للعرض والتنزيل' },
   { key: 'video_lessons', label: 'استوديو حصص الفيديو المحمية', shortLabel: 'حصص الفيديو', description: 'شروحات الفيديو بالعلامة المائية وتتبع نسبة المشاهدة والمسار المشروط' },
   { key: 'whiteboard', label: 'السبورة الذكية التفاعلية والبث المباشر', shortLabel: 'السبورة الذكية', description: 'السبورة متعددة الصفحات والرسم المباشر وحفظ ملفات الشرح للطلاب' },
   { key: 'exams', label: 'الامتحانات وبنك الأسئلة', shortLabel: 'الامتحانات', description: 'إنشاء الامتحانات، البابل شيت، وبنك الأسئلة المصنف' },
@@ -3385,6 +3547,12 @@ export type DeletedRecordEntityType =
   | 'group'
   | 'exam'
   | 'library_item'
+  | 'libraryItem'
+  | 'curriculum_entry'
+  | 'curriculum_notebook'
+  | 'generated_product'
+  | 'poster_deck'
+  | 'announcement'
   | 'diploma_member'
   | 'diploma_source'
   | 'diploma_task';
@@ -3402,6 +3570,8 @@ export interface DeletedRecordEntry {
   deletedAt: string;
   expiresAt?: string;
   restoredAt?: string;
+  isCascadeBundle?: boolean;
+  linkedRecordsCount?: number;
 }
 
 export interface UserSessionRecord {

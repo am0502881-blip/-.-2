@@ -3,17 +3,12 @@ import {
   ArrowDown,
   ArrowRight,
   ArrowUp,
-  Award,
   BarChart3,
   BookOpen,
-  Calendar,
-  CalendarCheck,
   ChevronDown,
   ChevronLeft,
   ClipboardCheck,
   CreditCard,
-  Database,
-  DatabaseBackup,
   Eye,
   EyeOff,
   FileCode2,
@@ -21,10 +16,12 @@ import {
   GraduationCap,
   GripVertical,
   HelpCircle,
+  Image as ImageIcon,
   Layers,
   LayoutDashboard,
   LogOut,
   Megaphone,
+  Palette,
   PenTool,
   Pin,
   PinOff,
@@ -34,7 +31,6 @@ import {
   Sliders,
   Sparkles,
   Users,
-  UsersRound,
   Video,
   X,
 } from 'lucide-react';
@@ -88,18 +84,19 @@ export interface SidebarPreferences {
   expandedItems: string[];
   hiddenIds: string[];
   itemOrder: Record<SidebarGroupId, string[]>;
+  layoutVersion?: number;
 }
 
 export const SIDEBAR_GROUPS: SidebarGroupDef[] = [
-  { id: 'main', label: 'أولًا: الرئيسية' },
-  { id: 'education', label: 'ثانيًا: إدارة العملية التعليمية' },
-  { id: 'content', label: 'ثالثًا: المحتوى والامتحانات' },
-  { id: 'communication', label: 'رابعًا: التواصل والتحفيز' },
-  { id: 'admin', label: 'خامسًا: الإدارة والنظام' },
+  { id: 'main', label: 'الأقسام الأساسية (الاستخدام اليومي)' },
+  { id: 'education', label: 'أدوات التدريس المتقدمة' },
+  { id: 'content', label: 'استوديوهات إضافية ومناهج' },
+  { id: 'communication', label: 'التواصل والتحفيز' },
+  { id: 'admin', label: 'الإدارة المتقدمة والنظام' },
 ];
 
 export const SIDEBAR_ITEMS: SidebarItemDef[] = [
-  // أولًا: الرئيسية
+  // أولًا: الأقسام الأساسية اليومية (8 أقسام واضحة بدون تكرار)
   {
     id: 'dashboard',
     label: 'لوحة التحكم',
@@ -109,9 +106,177 @@ export const SIDEBAR_ITEMS: SidebarItemDef[] = [
     lockedVisible: true,
   },
   {
+    id: 'students',
+    label: 'الطلاب والمجموعات',
+    groupId: 'main',
+    targetSection: 'students',
+    defaultSubAction: 'all',
+    icon: Users,
+    badgeKey: 'joinRequestsPending',
+    subItems: [
+      { id: 'students_all', label: 'جميع الطلاب', targetSection: 'students', subAction: 'all' },
+      { id: 'students_add', label: 'إضافة طالب جديد', targetSection: 'students', subAction: 'add' },
+      { id: 'groups_all', label: 'المجموعات والفصول', targetSection: 'students', subAction: 'groups' },
+      { id: 'groups_add', label: 'إنشاء مجموعة جديدة', targetSection: 'students', subAction: 'add_group' },
+      {
+        id: 'students_new',
+        label: 'طلبات الانضمام الجديدة',
+        targetSection: 'students',
+        subAction: 'join_requests',
+        badgeKey: 'joinRequestsPending',
+      },
+      {
+        id: 'ach_excellence',
+        label: 'لوحة التميز والمكافآت',
+        targetSection: 'students',
+        subAction: 'excellence',
+        badgeKey: 'redemptionsPending',
+      },
+      { id: 'students_reports', label: 'تقارير الطلاب', targetSection: 'students', subAction: 'student_reports' },
+    ],
+  },
+  {
+    id: 'attendance_mgmt',
+    label: 'الحضور والجدول',
+    groupId: 'main',
+    targetSection: 'schedule_attendance',
+    defaultSubAction: 'attendance',
+    icon: ClipboardCheck,
+    badgeKey: 'makeupPending',
+    subItems: [
+      { id: 'att_today', label: 'تسجيل حضور اليوم', targetSection: 'schedule_attendance', subAction: 'attendance' },
+      { id: 'sch_weekly', label: 'الجدول الأسبوعي', targetSection: 'schedule_attendance', subAction: 'schedule' },
+      { id: 'sch_add', label: 'إضافة حصة جديدة', targetSection: 'schedule_attendance', subAction: 'add_slot' },
+      { id: 'att_eval', label: 'التقييمات والمتابعة', targetSection: 'schedule_attendance', subAction: 'evaluations' },
+      {
+        id: 'att_makeups',
+        label: 'طلبات التعويض',
+        targetSection: 'schedule_attendance',
+        subAction: 'makeups',
+        badgeKey: 'makeupPending',
+      },
+      { id: 'att_reports', label: 'تقارير الحضور', targetSection: 'schedule_attendance', subAction: 'attendance_reports' },
+    ],
+  },
+  {
+    id: 'exams',
+    label: 'الامتحانات والتصحيح',
+    groupId: 'main',
+    targetSection: 'exams',
+    defaultSubAction: 'factory',
+    icon: FileSpreadsheet,
+    badgeKey: 'attemptsPending',
+    subItems: [
+      { id: 'ex_factory', label: 'إنشاء امتحان جديد', targetSection: 'exams', subAction: 'factory' },
+      { id: 'ex_studio', label: 'استوديو تصميم الورقة', targetSection: 'exams', subAction: 'studio' },
+      { id: 'ex_saved', label: 'الامتحانات المحفوظة', targetSection: 'exams', subAction: 'exams' },
+      { id: 'ex_published', label: 'الامتحانات المنشورة', targetSection: 'exams', subAction: 'published' },
+      { id: 'ex_keys', label: 'نماذج الإجابة', targetSection: 'exams', subAction: 'answer_keys' },
+      {
+        id: 'gr_pending',
+        label: 'أوراق بانتظار التصحيح',
+        targetSection: 'results',
+        subAction: 'grading',
+        badgeKey: 'attemptsPending',
+      },
+      { id: 'gr_camera', label: 'تصحيح ورقة بالكاميرا', targetSection: 'results', subAction: 'camera_grader' },
+      {
+        id: 'hw_photos',
+        label: 'الواجبات المصورة والتصحيح',
+        targetSection: 'results',
+        subAction: 'homework',
+        badgeKey: 'homeworkPending',
+      },
+      { id: 'qb_all', label: 'بنك الأسئلة', targetSection: 'question_bank', subAction: 'bank' },
+      {
+        id: 'qb_inbox',
+        label: 'أسئلة الطلاب الواردة',
+        targetSection: 'question_bank',
+        subAction: 'inbox',
+        badgeKey: 'studentQuestionsOpen',
+      },
+    ],
+  },
+  {
+    id: 'library',
+    label: 'المكتبة والإنفوجرافيك',
+    groupId: 'main',
+    targetSection: 'library',
+    defaultSubAction: 'all',
+    icon: BookOpen,
+    subItems: [
+      { id: 'lib_all', label: 'كل المكتبات الموحدة', targetSection: 'library', subAction: 'all' },
+      { id: 'lib_add_text', label: 'إضافة نص جديد', targetSection: 'library', subAction: 'add' },
+      { id: 'lib_upload', label: 'رفع ملفات PDF وWord', targetSection: 'library', subAction: 'upload' },
+      { id: 'lib_summaries', label: 'الملخصات والمذكرات', targetSection: 'library', subAction: 'summaries' },
+      { id: 'lib_posters', label: 'استوديو الإنفوجرافيك الكامل', targetSection: 'poster_studio', subAction: 'studio' },
+      { id: 'lib_trash', label: 'سلة المحذوفات والاستعادة', targetSection: 'library', subAction: 'trash' },
+    ],
+  },
+  {
+    id: 'results_analytics',
+    label: 'النتائج والتقارير',
+    groupId: 'main',
+    targetSection: 'results',
+    defaultSubAction: 'analytics',
+    icon: BarChart3,
+    subItems: [
+      { id: 'res_analytics', label: 'نتائج الامتحانات', targetSection: 'results', subAction: 'analytics' },
+      { id: 'res_remedial', label: 'الخطط العلاجية التلقائية', targetSection: 'results', subAction: 'remedial' },
+      { id: 'rep_all', label: 'التحليلات والتقارير الشاملة', targetSection: 'results', subAction: 'reports' },
+    ],
+  },
+  {
+    id: 'payments',
+    label: 'المدفوعات',
+    groupId: 'main',
+    targetSection: 'payments',
+    defaultSubAction: 'payments',
+    icon: CreditCard,
+    badgeKey: 'transferRequestsPending',
+    subItems: [
+      { id: 'pay_log', label: 'سجل المدفوعات', targetSection: 'payments', subAction: 'payments' },
+      {
+        id: 'pay_transfers',
+        label: 'تحويلات فودافون وإنستاباي',
+        targetSection: 'payments',
+        subAction: 'transfers',
+        badgeKey: 'transferRequestsPending',
+      },
+      { id: 'pay_def', label: 'المتأخرات المالية', targetSection: 'payments', subAction: 'defaulters' },
+      { id: 'pay_exp', label: 'المصروفات', targetSection: 'payments', subAction: 'expenses' },
+      { id: 'pay_bk', label: 'توزيع المذكرات', targetSection: 'payments', subAction: 'booklets' },
+      { id: 'pay_add', label: 'تسجيل دفعة جديدة', targetSection: 'payments', subAction: 'add' },
+    ],
+  },
+  {
+    id: 'settings',
+    label: 'الإعدادات',
+    groupId: 'main',
+    targetSection: 'settings',
+    defaultSubAction: 'general',
+    icon: Settings,
+    lockedVisible: true,
+    badgeKey: 'pendingSyncOps',
+    subItems: [
+      { id: 'set_general', label: 'إعدادات المنصة والهوية', targetSection: 'settings', subAction: 'general' },
+      { id: 'set_assistants', label: 'المساعدون والصلاحيات', targetSection: 'settings', subAction: 'assistants' },
+      {
+        id: 'bak_main',
+        label: 'النسخ الاحتياطي والمزامنة',
+        targetSection: 'settings',
+        subAction: 'backup',
+        badgeKey: 'pendingSyncOps',
+      },
+      { id: 'set_audit', label: 'سجل المراجعة والتدقيق', targetSection: 'settings', subAction: 'audit' },
+    ],
+  },
+
+  // ثانيًا: أدوات التدريس المتقدمة (مطوية افتراضياً لإبقاء القائمة هادئة)
+  {
     id: 'teacher_diploma',
     label: 'الدبلومة التربوية (خاص)',
-    groupId: 'main',
+    groupId: 'education',
     targetSection: 'teacher_diploma',
     defaultSubAction: 'overview',
     icon: GraduationCap,
@@ -129,229 +294,10 @@ export const SIDEBAR_ITEMS: SidebarItemDef[] = [
       },
     ],
   },
-  // ثانيًا: إدارة العملية التعليمية
-  {
-    id: 'students',
-    label: 'الطلاب',
-    groupId: 'education',
-    targetSection: 'students',
-    defaultSubAction: 'all',
-    icon: Users,
-    badgeKey: 'joinRequestsPending',
-    subItems: [
-      { id: 'students_all', label: 'جميع الطلاب', targetSection: 'students', subAction: 'all' },
-      { id: 'students_add', label: 'إضافة طالب جديد', targetSection: 'students', subAction: 'add' },
-      { id: 'students_profiles', label: 'ملفات الطلاب', targetSection: 'students', subAction: 'profiles' },
-      { id: 'students_search', label: 'البحث والتصفية', targetSection: 'students', subAction: 'search' },
-      {
-        id: 'students_new',
-        label: 'الطلاب الجدد',
-        targetSection: 'students',
-        subAction: 'join_requests',
-        badgeKey: 'joinRequestsPending',
-      },
-      { id: 'students_reports', label: 'تقارير الطلاب', targetSection: 'students', subAction: 'student_reports' },
-    ],
-  },
-  {
-    id: 'divisions',
-    label: 'الأقسام التعليمية الذكية',
-    groupId: 'education',
-    targetSection: 'divisions',
-    icon: Layers,
-  },
-  {
-    id: 'groups_classes',
-    label: 'المجموعات والفصول',
-    groupId: 'education',
-    targetSection: 'students',
-    defaultSubAction: 'groups',
-    icon: UsersRound,
-    subItems: [
-      { id: 'groups_all', label: 'جميع المجموعات', targetSection: 'students', subAction: 'groups' },
-      { id: 'groups_add', label: 'إنشاء مجموعة جديدة', targetSection: 'students', subAction: 'add_group' },
-      { id: 'groups_top', label: 'صدارة المجموعات', targetSection: 'students', subAction: 'excellence' },
-    ],
-  },
-  {
-    id: 'attendance_mgmt',
-    label: 'الحضور والغياب',
-    groupId: 'education',
-    targetSection: 'schedule_attendance',
-    defaultSubAction: 'attendance',
-    icon: ClipboardCheck,
-    badgeKey: 'makeupPending',
-    subItems: [
-      { id: 'att_today', label: 'تسجيل حضور اليوم', targetSection: 'schedule_attendance', subAction: 'attendance' },
-      { id: 'att_eval', label: 'التقييمات والمتابعة', targetSection: 'schedule_attendance', subAction: 'evaluations' },
-      {
-        id: 'att_makeups',
-        label: 'طلبات التعويض',
-        targetSection: 'schedule_attendance',
-        subAction: 'makeups',
-        badgeKey: 'makeupPending',
-      },
-      { id: 'att_reports', label: 'تقارير الحضور', targetSection: 'schedule_attendance', subAction: 'attendance_reports' },
-    ],
-  },
-  {
-    id: 'schedule_mgmt',
-    label: 'الجدول والحصص',
-    groupId: 'education',
-    targetSection: 'schedule_attendance',
-    defaultSubAction: 'schedule',
-    icon: Calendar,
-    subItems: [
-      { id: 'sch_weekly', label: 'الجدول الأسبوعي', targetSection: 'schedule_attendance', subAction: 'schedule' },
-      { id: 'sch_add', label: 'إضافة حصة جديدة', targetSection: 'schedule_attendance', subAction: 'add_slot' },
-    ],
-  },
-  {
-    id: 'homework_recitation',
-    label: 'الواجبات والتسميع',
-    groupId: 'education',
-    targetSection: 'results',
-    defaultSubAction: 'homework',
-    icon: CalendarCheck,
-    badgeKey: 'homeworkPending',
-    subItems: [
-      {
-        id: 'hw_photos',
-        label: 'الواجبات المصورة والتصحيح',
-        targetSection: 'results',
-        subAction: 'homework',
-        badgeKey: 'homeworkPending',
-      },
-      {
-        id: 'hw_recitation',
-        label: 'متابعة التسميع والواجب بالحصص',
-        targetSection: 'schedule_attendance',
-        subAction: 'attendance',
-      },
-    ],
-  },
-  // ثالثًا: المحتوى والامتحانات
-  {
-    id: 'library',
-    label: 'المكتبة التعليمية',
-    groupId: 'content',
-    targetSection: 'library',
-    defaultSubAction: 'sources',
-    icon: BookOpen,
-    subItems: [
-      { id: 'lib_sources', label: 'مكتبة المصادر والمحتوى', targetSection: 'library', subAction: 'sources' },
-      { id: 'lib_created', label: 'مكتبة الإنتاج والإنشاء', targetSection: 'library', subAction: 'created' },
-      { id: 'lib_add_text', label: 'إضافة نص جديد', targetSection: 'library', subAction: 'add' },
-      { id: 'lib_upload', label: 'رفع ملفات PDF وWord', targetSection: 'library', subAction: 'upload' },
-      { id: 'lib_summaries', label: 'الملخصات والمذكرات', targetSection: 'library', subAction: 'summaries' },
-      { id: 'lib_saved_exams', label: 'الامتحانات المحفوظة', targetSection: 'exams', subAction: 'exams' },
-      { id: 'lib_trash', label: 'سلة المحذوفات والاستعادة', targetSection: 'library', subAction: 'trash' },
-    ],
-  },
-  {
-    id: 'video_studio',
-    label: 'استوديو حصص الفيديو',
-    groupId: 'content',
-    targetSection: 'video_studio',
-    icon: Video,
-  },
-  {
-    id: 'smart_whiteboard',
-    label: 'السبورة الذكية والبث المباشر',
-    groupId: 'content',
-    targetSection: 'smart_whiteboard',
-    icon: PenTool,
-  },
-  {
-    id: 'exams',
-    label: 'إنشاء الامتحانات',
-    groupId: 'content',
-    targetSection: 'exams',
-    defaultSubAction: 'factory',
-    icon: FileSpreadsheet,
-    subItems: [
-      { id: 'ex_factory', label: 'إنشاء امتحان جديد', targetSection: 'exams', subAction: 'factory' },
-      { id: 'ex_studio', label: 'استوديو تصميم الورقة', targetSection: 'exams', subAction: 'studio' },
-      { id: 'ex_saved', label: 'الامتحانات المحفوظة', targetSection: 'exams', subAction: 'exams' },
-      { id: 'ex_published', label: 'الامتحانات المنشورة', targetSection: 'exams', subAction: 'published' },
-      { id: 'ex_keys', label: 'نماذج الإجابة', targetSection: 'exams', subAction: 'answer_keys' },
-    ],
-  },
-  {
-    id: 'question_bank',
-    label: 'بنك الأسئلة',
-    groupId: 'content',
-    targetSection: 'question_bank',
-    defaultSubAction: 'bank',
-    icon: Database,
-    badgeKey: 'studentQuestionsOpen',
-    subItems: [
-      { id: 'qb_all', label: 'جميع الأسئلة المصنفة', targetSection: 'question_bank', subAction: 'bank' },
-      {
-        id: 'qb_inbox',
-        label: 'أسئلة الطلاب الواردة',
-        targetSection: 'question_bank',
-        subAction: 'inbox',
-        badgeKey: 'studentQuestionsOpen',
-      },
-      { id: 'qb_review', label: 'أسئلة تحتاج مراجعة', targetSection: 'question_bank', subAction: 'needs_review' },
-    ],
-  },
-  {
-    id: 'electronic_grading',
-    label: 'التصحيح الإلكتروني',
-    groupId: 'content',
-    targetSection: 'results',
-    defaultSubAction: 'grading',
-    icon: ClipboardCheck,
-    badgeKey: 'attemptsPending',
-    subItems: [
-      {
-        id: 'gr_pending',
-        label: 'أوراق بانتظار التصحيح',
-        targetSection: 'results',
-        subAction: 'grading',
-        badgeKey: 'attemptsPending',
-      },
-      { id: 'gr_camera', label: 'تصحيح ورقة بالكاميرا', targetSection: 'results', subAction: 'camera_grader' },
-      { id: 'gr_attempts', label: 'إدارة المحاولات', targetSection: 'results', subAction: 'attempts' },
-    ],
-  },
-  {
-    id: 'results_analytics',
-    label: 'النتائج والتحليل',
-    groupId: 'content',
-    targetSection: 'results',
-    defaultSubAction: 'analytics',
-    icon: BarChart3,
-    subItems: [
-      { id: 'res_analytics', label: 'نتائج الامتحانات', targetSection: 'results', subAction: 'analytics' },
-      { id: 'res_remedial', label: 'الخطط العلاجية التلقائية', targetSection: 'results', subAction: 'remedial' },
-    ],
-  },
-  // رابعًا: التواصل والتحفيز
-  {
-    id: 'achievements',
-    label: 'التحفيز والإنجازات',
-    groupId: 'communication',
-    targetSection: 'students',
-    defaultSubAction: 'excellence',
-    icon: Award,
-    badgeKey: 'redemptionsPending',
-    subItems: [
-      {
-        id: 'ach_excellence',
-        label: 'لوحة التميز والمكافآت',
-        targetSection: 'students',
-        subAction: 'excellence',
-        badgeKey: 'redemptionsPending',
-      },
-    ],
-  },
   {
     id: 'messages_notifs',
     label: 'الرسائل والإشعارات',
-    groupId: 'communication',
+    groupId: 'education',
     targetSection: 'announcements',
     defaultSubAction: 'announcements',
     icon: Megaphone,
@@ -368,79 +314,86 @@ export const SIDEBAR_ITEMS: SidebarItemDef[] = [
     ],
   },
   {
-    id: 'payments',
-    label: 'المدفوعات',
-    groupId: 'communication',
-    targetSection: 'payments',
-    defaultSubAction: 'payments',
-    icon: CreditCard,
-    badgeKey: 'transferRequestsPending',
-    subItems: [
-      { id: 'pay_log', label: 'سجل المدفوعات', targetSection: 'payments', subAction: 'payments' },
-      {
-        id: 'pay_transfers',
-        label: 'مراجعة تحويلات فودافون وإنستاباي',
-        targetSection: 'payments',
-        subAction: 'transfers',
-        badgeKey: 'transferRequestsPending',
-      },
-      { id: 'pay_def', label: 'المتأخرات المالية', targetSection: 'payments', subAction: 'defaulters' },
-      { id: 'pay_exp', label: 'المصروفات', targetSection: 'payments', subAction: 'expenses' },
-      { id: 'pay_bk', label: 'توزيع المذكرات', targetSection: 'payments', subAction: 'booklets' },
-      { id: 'pay_add', label: 'تسجيل دفعة جديدة', targetSection: 'payments', subAction: 'add' },
-    ],
-  },
-  // خامسًا: الإدارة والنظام
-  {
-    id: 'reports_hub',
-    label: 'التقارير',
-    groupId: 'admin',
-    targetSection: 'results',
-    defaultSubAction: 'reports',
-    icon: BarChart3,
-    subItems: [
-      { id: 'rep_all', label: 'التحليلات والتقارير الشاملة', targetSection: 'results', subAction: 'reports' },
-      { id: 'rep_audit', label: 'سجل المراجعة والتدقيق', targetSection: 'settings', subAction: 'audit' },
-    ],
-  },
-  {
     id: 'ai_assistant',
-    label: 'مساعد الذكاء الاصطناعي',
-    groupId: 'admin',
+    label: 'المساعد الذكي الشامل',
+    groupId: 'education',
     targetSection: 'ai_assistant',
+    defaultSubAction: 'file_pipeline',
     icon: Sparkles,
-  },
-  {
-    id: 'backup_sync',
-    label: 'النسخ الاحتياطي والمزامنة',
-    groupId: 'admin',
-    targetSection: 'settings',
-    defaultSubAction: 'backup',
-    icon: DatabaseBackup,
-    badgeKey: 'pendingSyncOps',
     subItems: [
       {
-        id: 'bak_main',
-        label: 'النسخ الاحتياطي والمزامنة',
-        targetSection: 'settings',
-        subAction: 'backup',
-        badgeKey: 'pendingSyncOps',
+        id: 'ai_file_pipe',
+        label: 'تحليل الملفات والتلخيص',
+        targetSection: 'ai_assistant',
+        subAction: 'file_pipeline',
       },
-      { id: 'bak_audit', label: 'سجل المراجعة والتدقيق', targetSection: 'settings', subAction: 'audit' },
+      {
+        id: 'ai_tools',
+        label: 'الأوامر الذكية وبحث جوجل',
+        targetSection: 'ai_assistant',
+        subAction: 'tools',
+      },
     ],
   },
   {
-    id: 'settings',
-    label: 'الإعدادات',
+    id: 'video_studio',
+    label: 'استوديو حصص الفيديو',
+    groupId: 'education',
+    targetSection: 'video_studio',
+    icon: Video,
+  },
+  {
+    id: 'smart_whiteboard',
+    label: 'السبورة الذكية والبث المباشر',
+    groupId: 'education',
+    targetSection: 'smart_whiteboard',
+    icon: PenTool,
+  },
+  {
+    id: 'divisions',
+    label: 'الأقسام التعليمية الذكية',
+    groupId: 'education',
+    targetSection: 'divisions',
+    icon: Layers,
+  },
+
+  // ثالثًا: استوديوهات إضافية ومناهج (مطوية افتراضياً)
+  {
+    id: 'curriculum_hub',
+    label: 'مركز المناهج الدراسية الذكي',
+    groupId: 'content',
+    targetSection: 'curriculum_hub',
+    icon: BookOpen,
+  },
+  {
+    id: 'production_center',
+    label: 'مركز صناعة المحتوى (15 مخرجاً)',
+    groupId: 'content',
+    targetSection: 'production_center',
+    icon: Layers,
+  },
+  {
+    id: 'design_catalog',
+    label: 'كتالوج التصميم والإنفوجرافيك',
+    groupId: 'content',
+    targetSection: 'design_catalog',
+    icon: Palette,
+  },
+  {
+    id: 'poster_studio',
+    label: 'استوديو البوسترات المصوّرة',
+    groupId: 'content',
+    targetSection: 'poster_studio',
+    icon: ImageIcon,
+  },
+
+  // خامسًا: الإدارة المتقدمة والنظام (مطوية افتراضياً في أسفل القائمة)
+  {
+    id: 'command_center',
+    label: 'مركز القيادة والأمان (للمالك)',
     groupId: 'admin',
-    targetSection: 'settings',
-    defaultSubAction: 'general',
-    icon: Settings,
-    lockedVisible: true,
-    subItems: [
-      { id: 'set_general', label: 'إعدادات المنصة والهوية', targetSection: 'settings', subAction: 'general' },
-      { id: 'set_assistants', label: 'المساعدون والصلاحيات', targetSection: 'settings', subAction: 'assistants' },
-    ],
+    targetSection: 'command_center',
+    icon: ShieldCheck,
   },
   {
     id: 'platform_guide',
@@ -449,13 +402,6 @@ export const SIDEBAR_ITEMS: SidebarItemDef[] = [
     targetSection: 'platform_guide',
     icon: HelpCircle,
     lockedVisible: true,
-  },
-  {
-    id: 'command_center',
-    label: 'مركز القيادة والأمان (للمالك)',
-    groupId: 'admin',
-    targetSection: 'command_center',
-    icon: ShieldCheck,
   },
   {
     id: 'source_vault',
@@ -467,59 +413,63 @@ export const SIDEBAR_ITEMS: SidebarItemDef[] = [
 ];
 
 export const DEFAULT_SIDEBAR_PREFS: SidebarPreferences = {
+  layoutVersion: 2,
   collapsed: false,
-  favorites: ['dashboard', 'students', 'exams', 'electronic_grading'],
+  favorites: [],
   openGroups: {
     main: true,
-    education: true,
-    content: true,
-    communication: true,
-    admin: true,
+    education: false,
+    content: false,
+    communication: false,
+    admin: false,
   },
   expandedItems: [],
   hiddenIds: [],
   itemOrder: {
-    main: ['dashboard', 'teacher_diploma'],
-    education: ['students', 'divisions', 'groups_classes', 'attendance_mgmt', 'schedule_mgmt', 'homework_recitation'],
-    content: [
+    main: [
+      'dashboard',
+      'students',
+      'attendance_mgmt',
+      'exams',
       'library',
+      'results_analytics',
+      'payments',
+      'settings',
+    ],
+    education: [
+      'teacher_diploma',
+      'messages_notifs',
+      'ai_assistant',
       'video_studio',
       'smart_whiteboard',
-      'exams',
-      'question_bank',
-      'electronic_grading',
-      'results_analytics',
+      'divisions',
     ],
-    communication: ['achievements', 'messages_notifs', 'payments'],
-    admin: ['command_center', 'reports_hub', 'ai_assistant', 'backup_sync', 'platform_guide', 'source_vault', 'settings'],
+    content: ['curriculum_hub', 'production_center', 'design_catalog', 'poster_studio'],
+    communication: [],
+    admin: ['command_center', 'platform_guide', 'source_vault'],
   },
 };
 
 export function resolveActiveSidebarId(section: NavSection, subAction?: string): string {
   if (section === 'dashboard') return 'dashboard';
   if (section === 'divisions') return 'divisions';
-  if (section === 'students') {
-    if (subAction === 'groups' || subAction === 'add_group') return 'groups_classes';
-    if (subAction === 'excellence') return 'achievements';
-    return 'students';
-  }
-  if (section === 'schedule_attendance') {
-    if (subAction === 'schedule' || subAction === 'add_slot') return 'schedule_mgmt';
-    return 'attendance_mgmt';
-  }
+  if (section === 'students') return 'students';
+  if (section === 'schedule_attendance') return 'attendance_mgmt';
   if (section === 'results') {
-    if (subAction === 'homework') return 'homework_recitation';
-    if (subAction === 'grading' || subAction === 'camera_grader' || subAction === 'attempts') {
-      return 'electronic_grading';
+    if (subAction === 'homework' || subAction === 'grading' || subAction === 'camera_grader' || subAction === 'attempts') {
+      return 'exams';
     }
-    if (subAction === 'reports') return 'reports_hub';
     return 'results_analytics';
   }
+  if (section === 'curriculum_hub') return 'curriculum_hub';
+  if (section === 'production_center') return 'production_center';
+  if (section === 'design_catalog') return 'design_catalog';
   if (section === 'library') return 'library';
+  if (section === 'poster_studio') return 'poster_studio';
   if (section === 'video_studio') return 'video_studio';
   if (section === 'smart_whiteboard') return 'smart_whiteboard';
   if (section === 'exams') return 'exams';
-  if (section === 'question_bank') return 'question_bank';
+  if (section === 'question_bank') return 'exams';
   if (section === 'announcements') return 'messages_notifs';
   if (section === 'payments') return 'payments';
   if (section === 'ai_assistant') return 'ai_assistant';
@@ -527,11 +477,7 @@ export function resolveActiveSidebarId(section: NavSection, subAction?: string):
   if (section === 'platform_guide') return 'platform_guide';
   if (section === 'source_vault') return 'source_vault';
   if (section === 'command_center') return 'command_center';
-  if (section === 'settings') {
-    if (subAction === 'backup') return 'backup_sync';
-    if (subAction === 'audit') return 'reports_hub';
-    return 'settings';
-  }
+  if (section === 'settings') return 'settings';
   return section;
 }
 

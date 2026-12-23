@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { collection, doc, getDoc, getDocs } from 'firebase/firestore';
 import { db, getAuthHeader } from '../lib/firebase';
+import { formatUserError, safeParseJsonResponse } from '../lib/clipboard';
 import type {
   AiEssaySuggestion,
   AttendanceRecord,
@@ -37,6 +38,7 @@ import {
   grantExcellencePoints,
   makeId,
   reviewHomeworkSubmission,
+  savePaperGradedAttempt,
   saveRemedialAssignment,
   saveSettings,
   syncAllGroupLeaderboards,
@@ -49,6 +51,11 @@ import {
   getTeacherSenderWhatsAppPhone,
   isRealWhatsAppPhone,
 } from '../lib/whatsapp';
+import type { CurriculumEntry } from '../types/curriculum';
+import { SmartStudyProgressAndReportCard } from './SmartStudyProgressAndReportCard';
+import { MonthlyComparisonCard } from './MonthlyComparisonCard';
+import { MonthlyReportCardModal } from './MonthlyReportCardModal';
+import { ExamCommonMistakesModal } from './ExamCommonMistakesModal';
 
 interface ResultsReportsViewProps {
   students: Student[];
@@ -61,6 +68,7 @@ interface ResultsReportsViewProps {
   questionBank: QuestionBankItem[];
   remedialAssignments: RemedialAssignment[];
   libraryItems: LibraryItem[];
+  curriculumEntries?: CurriculumEntry[];
   homeworkSubmissions?: HomeworkSubmission[];
   pointRewards?: PointReward[];
   subAction?: string;
@@ -80,6 +88,7 @@ export const ResultsReportsView: React.FC<ResultsReportsViewProps> = ({
   questionBank,
   remedialAssignments,
   libraryItems,
+  curriculumEntries = [],
   homeworkSubmissions = [],
   pointRewards = [],
   subAction,
@@ -101,13 +110,34 @@ export const ResultsReportsView: React.FC<ResultsReportsViewProps> = ({
   const [hwScores, setHwScores] = useState<Record<string, number>>({});
   const [hwMaxScores, setHwMaxScores] = useState<Record<string, number>>({});
   const [hwNotes, setHwNotes] = useState<Record<string, string>>({});
+  const [hwModelAnswers, setHwModelAnswers] = useState<Record<string, string>>({});
+  const [hwAiResults, setHwAiResults] = useState<
+    Record<
+      string,
+      {
+        recognizedText: string;
+        suggestedScore: number;
+        maxPoints: number;
+        verdict: string;
+        strengths: string[];
+        improvements: string[];
+        feedbackForStudent: string;
+      }
+    >
+  >({});
   const [hwAiLoadingId, setHwAiLoadingId] = useState<string | null>(null);
+  const [monthlyCompareStudentId, setMonthlyCompareStudentId] = useState<string>('');
+  const [monthlyReportCardStudentId, setMonthlyReportCardStudentId] = useState<string>('');
+  const [trapsExamId, setTrapsExamId] = useState<string>('');
 
   // Camera/Image Paper Grader Modal
   const [paperGraderOpen, setPaperGraderOpen] = useState(false);
+  const [paperStudentId, setPaperStudentId] = useState('');
   const [paperExamId, setPaperExamId] = useState('');
   const [paperTitle, setPaperTitle] = useState('');
   const [paperMaxScore, setPaperMaxScore] = useState(20);
+  const [paperFinalScore, setPaperFinalScore] = useState<number>(0);
+  const [paperSaving, setPaperSaving] = useState(false);
   const [paperImageDataUrl, setPaperImageDataUrl] = useState('');
   const [paperGrading, setPaperGrading] = useState(false);
   const [paperResult, setPaperResult] = useState<{
@@ -115,7 +145,9 @@ export const ResultsReportsView: React.FC<ResultsReportsViewProps> = ({
     suggestedScore: number;
     feedback: string;
     itemNotes: string[];
+    weakTopics: string[];
   } | null>(null);
+  const [heatmapGroupId, setHeatmapGroupId] = useState<string>('');
 
   // Closed-Loop Remedial Generator State
   const [remedialModalOpen, setRemedialModalOpen] = useState(false);
@@ -123,6 +155,7 @@ export const ResultsReportsView: React.FC<ResultsReportsViewProps> = ({
   const [remedialCount, setRemedialCount] = useState(6);
   const [remedialStudentIds, setRemedialStudentIds] = useState<string[]>([]);
   const [generatingRemedial, setGeneratingRemedial] = useState(false);
+  const [weeklyReportStudentId, setWeeklyReportStudentId] = useState<string>('');
 
   useEffect(() => {
     if (!subAction) return;
@@ -303,10 +336,89 @@ export const ResultsReportsView: React.FC<ResultsReportsViewProps> = ({
           stuAtt.length > 0
             ? Math.round((stuAtt.filter((a) => a.status === 'present').length / stuAtt.length) * 100)
             : 100;
-        return { student: s, examCount: stuAttempts.length, pct, presentRate };
+        const stuRem = remedialAssignments.filter((r) => r.studentId === s.id);
+        const remCompletedRate =
+          stuRem.length > 0
+            ? Math.round((stuRem.filter((r) => r.status === 'completed').length / stuRem.length) * 100)
+            : 100;
+        const examWeight = stuAttempts.length > 0 ? pct : 65;
+        const readinessPct = Math.min(
+          100,
+          Math.max(0, Math.round(examWeight * 0.6 + presentRate * 0.25 + remCompletedRate * 0.15))
+        );
+        return { student: s, examCount: stuAttempts.length, pct, presentRate, readinessPct };
       })
       .sort((a, b) => b.pct - a.pct);
-  }, [students, attempts, attendance]);
+  }, [students, attempts, attendance, remedialAssignments]);
+
+  // Cohort Weakness Heatmap (per selected group or overall)
+  const cohortHeatmap = useMemo(() => {
+    const targetStudents = students.filter(
+      (s) => !s.isArchived && (!heatmapGroupId || s.groupIds.includes(heatmapGroupId))
+    );
+    const targetIds = new Set(targetStudents.map((s) => s.id));
+    const groupAttempts = completedAttempts.filter(
+      (a) => targetIds.has(a.studentId) && (a.maxScore || 0) > 0
+    );
+
+    const cellMap = new Map<
+      string,
+      { label: string; kind: 'lesson' | 'skill'; total: number; correct: number; studentIds: Set<string> }
+    >();
+
+    for (const att of groupAttempts) {
+      for (const qb of att.questionBreakdown || []) {
+        if (qb.isCorrect === null) continue;
+        const topic = (qb.lesson || qb.skill || '').trim();
+        if (!topic) continue;
+        const kind: 'lesson' | 'skill' = qb.lesson ? 'lesson' : 'skill';
+        const key = `${kind}:${topic}`;
+        const cur = cellMap.get(key) || {
+          label: topic,
+          kind,
+          total: 0,
+          correct: 0,
+          studentIds: new Set<string>(),
+        };
+        cur.total += 1;
+        if (qb.isCorrect) cur.correct += 1;
+        else cur.studentIds.add(att.studentId);
+        cellMap.set(key, cur);
+      }
+    }
+
+    const cells = Array.from(cellMap.values())
+      .map((c) => {
+        const masteryPct = Math.round((c.correct / Math.max(1, c.total)) * 100);
+        return {
+          label: c.label,
+          kind: c.kind,
+          total: c.total,
+          correct: c.correct,
+          masteryPct,
+          errorPct: 100 - masteryPct,
+          strugglingStudentsCount: c.studentIds.size,
+        };
+      })
+      .sort((a, b) => a.masteryPct - b.masteryPct);
+
+    const urgentTopics = cells.filter((c) => c.masteryPct < 70).slice(0, 3);
+    const strugglingIds = Array.from(
+      new Set(
+        groupAttempts
+          .filter((a) => ((a.totalScore ?? a.objectiveScore ?? 0) / (a.maxScore || 1)) * 100 < 70)
+          .map((a) => a.studentId)
+      )
+    );
+
+    return {
+      studentCount: targetStudents.length,
+      attemptCount: groupAttempts.length,
+      cells,
+      urgentTopics,
+      strugglingIds,
+    };
+  }, [students, heatmapGroupId, completedAttempts]);
 
   const groupStats = useMemo(() => {
     return groups.map((g) => {
@@ -345,7 +457,7 @@ export const ResultsReportsView: React.FC<ResultsReportsViewProps> = ({
         headers: { 'Content-Type': 'application/json', ...headers },
         body: JSON.stringify({ gradingReceipt: attempt.gradingReceipt }),
       });
-      const data = (await resp.json()) as { valid: boolean };
+      const data = await safeParseJsonResponse<{ valid?: boolean }>(resp);
       setVerifiedMap((prev) => ({
         ...prev,
         [attempt.id]: data.valid ? 'موثق من الخادم ✓' : 'تحذير: تلاعب!',
@@ -389,13 +501,13 @@ export const ResultsReportsView: React.FC<ResultsReportsViewProps> = ({
           questions: essayQuestions,
         }),
       });
-      const data = (await resp.json()) as {
+      const data = await safeParseJsonResponse<{
         feedbackMap?: Record<string, AiEssaySuggestion>;
         totalSuggestedEssay?: number;
         error?: string;
-      };
+      }>(resp);
       if (!resp.ok) {
-        notify('error', data.error || 'تعذر التقييم الآلي للمقالي.');
+        notify('error', formatUserError(data.error, 'تعذر التقييم الآلي للمقالي.'));
         return;
       }
 
@@ -577,7 +689,7 @@ export const ResultsReportsView: React.FC<ResultsReportsViewProps> = ({
           }),
         });
         if (resp.ok) {
-          const data = (await resp.json()) as { questions?: typeof generatedQuestions };
+          const data = await safeParseJsonResponse<{ questions?: typeof generatedQuestions }>(resp);
           if (data.questions && data.questions.length > 0) {
             generatedQuestions = data.questions.map((q) => ({
               ...q,
@@ -615,6 +727,22 @@ export const ResultsReportsView: React.FC<ResultsReportsViewProps> = ({
         return;
       }
 
+      const matchedCurriculum = selectedExam?.curriculumId
+        ? curriculumEntries.find((c) => c.id === selectedExam.curriculumId)
+        : curriculumEntries.find(
+            (c) =>
+              (c.status === 'معتمد' || c.approvalStatus === 'approved' || c.approvedForOutputs) &&
+              c.subject === subject &&
+              c.grade === grade &&
+              (weakLessons.includes(c.lesson) || weakLessons.length === 0)
+          );
+      const lineageYear = selectedExam?.academicYear || matchedCurriculum?.academicYear;
+      const lineageCurId = selectedExam?.curriculumId || matchedCurriculum?.id;
+      const lineageVer = selectedExam?.curriculumVersionId || matchedCurriculum?.activeVersionNumber;
+      const lineageSrcs =
+        selectedExam?.curriculumSourceIds ||
+        (matchedCurriculum ? (matchedCurriculum.sources || []).map((s) => s.id) : []);
+
       const now = new Date().toISOString();
       for (const sid of remedialStudentIds) {
         const stu = students.find((s) => s.id === sid);
@@ -637,6 +765,11 @@ export const ResultsReportsView: React.FC<ResultsReportsViewProps> = ({
           preScorePct,
           questions: generatedQuestions,
           status: 'assigned',
+          ...(lineageYear ? { academicYear: lineageYear } : {}),
+          ...(lineageCurId ? { curriculumId: lineageCurId } : {}),
+          ...(lineageVer ? { curriculumVersionId: lineageVer } : {}),
+          ...(lineageSrcs && lineageSrcs.length > 0 ? { curriculumSourceIds: lineageSrcs } : {}),
+          ...(selectedExam?.designTemplateId ? { designTemplateId: selectedExam.designTemplateId } : {}),
           createdAt: now,
         });
       }
@@ -747,22 +880,26 @@ export const ResultsReportsView: React.FC<ResultsReportsViewProps> = ({
           title: targetTitle,
         }),
       });
-      const data = (await resp.json()) as {
+      const data = await safeParseJsonResponse<{
         detectedText?: string;
         suggestedScore?: number;
         feedback?: string;
         itemNotes?: string[];
+        weakTopics?: string[];
         error?: string;
-      };
+      }>(resp);
       if (!resp.ok) {
-        notify('error', data.error || 'تعذر تصحيح الورقة بالذكاء الاصطناعي.');
+        notify('error', formatUserError(data.error, 'تعذر تصحيح الورقة بالذكاء الاصطناعي.'));
         return;
       }
+      const sug = Number(data.suggestedScore) || 0;
+      setPaperFinalScore(sug);
       setPaperResult({
         detectedText: data.detectedText || '',
-        suggestedScore: Number(data.suggestedScore) || 0,
+        suggestedScore: sug,
         feedback: data.feedback || '',
         itemNotes: data.itemNotes || [],
+        weakTopics: data.weakTopics || [],
       });
       notify('success', 'تم تحليل الورقة وتقدير الدرجة المقترحة!');
     } catch {
@@ -772,42 +909,107 @@ export const ResultsReportsView: React.FC<ResultsReportsViewProps> = ({
     }
   };
 
+  const handleSavePaperGradeToStudent = async () => {
+    if (!paperResult) return;
+    const stu = students.find((s) => s.id === paperStudentId);
+    if (!stu) {
+      notify('error', 'يرجى اختيار الطالب لحفظ الدرجة في سجله.');
+      return;
+    }
+    setPaperSaving(true);
+    try {
+      const ex = exams.find((x) => x.id === paperExamId);
+      const maxPts = ex?.totalMarks || paperMaxScore || 20;
+      const finalPts = Math.min(maxPts, Math.max(0, Number(paperFinalScore) || 0));
+      const now = new Date().toISOString();
+      await savePaperGradedAttempt({
+        id: makeId('paper_att'),
+        examId: ex?.id || `paper_${Date.now()}`,
+        examTitle: paperTitle.trim() || ex?.title || 'تصحيح ورقة بالكاميرا',
+        studentId: stu.id,
+        studentName: stu.fullName,
+        studentUid: attempts.find((a) => a.studentId === stu.id && a.studentUid)?.studentUid || stu.studentCode || stu.id,
+        attemptNumber: 1,
+        status: 'graded',
+        objectiveScore: 0,
+        essayScore: finalPts,
+        totalScore: finalPts,
+        maxScore: maxPts,
+        teacherFeedback: `${paperResult.feedback}${
+          paperResult.weakTopics.length > 0
+            ? ` · موضوعات تحتاج تعزيزاً: ${paperResult.weakTopics.join('، ')}`
+            : ''
+        }`,
+        startedAt: now,
+        submittedAt: now,
+      });
+      notify('success', `تم رصد درجة ${finalPts}/${maxPts} في سجل الطالب "${stu.fullName}" بنجاح!`);
+      await onRefresh();
+      setPaperGraderOpen(false);
+    } catch {
+      notify('error', 'تعذر حفظ الدرجة في سجل الطالب.');
+    } finally {
+      setPaperSaving(false);
+    }
+  };
+
   const handleAiCheckHomework = async (hw: HomeworkSubmission) => {
-    if (!hw.imageDataUrl) {
-      notify('info', 'هذا الواجب لا يحتوي على صورة، يمكنك مراجعة النص واعتماد الدرجة مباشرة.');
+    if (!hw.imageDataUrl && !hw.textAnswer?.trim()) {
+      notify('info', 'هذا الواجب لا يحتوي على صورة أو نص مقالي، يمكنك اعتماد الدرجة يدوياً.');
       return;
     }
     setHwAiLoadingId(hw.id);
     try {
       const headers = await getAuthHeader();
-      const resp = await fetch('/api/ai/grade-paper-image', {
+      const maxPts = hwMaxScores[hw.id] ?? hw.maxScore ?? 10;
+      const resp = await fetch('/api/ai/grade-handwritten-homework', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...headers },
         body: JSON.stringify({
-          imageBase64: hw.imageDataUrl,
+          imageBase64: hw.imageDataUrl || undefined,
           mimeType: 'image/jpeg',
-          maxScore: hwMaxScores[hw.id] ?? hw.maxScore ?? 10,
-          title: `${hw.subject} — ${hw.title}`,
+          maxPoints: maxPts,
+          title: hw.title,
+          subject: hw.subject,
+          grade: hw.grade,
+          studentTextAnswer: hw.textAnswer || '',
+          modelAnswer: hwModelAnswers[hw.id] || '',
         }),
       });
-      const data = (await resp.json()) as {
+      const data = await safeParseJsonResponse<{
+        recognizedText?: string;
         suggestedScore?: number;
-        feedback?: string;
+        maxPoints?: number;
+        verdict?: string;
+        strengths?: string[];
+        improvements?: string[];
+        feedbackForStudent?: string;
         error?: string;
-      };
+      }>(resp);
       if (!resp.ok) {
-        notify('error', data.error || 'تعذر الفحص الآلي لصورة الواجب.');
+        notify('error', formatUserError(data.error, 'تعذر التصحيح الآلي للواجب المقالي.'));
         return;
       }
-      if (typeof data.suggestedScore === 'number') {
-        setHwScores((prev) => ({ ...prev, [hw.id]: data.suggestedScore! }));
+      const sug = typeof data.suggestedScore === 'number' ? data.suggestedScore : maxPts;
+      setHwScores((prev) => ({ ...prev, [hw.id]: sug }));
+      if (data.feedbackForStudent) {
+        setHwNotes((prev) => ({ ...prev, [hw.id]: data.feedbackForStudent! }));
       }
-      if (data.feedback) {
-        setHwNotes((prev) => ({ ...prev, [hw.id]: data.feedback! }));
-      }
-      notify('success', 'تم تحليل صورة الواجب واقتراح الدرجة والملاحظة.');
+      setHwAiResults((prev) => ({
+        ...prev,
+        [hw.id]: {
+          recognizedText: data.recognizedText || '',
+          suggestedScore: sug,
+          maxPoints: data.maxPoints || maxPts,
+          verdict: data.verdict || '',
+          strengths: Array.isArray(data.strengths) ? data.strengths : [],
+          improvements: Array.isArray(data.improvements) ? data.improvements : [],
+          feedbackForStudent: data.feedbackForStudent || '',
+        },
+      }));
+      notify('success', 'تمت قراءة خط الطالب وتحليل الإجابة وتقدير الدرجة بنجاح.');
     } catch {
-      notify('error', 'فشل الاتصال بخدمة تقييم الواجبات.');
+      notify('error', 'فشل الاتصال بخدمة تصحيح الواجبات المقالية.');
     } finally {
       setHwAiLoadingId(null);
     }
@@ -997,6 +1199,52 @@ export const ResultsReportsView: React.FC<ResultsReportsViewProps> = ({
 
                     <textarea
                       rows={2}
+                      value={hwModelAnswers[hw.id] ?? ''}
+                      onChange={(e) => setHwModelAnswers((p) => ({ ...p, [hw.id]: e.target.value }))}
+                      placeholder="نموذج الإجابة المرجعي للمدرس (اختياري — لمقارنة خط الطالب به)..."
+                      className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-900/60 p-2 text-xs"
+                    />
+
+                    {(() => {
+                      const ai = hwAiResults[hw.id];
+                      const recognized = ai?.recognizedText || hw.aiRecognizedText;
+                      const strengths = ai?.strengths || hw.aiStrengths || [];
+                      const improvements = ai?.improvements || hw.aiImprovements || [];
+                      const verdict = ai?.verdict;
+                      if (!recognized && strengths.length === 0 && improvements.length === 0) return null;
+                      return (
+                        <div className="rounded-xl border border-[#C89B3C]/50 bg-amber-50/60 dark:bg-amber-950/20 p-3 space-y-2 text-xs">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-bold text-[#0A192F] dark:text-[#D4AF37]">
+                              نتيجة القراءة الذكية للواجب المقالي
+                            </span>
+                            {verdict && (
+                              <span className="px-2 py-0.5 rounded-full bg-white dark:bg-slate-900 border border-[#C89B3C]/40 text-[11px] font-bold">
+                                {verdict}
+                              </span>
+                            )}
+                          </div>
+                          {recognized && (
+                            <p className="text-[11px] text-slate-700 dark:text-slate-200 bg-white/80 dark:bg-slate-900/60 rounded-lg p-2 whitespace-pre-line">
+                              <strong>النص المستخرج من الخط:</strong> {recognized}
+                            </p>
+                          )}
+                          {strengths.length > 0 && (
+                            <div className="text-[11px] text-emerald-700 dark:text-emerald-300">
+                              <strong>نقاط القوة:</strong> {strengths.join(' · ')}
+                            </div>
+                          )}
+                          {improvements.length > 0 && (
+                            <div className="text-[11px] text-amber-800 dark:text-amber-300">
+                              <strong>ملاحظات للتحسين:</strong> {improvements.join(' · ')}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
+
+                    <textarea
+                      rows={2}
                       value={fb}
                       onChange={(e) => setHwNotes((p) => ({ ...p, [hw.id]: e.target.value }))}
                       placeholder="ملاحظة وتوجيه تربوي للطالب..."
@@ -1004,30 +1252,37 @@ export const ResultsReportsView: React.FC<ResultsReportsViewProps> = ({
                     />
 
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      {hw.imageDataUrl && (
+                      {(hw.imageDataUrl || hw.textAnswer?.trim()) && (
                         <button
                           type="button"
                           disabled={hwAiLoadingId === hw.id}
                           onClick={() => void handleAiCheckHomework(hw)}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-[#C89B3C] text-amber-800 dark:text-amber-300 px-3 py-1.5 text-xs font-bold"
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-[#C89B3C] text-amber-800 dark:text-amber-300 px-3 py-1.5 text-xs font-bold whitespace-nowrap"
                         >
                           <Sparkles className="w-3.5 h-3.5" />
-                          <span>{hwAiLoadingId === hw.id ? 'جاري الفحص...' : 'تقييم الصورة بمساعد جوجل'}</span>
+                          <span>
+                            {hwAiLoadingId === hw.id ? 'جاري القراءة والتصحيح...' : 'تصحيح خط اليد بمساعد جوجل'}
+                          </span>
                         </button>
                       )}
                       <button
                         type="button"
                         onClick={async () => {
+                          const ai = hwAiResults[hw.id];
                           await reviewHomeworkSubmission(hw, {
                             score: sc,
                             maxScore: maxS,
                             teacherFeedback: fb,
+                            aiFeedback: ai?.feedbackForStudent || hw.aiFeedback,
+                            aiRecognizedText: ai?.recognizedText || hw.aiRecognizedText,
+                            aiStrengths: ai?.strengths || hw.aiStrengths,
+                            aiImprovements: ai?.improvements || hw.aiImprovements,
                           });
                           await syncLeaderboardAfterRewards();
                           notify('success', `تم اعتماد واجب ${hw.studentName} وإضافة نقاط التميز.`);
                           await onRefresh();
                         }}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#0A192F] text-white px-4 py-1.5 text-xs font-bold mr-auto"
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#0A192F] text-white px-4 py-1.5 text-xs font-bold mr-auto whitespace-nowrap"
                       >
                         <CheckCircle2 className="w-3.5 h-3.5 text-[#D4AF37]" />
                         <span>اعتماد التقييم</span>
@@ -1064,6 +1319,79 @@ export const ResultsReportsView: React.FC<ResultsReportsViewProps> = ({
             {examAnalytics.pendingEssayCount}
           </p>
         </div>
+      </div>
+
+      {/* Month-over-Month Comparison Report */}
+      <div className="space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2 no-print">
+          <span className="text-xs font-bold text-slate-600 dark:text-slate-300">
+            نطاق التقرير الشهري المقارن:
+          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={monthlyCompareStudentId}
+              onChange={(e) => setMonthlyCompareStudentId(e.target.value)}
+              className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-semibold"
+            >
+              <option value="">إجمالي أداء جميع الطلاب</option>
+              {students
+                .filter((s) => !s.isArchived)
+                .map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.fullName} — {s.grade}
+                  </option>
+                ))}
+            </select>
+            <button
+              type="button"
+              onClick={() => {
+                const targetId =
+                  monthlyCompareStudentId || students.find((s) => !s.isArchived)?.id || '';
+                if (!targetId) {
+                  notify('info', 'أضف طالباً أولاً لإصدار النشرة الشهرية المصوّرة.');
+                  return;
+                }
+                setMonthlyReportCardStudentId(targetId);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[#0A192F] text-[#FDE68A] px-3.5 py-1.5 text-xs font-bold whitespace-nowrap"
+            >
+              <Award className="w-3.5 h-3.5" />
+              <span>بطاقة النشرة الشهرية المصوّرة (PNG)</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const targetExam = exams[0];
+                if (!targetExam) {
+                  notify('info', 'أضف امتحاناً أولاً لعرض كشف التريكات والأخطاء الشائعة.');
+                  return;
+                }
+                setTrapsExamId(targetExam.id);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-amber-400/60 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300 px-3.5 py-1.5 text-xs font-bold whitespace-nowrap"
+            >
+              <AlertTriangle className="w-3.5 h-3.5" />
+              <span>كشف التريكات والأخطاء الشائعة</span>
+            </button>
+          </div>
+        </div>
+        <MonthlyComparisonCard
+          studentName={
+            monthlyCompareStudentId
+              ? students.find((s) => s.id === monthlyCompareStudentId)?.fullName
+              : undefined
+          }
+          attempts={
+            monthlyCompareStudentId
+              ? attempts.filter((a) => a.studentId === monthlyCompareStudentId)
+              : attempts
+          }
+          attendance={
+            monthlyCompareStudentId
+              ? attendance.filter((a) => a.studentId === monthlyCompareStudentId)
+              : attendance
+          }
+        />
       </div>
 
       {/* Deep Exam Insights: Score Distribution + Hardest Questions + Skills/Lessons Needing Re-teaching */}
@@ -1425,6 +1753,72 @@ export const ResultsReportsView: React.FC<ResultsReportsViewProps> = ({
         )}
       </div>
 
+      {/* Quick Weekly Parent Follow-Up Report Generator */}
+      {subTab === 'analytics' && students.length > 0 && (
+        <div className="rounded-2xl border border-[#C89B3C]/45 bg-white dark:bg-[#0D1B30] p-5 space-y-4 no-print">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="text-base font-display font-bold flex items-center gap-2">
+                <MessageCircle className="w-4 h-4 text-[#C89B3C]" />
+                <span>المساعد الأسبوعي السريع لتقارير أولياء الأمور</span>
+              </h3>
+              <p className="text-xs text-slate-400">
+                اختر أي طالب لتجهيز تقريره الأسبوعي الجاهز (الحضور + متوسط الدرجات + نقاط القوة وخطة الأسبوع) ومشاركته فوراً
+              </p>
+            </div>
+            <select
+              value={weeklyReportStudentId || students[0]?.id || ''}
+              onChange={(e) => setWeeklyReportStudentId(e.target.value)}
+              className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-bold"
+            >
+              {students.map((st) => (
+                <option key={st.id} value={st.id}>
+                  {st.fullName} ({st.grade})
+                </option>
+              ))}
+            </select>
+          </div>
+          {(() => {
+            const stu = students.find((s) => s.id === weeklyReportStudentId) || students[0];
+            if (!stu) return null;
+            const stuAtt = attendance.filter((att) => att.studentId === stu.id);
+            const pres = stuAtt.filter((att) => att.status === 'present' || att.status === 'late').length;
+            const stuExs = attempts.filter((att) => att.studentId === stu.id && (att.maxScore || 0) > 0);
+            const avgPct = stuExs.length
+              ? Math.round(
+                  stuExs.reduce(
+                    (acc, att) => acc + ((att.totalScore ?? att.objectiveScore ?? 0) / (att.maxScore || 1)) * 100,
+                    0
+                  ) / stuExs.length
+                )
+              : 0;
+            const stuPendingExams = exams
+              .filter((ex) => ex.grade === stu.grade && !stuExs.some((a) => a.examId === ex.id))
+              .map((ex) => ({ id: ex.id, title: ex.title, subject: ex.subject }));
+            return (
+              <SmartStudyProgressAndReportCard
+                mode="parent"
+                learnerName={stu.fullName}
+                stageOrTrackLabel={`${stu.stage} — ${stu.grade}`}
+                studentId={stu.id}
+                postersCount={libraryItems.filter((l) => l.grade === stu.grade).length}
+                studiedPostersCount={0}
+                pendingPosters={[]}
+                pendingExams={stuPendingExams}
+                completedExamsCount={stuExs.length}
+                examAveragePct={avgPct}
+                attendanceSummaryText={
+                  stuAtt.length > 0
+                    ? `حضور ${pres} من ${stuAtt.length} حصة`
+                    : 'سجل الحضور منتظم'
+                }
+                notify={notify}
+              />
+            );
+          })()}
+        </div>
+      )}
+
       {/* Closed-Loop Remedial Pre/Post Improvement Tracker */}
       <div ref={remedialSectionRef} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1B30] p-6 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1543,21 +1937,34 @@ export const ResultsReportsView: React.FC<ResultsReportsViewProps> = ({
         <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1B30] p-6">
           <h3 className="text-base font-display font-bold mb-4 flex items-center gap-2">
             <Award className="w-4 h-4 text-[#C89B3C]" />
-            <span>متابعة مستويات الطلاب (خاص بالمعلم فقط)</span>
+            <span>متابعة مستويات الطلاب ومؤشر الجاهزية للامتحان (خاص بالمعلم فقط)</span>
           </h3>
           <div className="divide-y divide-slate-100 dark:divide-slate-800 text-xs max-h-72 overflow-y-auto">
             {rankedStudents.map((row, idx) => (
-              <div key={row.student.id} className="py-2.5 flex items-center justify-between">
-                <div className="flex items-center gap-2.5">
-                  <span className="w-6 h-6 rounded-full bg-[#0A192F] text-[#D4AF37] flex items-center justify-center font-bold tabular-nums">
+              <div key={row.student.id} className="py-2.5 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className="w-6 h-6 rounded-full bg-[#0A192F] text-[#D4AF37] flex items-center justify-center font-bold tabular-nums shrink-0">
                     {idx + 1}
                   </span>
-                  <div>
-                    <p className="font-bold text-slate-900 dark:text-white">{row.student.fullName}</p>
-                    <p className="text-slate-400">{row.student.grade} · حضور {row.presentRate}%</p>
+                  <div className="min-w-0">
+                    <p className="font-bold text-slate-900 dark:text-white truncate">{row.student.fullName}</p>
+                    <p className="text-slate-500 truncate tabular-nums">
+                      {row.student.grade} · حضور {row.presentRate}% · جاهزية الامتحان:{' '}
+                      <strong
+                        className={
+                          row.readinessPct >= 75
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : row.readinessPct >= 55
+                            ? 'text-amber-600 dark:text-amber-400'
+                            : 'text-rose-600 dark:text-rose-400'
+                        }
+                      >
+                        {row.readinessPct}%
+                      </strong>
+                    </p>
                   </div>
                 </div>
-                <span className="font-bold tabular-nums text-sm text-[#C89B3C]">{row.pct}%</span>
+                <span className="font-bold tabular-nums text-sm text-[#C89B3C] shrink-0">{row.pct}%</span>
               </div>
             ))}
             {rankedStudents.length === 0 && (
@@ -1565,6 +1972,107 @@ export const ResultsReportsView: React.FC<ResultsReportsViewProps> = ({
             )}
           </div>
         </div>
+      </div>
+
+      {/* Cohort Weakness Heatmap Before Next Session */}
+      <div className="rounded-2xl border border-[#C89B3C]/40 bg-white dark:bg-[#0D1B30] p-6 space-y-4 no-print">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-base font-display font-bold flex items-center gap-2 text-slate-900 dark:text-white">
+              <TrendingUp className="w-4 h-4 text-[#C89B3C]" />
+              <span>الخريطة الحرارية لأخطاء المجموعة ومستوى الإتقان</span>
+            </h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              تكشف بدقة أكثر الدروس والمهارات التي أخطأت فيها المجموعة قبل الحصة القادمة لتوجيه الشرح السريع.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={heatmapGroupId}
+              onChange={(e) => setHeatmapGroupId(e.target.value)}
+              className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-bold"
+            >
+              <option value="">كل المجموعات والطلاب ({students.filter((s) => !s.isArchived).length})</option>
+              {groups.map((g) => (
+                <option key={g.id} value={g.id}>{g.name}</option>
+              ))}
+            </select>
+            {cohortHeatmap.urgentTopics.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setRemedialTitle(`علاج نقاط ضعف المجموعة: ${cohortHeatmap.urgentTopics.map((u) => u.label).slice(0, 2).join(' + ')}`);
+                  setRemedialStudentIds(
+                    cohortHeatmap.strugglingIds.length > 0
+                      ? cohortHeatmap.strugglingIds
+                      : students
+                          .filter((s) => !s.isArchived && (!heatmapGroupId || s.groupIds.includes(heatmapGroupId)))
+                          .map((s) => s.id)
+                          .slice(0, 20)
+                  );
+                  setRemedialModalOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#0A192F] text-[#FDE68A] border border-[#C89B3C] px-3 py-1.5 text-xs font-bold whitespace-nowrap"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>تدريب علاجي للموضوعات الضعيفة</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {cohortHeatmap.cells.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-slate-200 dark:border-slate-800 p-6 text-center text-xs text-slate-500">
+            ستظهر مربعات الخريطة الحرارية تلقائياً بمجرد تصحيح امتحانات تحتوي على وسوم الدروس أو المهارات.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
+            {cohortHeatmap.cells.slice(0, 12).map((cell) => {
+              const statusTone =
+                cell.masteryPct < 50
+                  ? {
+                      box: 'border-rose-300 dark:border-rose-800 bg-rose-50/80 dark:bg-rose-950/30',
+                      label: 'حرج — يحتاج إعادة شرح',
+                      text: 'text-rose-700 dark:text-rose-300',
+                    }
+                  : cell.masteryPct < 75
+                  ? {
+                      box: 'border-amber-300 dark:border-amber-700 bg-amber-50/80 dark:bg-amber-950/25',
+                      label: 'متوسط — مراجعة سريعة',
+                      text: 'text-amber-700 dark:text-amber-300',
+                    }
+                  : {
+                      box: 'border-emerald-300 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/25',
+                      label: 'متقن',
+                      text: 'text-emerald-700 dark:text-emerald-300',
+                    };
+              return (
+                <div
+                  key={`${cell.kind}_${cell.label}`}
+                  className={`rounded-xl border p-3.5 flex flex-col justify-between gap-2 ${statusTone.box}`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <span className="text-[10px] font-bold text-slate-500">
+                        {cell.kind === 'lesson' ? 'درس' : 'مهارة'}
+                      </span>
+                      <p className="font-bold text-slate-900 dark:text-white truncate">{cell.label}</p>
+                    </div>
+                    <span className={`font-display font-black text-base tabular-nums ${statusTone.text}`}>
+                      {cell.masteryPct}%
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-[11px] tabular-nums">
+                    <span className={`font-bold ${statusTone.text}`}>{statusTone.label}</span>
+                    <span className="text-slate-600 dark:text-slate-400">
+                      نسبة الخطأ: {cell.errorPct}% ({cell.total} إجابة)
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* Financial & Attendance Summary Footer */}
@@ -1619,7 +2127,24 @@ export const ResultsReportsView: React.FC<ResultsReportsViewProps> = ({
               </button>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              <div>
+                <label className="block font-semibold mb-1">اسم الطالب (لحفظ الدرجة بسجله)</label>
+                <select
+                  value={paperStudentId}
+                  onChange={(e) => setPaperStudentId(e.target.value)}
+                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2"
+                >
+                  <option value="">-- اختر الطالب --</option>
+                  {students
+                    .filter((s) => !s.isArchived)
+                    .map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.fullName} ({s.grade})
+                      </option>
+                    ))}
+                </select>
+              </div>
               <div>
                 <label className="block font-semibold mb-1">مطابقة بنموذج امتحان (اختياري)</label>
                 <select
@@ -1681,12 +2206,22 @@ export const ResultsReportsView: React.FC<ResultsReportsViewProps> = ({
             )}
 
             {paperResult && (
-              <div className="rounded-xl border border-[#C89B3C]/60 bg-slate-50/70 dark:bg-slate-900/60 p-4 space-y-2 text-xs">
-                <div className="flex items-center justify-between">
+              <div className="rounded-xl border border-[#C89B3C]/60 bg-slate-50/70 dark:bg-slate-900/60 p-4 space-y-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-bold text-slate-900 dark:text-white">نتيجة الفحص الآلي</span>
-                  <span className="text-base font-display font-bold text-emerald-700 dark:text-emerald-400 tabular-nums">
-                    الدرجة المقترحة: {paperResult.suggestedScore} / {paperMaxScore}
-                  </span>
+                  <div className="flex items-center gap-2">
+                    <span className="font-bold text-slate-600 dark:text-slate-300">اعتماد الدرجة:</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={paperMaxScore}
+                      step="0.5"
+                      value={paperFinalScore}
+                      onChange={(e) => setPaperFinalScore(Number(e.target.value))}
+                      className="w-20 rounded-lg border border-emerald-400 bg-white dark:bg-slate-900 px-2 py-1 font-display font-bold text-emerald-700 dark:text-emerald-300 tabular-nums text-center"
+                    />
+                    <span className="font-bold text-slate-500 tabular-nums">/ {paperMaxScore}</span>
+                  </div>
                 </div>
                 <p className="text-slate-700 dark:text-slate-200">{paperResult.feedback}</p>
                 {paperResult.itemNotes.length > 0 && (
@@ -1696,11 +2231,47 @@ export const ResultsReportsView: React.FC<ResultsReportsViewProps> = ({
                     ))}
                   </ul>
                 )}
+                {paperResult.weakTopics.length > 0 && (
+                  <div className="rounded-lg border border-amber-300 bg-amber-50/80 dark:bg-amber-950/30 p-2 text-[11px] font-bold text-amber-900 dark:text-amber-200">
+                    موضوعات تحتاج تعزيزاً: {paperResult.weakTopics.join(' · ')}
+                  </div>
+                )}
                 {paperResult.detectedText && (
                   <p className="text-[11px] text-slate-500 pt-2 border-t border-slate-200 dark:border-slate-800">
                     النص المقروء من الورقة: {paperResult.detectedText}
                   </p>
                 )}
+
+                <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+                  <button
+                    type="button"
+                    disabled={paperSaving || !paperStudentId}
+                    onClick={() => void handleSavePaperGradeToStudent()}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 text-white px-4 py-2 font-bold hover:bg-emerald-700 disabled:opacity-50"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>{paperSaving ? 'جاري الرصد...' : 'حفظ الدرجة في سجل الطالب'}</span>
+                  </button>
+                  {paperStudentId && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRemedialTitle(
+                          paperResult.weakTopics.length > 0
+                            ? `علاج أخطاء الورقة: ${paperResult.weakTopics.slice(0, 2).join(' + ')}`
+                            : `علاج أخطاء: ${paperTitle || 'الامتحان الورقي'}`
+                        );
+                        setRemedialStudentIds([paperStudentId]);
+                        setPaperGraderOpen(false);
+                        setRemedialModalOpen(true);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-[#C89B3C] bg-amber-50 dark:bg-amber-950/30 text-[#0A192F] dark:text-[#FDE68A] px-3.5 py-2 font-bold"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" />
+                      <span>إنشاء تدريب علاجي من الأخطاء</span>
+                    </button>
+                  )}
+                </div>
               </div>
             )}
 
@@ -1808,6 +2379,36 @@ export const ResultsReportsView: React.FC<ResultsReportsViewProps> = ({
             </div>
           </form>
         </div>
+      )}
+
+      {monthlyReportCardStudentId && (() => {
+        const stu = students.find((s) => s.id === monthlyReportCardStudentId);
+        if (!stu) return null;
+        const pts = pointRewards
+          .filter((r) => r.studentId === stu.id)
+          .reduce((acc, r) => acc + (Number(r.points) || 0), 0);
+        return (
+          <MonthlyReportCardModal
+            open
+            onClose={() => setMonthlyReportCardStudentId('')}
+            student={stu}
+            attempts={attempts}
+            attendance={attendance}
+            points={pts}
+            teacherName={settings.teacherName || '𝓜𝓡. 𝒜𝒽𝓂𝑒𝒹 𝒜𝒷𝑜𝑜'}
+            notify={notify}
+          />
+        );
+      })()}
+
+      {trapsExamId && (
+        <ExamCommonMistakesModal
+          open
+          onClose={() => setTrapsExamId('')}
+          exam={exams.find((e) => e.id === trapsExamId) || null}
+          attempts={attempts}
+          notify={notify}
+        />
       )}
     </div>
   );

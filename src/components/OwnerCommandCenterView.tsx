@@ -43,13 +43,19 @@ import {
   loadDeletedRecordsAsOwner,
   loadSecurityAlertsAsOwner,
   permanentlyDeleteTrashRecordAsOwner,
+  permanentlyDeleteTrashRecordsBatchAsOwner,
+  previewRootDependenciesAsOwner,
+  purgeEntityFromRootsAsOwner,
   restoreDeletedRecordAsOwner,
   revokeAllOtherSessionsAsOwner,
   revokeDeviceSessionAsOwner,
   savePlatformSettings,
   verifyBackupIntegrity,
+  type RootDependencyPreview,
+  type RootPurgeEntityType,
 } from '../services/platformService';
 import type {
+  Announcement,
   AssistantTeacher,
   AttendanceRecord,
   AuditLog,
@@ -66,6 +72,7 @@ import type {
   Exam,
   ExamAttempt,
   Group,
+  LibraryItem,
   Payment,
   PlatformExpense,
   PlatformSettings,
@@ -73,6 +80,11 @@ import type {
   Student,
   UserSessionRecord,
 } from '../types';
+import type { CurriculumEntry } from '../types/curriculum';
+import type {
+  CurriculumNotebook,
+  GeneratedContentProduct,
+} from '../types/productionCenter';
 import type { NavSection } from './DashboardView';
 
 type CommandCenterTab =
@@ -95,6 +107,11 @@ interface OwnerCommandCenterViewProps {
   attempts: ExamAttempt[];
   auditLogs: AuditLog[];
   assistants: AssistantTeacher[];
+  libraryItems?: LibraryItem[];
+  announcements?: Announcement[];
+  curriculumEntries?: CurriculumEntry[];
+  curriculumNotebooks?: CurriculumNotebook[];
+  generatedProducts?: GeneratedContentProduct[];
   diplomaDepartments: DiplomaDepartment[];
   diplomaMembers: DiplomaMember[];
   diplomaSources: DiplomaSource[];
@@ -123,6 +140,11 @@ const ENTITY_LABELS: Record<string, string> = {
   group: 'مجموعة دراسية',
   exam: 'امتحان إلكتروني',
   library_item: 'محتوى مكتبة',
+  libraryItem: 'محتوى مكتبة',
+  curriculum_entry: 'درس منهج',
+  curriculum_notebook: 'مذكرة رئيسية',
+  generated_product: 'مخرج إنتاج ذكي',
+  poster_deck: 'بوستر وإنفوجرافيك',
   diploma_source: 'مرجع كليات',
   diploma_member: 'عضو كليات / دبلومة',
   diploma_task: 'تكليف جامعي',
@@ -147,6 +169,11 @@ export const OwnerCommandCenterView: React.FC<OwnerCommandCenterViewProps> = ({
   attempts,
   auditLogs,
   assistants,
+  libraryItems = [],
+  announcements = [],
+  curriculumEntries = [],
+  curriculumNotebooks = [],
+  generatedProducts = [],
   diplomaDepartments,
   diplomaMembers,
   diplomaSources,
@@ -167,6 +194,22 @@ export const OwnerCommandCenterView: React.FC<OwnerCommandCenterViewProps> = ({
   const [loadingSecurity, setLoadingSecurity] = useState(false);
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
   const [confirmTrashDeleteId, setConfirmTrashDeleteId] = useState<string | null>(null);
+
+  // Unified Cloud Recycle Bin filter & bulk selection
+  const [trashFilterType, setTrashFilterType] = useState<string>('all');
+  const [trashSearch, setTrashSearch] = useState('');
+  const [selectedTrashIds, setSelectedTrashIds] = useState<Set<string>>(new Set());
+  const [confirmBulkTrashDelete, setConfirmBulkTrashDelete] = useState(false);
+
+  // Root Cascading Purge Center state
+  const [rootPurgeType, setRootPurgeType] = useState<RootPurgeEntityType>('student');
+  const [rootPurgeSearch, setRootPurgeSearch] = useState('');
+  const [rootPurgeTargetId, setRootPurgeTargetId] = useState('');
+  const [rootKeepBackup, setRootKeepBackup] = useState(true);
+  const [rootPreview, setRootPreview] = useState<RootDependencyPreview | null>(null);
+  const [scanningRoots, setScanningRoots] = useState(false);
+  const [purgingRoots, setPurgingRoots] = useState(false);
+  const [confirmRootPurgeStep, setConfirmRootPurgeStep] = useState(false);
 
   const [securityAlerts, setSecurityAlerts] = useState<SecurityAlertEntry[]>([]);
   const [deletedRecords, setDeletedRecords] = useState<DeletedRecordEntry[]>([]);
@@ -482,10 +525,20 @@ export const OwnerCommandCenterView: React.FC<OwnerCommandCenterViewProps> = ({
   const handleRestoreDeleted = async (rec: DeletedRecordEntry) => {
     setBusyActionId(rec.id);
     try {
-      await restoreDeletedRecordAsOwner(rec);
+      const res = await restoreDeletedRecordAsOwner(rec);
       setDeletedRecords((prev) => prev.filter((item) => item.id !== rec.id));
+      setSelectedTrashIds((prev) => {
+        const next = new Set(prev);
+        next.delete(rec.id);
+        return next;
+      });
       onRefresh();
-      notify('success', `تمت استعادة "${rec.title}" من سلة المحذوفات بنجاح.`);
+      notify(
+        'success',
+        res.restoredLinkedCount > 0
+          ? `تمت استعادة "${rec.title}" مع ${res.restoredLinkedCount} سجل مرتبط من السلة الموحدة بنجاح.`
+          : `تمت استعادة "${rec.title}" من سلة المحذوفات بنجاح.`
+      );
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'تعذر استعادة السجل.');
     } finally {
@@ -498,10 +551,216 @@ export const OwnerCommandCenterView: React.FC<OwnerCommandCenterViewProps> = ({
     try {
       await permanentlyDeleteTrashRecordAsOwner(rec.id, rec.title);
       setDeletedRecords((prev) => prev.filter((item) => item.id !== rec.id));
+      setSelectedTrashIds((prev) => {
+        const next = new Set(prev);
+        next.delete(rec.id);
+        return next;
+      });
       setConfirmTrashDeleteId(null);
       notify('success', `تم مسح "${rec.title}" نهائياً من السلة.`);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'تعذر مسح السجل.');
+    } finally {
+      setBusyActionId(null);
+    }
+  };
+
+  const rootCandidateItems = useMemo(() => {
+    const q = rootPurgeSearch.trim().toLowerCase();
+    let list: Array<{ id: string; title: string; subtitle: string }> = [];
+    if (rootPurgeType === 'student') {
+      list = students.map((s) => ({
+        id: s.id,
+        title: s.fullName,
+        subtitle: `${s.stage} · ${s.grade}${s.isArchived ? ' (مؤرشف)' : ''}`,
+      }));
+    } else if (rootPurgeType === 'group') {
+      list = groups.map((g) => ({
+        id: g.id,
+        title: g.name,
+        subtitle: `${g.grade} · ${g.subject}`,
+      }));
+    } else if (rootPurgeType === 'exam') {
+      list = exams.map((ex) => ({
+        id: ex.id,
+        title: ex.title,
+        subtitle: `${ex.grade} · ${ex.subject}`,
+      }));
+    } else if (rootPurgeType === 'library_item') {
+      list = libraryItems.map((lib) => ({
+        id: lib.id,
+        title: lib.title,
+        subtitle: `${lib.grade} · ${lib.subject} (${lib.contentType})`,
+      }));
+    } else if (rootPurgeType === 'curriculum_entry') {
+      list = curriculumEntries.map((ce) => ({
+        id: ce.id,
+        title: ce.lesson,
+        subtitle: `${ce.grade} · ${ce.subject} · ${ce.unit}`,
+      }));
+    } else if (rootPurgeType === 'curriculum_notebook') {
+      list = curriculumNotebooks.map((nb) => ({
+        id: nb.id,
+        title: nb.title,
+        subtitle: `${nb.grade} · ${nb.subject}`,
+      }));
+    } else if (rootPurgeType === 'generated_product') {
+      list = generatedProducts.map((gp) => ({
+        id: gp.id,
+        title: gp.title,
+        subtitle: `${gp.grade} · ${gp.subject}`,
+      }));
+    } else if (rootPurgeType === 'announcement') {
+      list = announcements.map((ann) => ({
+        id: ann.id,
+        title: ann.title,
+        subtitle: `${ann.category} · ${ann.createdAt.slice(0, 10)}`,
+      }));
+    } else if (rootPurgeType === 'diploma_member') {
+      list = diplomaMembers.map((m) => ({
+        id: m.uid,
+        title: m.displayName,
+        subtitle: `${m.departmentName || 'الدبلومة التربوية'} · ${ROLE_LABELS[m.role] || m.role}`,
+      }));
+    }
+    if (!q) return list;
+    return list.filter(
+      (item) =>
+        item.title.toLowerCase().includes(q) || item.subtitle.toLowerCase().includes(q)
+    );
+  }, [
+    rootPurgeType,
+    rootPurgeSearch,
+    students,
+    groups,
+    exams,
+    libraryItems,
+    curriculumEntries,
+    curriculumNotebooks,
+    generatedProducts,
+    announcements,
+    diplomaMembers,
+  ]);
+
+  const selectedRootCandidate = useMemo(
+    () => rootCandidateItems.find((x) => x.id === rootPurgeTargetId) || null,
+    [rootCandidateItems, rootPurgeTargetId]
+  );
+
+  const handleScanRootDependencies = async () => {
+    if (!rootPurgeTargetId) {
+      notify('error', 'اختر العنصر المطلوب فحص ارتباطاته أولاً.');
+      return;
+    }
+    setScanningRoots(true);
+    setConfirmRootPurgeStep(false);
+    try {
+      const preview = await previewRootDependenciesAsOwner(rootPurgeType, rootPurgeTargetId);
+      setRootPreview(preview);
+      notify(
+        'info',
+        preview.totalLinkedDocs > 0
+          ? `تم العثور على ${preview.totalLinkedDocs} سجل مرتبط في الجذور السحابية.`
+          : 'العنصر مستقل دون سجلات فرعية مرتبطة — جاهز للإزالة الفورية.'
+      );
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'تعذر فحص الارتباطات.');
+    } finally {
+      setScanningRoots(false);
+    }
+  };
+
+  const handleExecuteRootPurge = async () => {
+    if (!selectedRootCandidate) return;
+    setPurgingRoots(true);
+    try {
+      const res = await purgeEntityFromRootsAsOwner({
+        entityType: rootPurgeType,
+        entityId: selectedRootCandidate.id,
+        title: selectedRootCandidate.title,
+        subtitle: selectedRootCandidate.subtitle,
+        keepUnifiedBackup: rootKeepBackup,
+      });
+      setRootPurgeTargetId('');
+      setRootPreview(null);
+      setConfirmRootPurgeStep(false);
+      await loadOwnerSecurityData();
+      onRefresh();
+      notify(
+        'success',
+        `تمت الإزالة من الجذور (${res.deletedCount} سجل)${res.backedUpToTrash ? ' مع حفظ حزمة استعادة كاملة في سلة المحذوفات الموحدة' : ' نهائياً دون نسخة'}.`
+      );
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'تعذر تنفيذ الحذف الجذري.');
+    } finally {
+      setPurgingRoots(false);
+    }
+  };
+
+  const filteredDeletedRecords = useMemo(() => {
+    const q = trashSearch.trim().toLowerCase();
+    return deletedRecords.filter((rec) => {
+      if (trashFilterType !== 'all') {
+        if (trashFilterType === 'library_curriculum') {
+          if (
+            !['library_item', 'libraryItem', 'curriculum_entry', 'curriculum_notebook', 'generated_product', 'poster_deck'].includes(
+              rec.entityType
+            )
+          ) {
+            return false;
+          }
+        } else if (trashFilterType === 'diploma') {
+          if (!['diploma_member', 'diploma_source', 'diploma_task'].includes(rec.entityType)) {
+            return false;
+          }
+        } else if (rec.entityType !== trashFilterType) {
+          return false;
+        }
+      }
+      if (!q) return true;
+      return (
+        rec.title.toLowerCase().includes(q) ||
+        (rec.subtitle || '').toLowerCase().includes(q) ||
+        (rec.deletedByName || '').toLowerCase().includes(q)
+      );
+    });
+  }, [deletedRecords, trashFilterType, trashSearch]);
+
+  const handleBulkRestoreSelectedTrash = async () => {
+    const targets = filteredDeletedRecords.filter((r) => selectedTrashIds.has(r.id));
+    if (targets.length === 0) return;
+    setBusyActionId('bulk_restore');
+    let okCount = 0;
+    try {
+      for (const rec of targets) {
+        await restoreDeletedRecordAsOwner(rec);
+        okCount += 1;
+      }
+      setDeletedRecords((prev) => prev.filter((r) => !selectedTrashIds.has(r.id)));
+      setSelectedTrashIds(new Set());
+      onRefresh();
+      notify('success', `تمت استعادة ${okCount} عنصر من السلة الموحدة بنجاح.`);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'تعذر استعادة بعض العناصر.');
+    } finally {
+      setBusyActionId(null);
+    }
+  };
+
+  const handleBulkDeleteSelectedTrash = async () => {
+    const targets = filteredDeletedRecords.filter((r) => selectedTrashIds.has(r.id));
+    if (targets.length === 0) return;
+    setBusyActionId('bulk_delete');
+    try {
+      const count = await permanentlyDeleteTrashRecordsBatchAsOwner(
+        targets.map((t) => ({ id: t.id, title: t.title }))
+      );
+      setDeletedRecords((prev) => prev.filter((r) => !selectedTrashIds.has(r.id)));
+      setSelectedTrashIds(new Set());
+      setConfirmBulkTrashDelete(false);
+      notify('success', `تم المسح النهائي لعدد ${count} سجل من سلة المحذوفات الموحدة.`);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'تعذر المسح الجماعي.');
     } finally {
       setBusyActionId(null);
     }
@@ -1206,67 +1465,218 @@ export const OwnerCommandCenterView: React.FC<OwnerCommandCenterViewProps> = ({
             )}
           </div>
 
-          {/* Cloud Recycle Bin */}
-          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1B30] p-5 space-y-4">
-            <div className="flex items-center justify-between gap-2">
+          {/* Root Cascading Purge Center */}
+          <div className="rounded-2xl border border-rose-300/70 dark:border-rose-900/60 bg-white dark:bg-[#0D1B30] p-5 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
                 <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                  <ArchiveRestore className="w-4 h-4 text-[#C89B3C]" />
-                  <span>سلة المحذوفات السحابية للمالك فقط ({deletedRecords.length})</span>
+                  <Trash2 className="w-4 h-4 text-rose-600" />
+                  <span>مركز الحذف والإزالة الشاملة من الجذور (Cascade Root Purge)</span>
                 </h3>
-                <p className="text-[11px] text-slate-500 mt-0.5">
-                  كل سجل يُحذف (طالب، مجموعة، امتحان، مرجع، تكليف، عضو) تُحفظ منه نسخة هنا قبل الحذف لاستعادته بلمسة واحدة.
+                <p className="text-[11px] text-slate-500 mt-0.5 leading-relaxed">
+                  افحص جميع السجلات المرتبطة (حضور، مدفوعات، امتحانات، بوابة، حصص جدول) قبل الحذف، ثم أزل العنصر وجذوره بضغطة واحدة مع خيار الاحتفاظ بنسخة موحدة للاستعادة.
                 </p>
+              </div>
+              <label className="inline-flex items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/70 px-3 py-1.5 text-xs cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={rootKeepBackup}
+                  onChange={(e) => setRootKeepBackup(e.target.checked)}
+                  className="rounded border-slate-300 accent-[#0A192F]"
+                />
+                <span className="font-semibold">حفظ حزمة استعادة في السلة الموحدة</span>
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-12 gap-3 text-xs">
+              <div className="md:col-span-3">
+                <label className="block font-bold text-slate-600 dark:text-slate-300 mb-1">نوع العنصر</label>
+                <select
+                  value={rootPurgeType}
+                  onChange={(e) => {
+                    setRootPurgeType(e.target.value as RootPurgeEntityType);
+                    setRootPurgeTargetId('');
+                    setRootPreview(null);
+                    setConfirmRootPurgeStep(false);
+                  }}
+                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-semibold"
+                >
+                  <option value="student">طالب سنتر ({students.length})</option>
+                  <option value="group">مجموعة دراسية ({groups.length})</option>
+                  <option value="exam">امتحان إلكتروني ({exams.length})</option>
+                  <option value="library_item">محتوى مكتبة ({libraryItems.length})</option>
+                  <option value="curriculum_entry">درس منهج ({curriculumEntries.length})</option>
+                  <option value="curriculum_notebook">مذكرة رئيسية ({curriculumNotebooks.length})</option>
+                  <option value="generated_product">مخرج إنتاج ذكي ({generatedProducts.length})</option>
+                  <option value="announcement">إعلان ({announcements.length})</option>
+                  <option value="diploma_member">عضو دبلومة/كليات ({diplomaMembers.length})</option>
+                </select>
+              </div>
+              <div className="md:col-span-4">
+                <label className="block font-bold text-slate-600 dark:text-slate-300 mb-1">تصفية سريعة</label>
+                <input
+                  type="text"
+                  value={rootPurgeSearch}
+                  onChange={(e) => setRootPurgeSearch(e.target.value)}
+                  placeholder="ابحث بالاسم أو الصف..."
+                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2"
+                />
+              </div>
+              <div className="md:col-span-5">
+                <label className="block font-bold text-slate-600 dark:text-slate-300 mb-1">اختر السجل المطلوب</label>
+                <div className="flex items-center gap-2">
+                  <select
+                    value={rootPurgeTargetId}
+                    onChange={(e) => {
+                      setRootPurgeTargetId(e.target.value);
+                      setRootPreview(null);
+                      setConfirmRootPurgeStep(false);
+                    }}
+                    className="flex-1 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2"
+                  >
+                    <option value="">— اختر العنصر ({rootCandidateItems.length}) —</option>
+                    {rootCandidateItems.slice(0, 120).map((item) => (
+                      <option key={item.id} value={item.id}>
+                        {item.title} ({item.subtitle})
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={!rootPurgeTargetId || scanningRoots}
+                    onClick={() => void handleScanRootDependencies()}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#0A192F] hover:bg-[#102A43] text-white px-3.5 py-2 font-bold disabled:opacity-50 whitespace-nowrap"
+                  >
+                    <Search className="w-3.5 h-3.5 text-[#D4AF37]" />
+                    <span>{scanningRoots ? 'جاري الفحص...' : 'فحص الجذور'}</span>
+                  </button>
+                </div>
               </div>
             </div>
 
-            {deletedRecords.length === 0 ? (
-              <p className="text-xs text-slate-500 py-3">سلة المحذوفات فارغة حالياً.</p>
-            ) : (
-              <div className="space-y-2.5 max-h-80 overflow-y-auto">
-                {deletedRecords.map((rec) => (
-                  <div
-                    key={rec.id}
-                    className="rounded-xl border border-slate-200 dark:border-slate-800 p-3.5 flex flex-wrap items-center justify-between gap-3"
-                  >
-                    <div className="space-y-1 min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="rounded bg-slate-100 dark:bg-slate-800 px-2 py-0.5 text-[10px] font-bold text-slate-700 dark:text-slate-300">
-                          {ENTITY_LABELS[rec.entityType] || rec.entityType}
-                        </span>
-                        <span className="font-bold text-xs text-slate-900 dark:text-white">
-                          {rec.title}
-                        </span>
-                      </div>
-                      <p className="text-[11px] text-slate-500">
-                        {rec.subtitle ? `${rec.subtitle} • ` : ''}حذفه: {rec.deletedByName} في{' '}
-                        {new Date(rec.deletedAt).toLocaleString('ar-EG')}
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-2 shrink-0">
+            {selectedRootCandidate && rootPreview && rootPreview.entityId === selectedRootCandidate.id && (
+              <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50/50 dark:bg-amber-950/20 p-4 space-y-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="font-bold text-slate-900 dark:text-white">
+                      نتائج فحص جذور «{selectedRootCandidate.title}»
+                    </p>
+                    <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                      إجمالي السجلات المرتبطة المكتشفة: <strong className="tabular-nums">{rootPreview.totalLinkedDocs}</strong>
+                      {rootPreview.unlinksNeeded > 0 && ` · وفك ارتباط ${rootPreview.unlinksNeeded} طالب من المجموعة`}
+                    </p>
+                  </div>
+                  {!confirmRootPurgeStep ? (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmRootPurgeStep(true)}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white px-4 py-2 font-bold whitespace-nowrap"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>إزالة من الجذور الآن</span>
+                    </button>
+                  ) : (
+                    <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
-                        disabled={busyActionId === rec.id}
-                        onClick={() => void handleRestoreDeleted(rec)}
+                        disabled={purgingRoots}
+                        onClick={() => void handleExecuteRootPurge()}
+                        className="rounded-xl bg-rose-700 hover:bg-rose-800 text-white px-4 py-2 font-bold disabled:opacity-60 whitespace-nowrap"
+                      >
+                        {purgingRoots
+                          ? 'جاري التنفيذ...'
+                          : rootKeepBackup
+                          ? 'تأكيد الإزالة مع حفظ نسخة بالسلة'
+                          : 'تأكيد الحذف النهائي بلا نسخة'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmRootPurgeStep(false)}
+                        className="rounded-xl border border-slate-300 dark:border-slate-700 px-3 py-2 font-semibold"
+                      >
+                        تراجع
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {rootPreview.breakdown.length > 0 && (
+                  <div className="flex flex-wrap gap-2">
+                    {rootPreview.breakdown.map((b) => (
+                      <span
+                        key={b.collection}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1 text-[11px] font-semibold"
+                      >
+                        <span>{b.label}</span>
+                        <span className="font-mono font-bold text-rose-600 tabular-nums">{b.count}</span>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Unified Cloud Recycle Bin */}
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1B30] p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                  <ArchiveRestore className="w-4 h-4 text-[#C89B3C]" />
+                  <span>سلة المحذوفات السحابية الموحدة ({deletedRecords.length})</span>
+                </h3>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  كل سجل أو حزمة جذور تُحذف من المنصة أو المكتبة أو مركز المناهج تُحفظ هنا سحابياً للاستعادة الفورية أو المسح النهائي.
+                </p>
+              </div>
+              {deletedRecords.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2">
+                  {filteredDeletedRecords.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const allSelected =
+                          filteredDeletedRecords.length > 0 &&
+                          filteredDeletedRecords.every((r) => selectedTrashIds.has(r.id));
+                        if (allSelected) {
+                          setSelectedTrashIds(new Set());
+                        } else {
+                          setSelectedTrashIds(new Set(filteredDeletedRecords.map((r) => r.id)));
+                        }
+                      }}
+                      className="rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800"
+                    >
+                      {filteredDeletedRecords.length > 0 &&
+                      filteredDeletedRecords.every((r) => selectedTrashIds.has(r.id))
+                        ? 'إلغاء التحديد'
+                        : 'تحديد المعروض'}
+                    </button>
+                  )}
+                  {selectedTrashIds.size > 0 && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={busyActionId === 'bulk_restore'}
+                        onClick={() => void handleBulkRestoreSelectedTrash()}
                         className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 text-xs font-bold"
                       >
                         <RotateCcw className="w-3.5 h-3.5" />
-                        <span>استعادة</span>
+                        <span>استعادة المحدد ({selectedTrashIds.size})</span>
                       </button>
-                      {confirmTrashDeleteId === rec.id ? (
+                      {confirmBulkTrashDelete ? (
                         <div className="flex items-center gap-1">
                           <button
                             type="button"
-                            disabled={busyActionId === rec.id}
-                            onClick={() => void handlePermanentTrashDelete(rec)}
-                            className="rounded-lg bg-rose-600 text-white px-2.5 py-1.5 text-[11px] font-bold"
+                            disabled={busyActionId === 'bulk_delete'}
+                            onClick={() => void handleBulkDeleteSelectedTrash()}
+                            className="rounded-lg bg-rose-600 text-white px-3 py-1.5 text-xs font-bold"
                           >
-                            تأكيد المسح
+                            تأكيد مسح ({selectedTrashIds.size}) نهائياً
                           </button>
                           <button
                             type="button"
-                            onClick={() => setConfirmTrashDeleteId(null)}
-                            className="rounded-lg border border-slate-300 dark:border-slate-700 px-2 py-1.5 text-[11px]"
+                            onClick={() => setConfirmBulkTrashDelete(false)}
+                            className="rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1.5 text-xs"
                           >
                             إلغاء
                           </button>
@@ -1274,16 +1684,153 @@ export const OwnerCommandCenterView: React.FC<OwnerCommandCenterViewProps> = ({
                       ) : (
                         <button
                           type="button"
-                          onClick={() => setConfirmTrashDeleteId(rec.id)}
-                          className="rounded-lg border border-rose-300 dark:border-rose-800 text-rose-600 p-1.5 hover:bg-rose-50"
-                          title="مسح نهائي"
+                          onClick={() => setConfirmBulkTrashDelete(true)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-300 px-3 py-1.5 text-xs font-bold"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
+                          <span>مسح المحدد نهائياً</span>
                         </button>
                       )}
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {deletedRecords.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {[
+                    { id: 'all', label: 'الكل' },
+                    { id: 'student', label: 'الطلاب' },
+                    { id: 'group', label: 'المجموعات' },
+                    { id: 'exam', label: 'الامتحانات' },
+                    { id: 'library_curriculum', label: 'المكتبة والمناهج' },
+                    { id: 'announcement', label: 'الإعلانات' },
+                    { id: 'diploma', label: 'الكليات والدبلومة' },
+                  ].map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => setTrashFilterType(f.id)}
+                      className={`rounded-lg px-2.5 py-1 font-bold border transition-colors ${
+                        trashFilterType === f.id
+                          ? 'bg-[#0A192F] text-[#D4AF37] border-[#0A192F]'
+                          : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="relative w-full sm:w-56">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-2" />
+                  <input
+                    type="text"
+                    value={trashSearch}
+                    onChange={(e) => setTrashSearch(e.target.value)}
+                    placeholder="بحث في السلة..."
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 pr-8 pl-3 py-1.5 text-xs"
+                  />
+                </div>
+              </div>
+            )}
+
+            {filteredDeletedRecords.length === 0 ? (
+              <p className="text-xs text-slate-500 py-3">
+                {deletedRecords.length === 0
+                  ? 'سلة المحذوفات السحابية فارغة حالياً.'
+                  : 'لا توجد عناصر تطابق التصفية الحالية في السلة.'}
+              </p>
+            ) : (
+              <div className="space-y-2.5 max-h-96 overflow-y-auto">
+                {filteredDeletedRecords.map((rec) => {
+                  const checked = selectedTrashIds.has(rec.id);
+                  return (
+                    <div
+                      key={rec.id}
+                      className={`rounded-xl border p-3.5 flex flex-wrap items-center justify-between gap-3 ${
+                        checked
+                          ? 'border-[#C89B3C] bg-amber-50/30 dark:bg-amber-950/15'
+                          : 'border-slate-200 dark:border-slate-800'
+                      }`}
+                    >
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() =>
+                            setSelectedTrashIds((prev) => {
+                              const next = new Set(prev);
+                              if (next.has(rec.id)) next.delete(rec.id);
+                              else next.add(rec.id);
+                              return next;
+                            })
+                          }
+                          className="mt-1 rounded border-slate-300 accent-[#0A192F]"
+                        />
+                        <div className="space-y-1 min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="rounded bg-slate-100 dark:bg-slate-800 px-2 py-0.5 text-[10px] font-bold text-slate-700 dark:text-slate-300">
+                              {ENTITY_LABELS[rec.entityType] || rec.entityType}
+                            </span>
+                            {rec.isCascadeBundle && (
+                              <span className="rounded bg-amber-100 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 px-2 py-0.5 text-[10px] font-bold tabular-nums">
+                                حزمة جذور (+{rec.linkedRecordsCount || 0} مرتبط)
+                              </span>
+                            )}
+                            <span className="font-bold text-xs text-slate-900 dark:text-white">
+                              {rec.title}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-500">
+                            {rec.subtitle ? `${rec.subtitle} • ` : ''}حذفه: {rec.deletedByName} في{' '}
+                            {new Date(rec.deletedAt).toLocaleString('ar-EG')}
+                          </p>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          disabled={busyActionId === rec.id}
+                          onClick={() => void handleRestoreDeleted(rec)}
+                          className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 text-xs font-bold"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>استعادة</span>
+                        </button>
+                        {confirmTrashDeleteId === rec.id ? (
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              disabled={busyActionId === rec.id}
+                              onClick={() => void handlePermanentTrashDelete(rec)}
+                              className="rounded-lg bg-rose-600 text-white px-2.5 py-1.5 text-[11px] font-bold"
+                            >
+                              تأكيد المسح
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmTrashDeleteId(null)}
+                              className="rounded-lg border border-slate-300 dark:border-slate-700 px-2 py-1.5 text-[11px]"
+                            >
+                              إلغاء
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmTrashDeleteId(rec.id)}
+                            className="rounded-lg border border-rose-300 dark:border-rose-800 text-rose-600 p-1.5 hover:bg-rose-50"
+                            title="مسح نهائي"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
