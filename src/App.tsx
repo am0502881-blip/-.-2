@@ -30,6 +30,12 @@ import {
 } from './lib/firebase';
 import { useOnlineStatus } from './hooks/usePWAInstall';
 import {
+  DashboardPinLock,
+  hasDashboardPin,
+  isSessionPinUnlocked,
+  setSessionPinUnlocked,
+} from './components/DashboardPinLock';
+import {
   checkCurrentSessionRevoked,
   DEFAULT_DIPLOMA_POINTS_CONFIG,
   DEFAULT_PLATFORM_SETTINGS,
@@ -440,6 +446,9 @@ export default function App() {
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState(false);
   const [campusMapOpen, setCampusMapOpen] = useState(false);
+  const [pinLocked, setPinLocked] = useState<boolean>(
+    () => hasDashboardPin() && !isSessionPinUnlocked()
+  );
 
   useEffect(() => {
     const handleQuotaExceeded = () => setGmpQuotaExceeded(true);
@@ -3810,6 +3819,12 @@ export default function App() {
               }
             >
               <div key={activeSection} className="w-full min-w-0 max-w-full">
+                {pinLocked && !isShowcaseMode && hasDashboardPin() && (
+                  <DashboardPinLock
+                    teacherName={settings?.teacherName || shellUserName}
+                    onUnlock={() => setPinLocked(false)}
+                  />
+                )}
                 {activeSection === 'dashboard' && (
                   <DashboardView
                     students={students}
@@ -4468,6 +4483,10 @@ export default function App() {
                       ? () => navigateTo('production_center')
                       : undefined
                   }
+                  onLockDashboard={() => {
+                    setSessionPinUnlocked(false);
+                    setPinLocked(true);
+                  }}
                   notify={notify}
                 />
               )}

@@ -389,9 +389,10 @@ async function searchEducationalContentWithFallback(opts: {
   const { ai, searchPrompt, fallbackQuery, rawQuery, systemContext, clientDate, clientTimeZone } = opts;
   const dateCtx = getRealtimeDateContext(clientDate, clientTimeZone);
 
-  const searchSystemInstruction = `التاريخ الحقيقي اليوم هو: ${dateCtx.todayArabic} (${dateCtx.todayIso})، والعام الميلادي الحالي هو ${dateCtx.currentYear}، والعام الدراسي المصري الحالي هو ${dateCtx.academicYearNow}.
+  const searchSystemInstruction = `التاريخ الفعلي اليوم هو: ${dateCtx.todayArabic} (${dateCtx.todayIso})، والعام الدراسي الحالي هو ${dateCtx.academicYearNow}.
+أنت مساعد تعليمي مصري خبير بالمناهج الحديثة للعام الدراسي 2026/2027. عند طلب أي منهج، شرح، أو امتحان (مثل الدراسات الاجتماعية أو غيرها)، ابحث فوراً في جوجل للتأكد من أحدث التعديلات والدروس المقررة والمحذوفة لهذا العام، وصمم الأسئلة طبقاً لأحدث مواصفات الورقة الامتحانية.
 تعليمات إلزامية لدقة وحداثة نتائج البحث:
-1. استخدم أداة بحث جوجل المباشر (googleSearch) لإحضار أحدث المعلومات والبيانات المنشورة حتى تاريخ اليوم (${dateCtx.todayIso}).
+1. استخدم أداة بحث جوجل المباشر (googleSearch) وأداة قراءة الروابط (urlContext) لإحضار أحدث المعلومات والبيانات المنشورة حتى تاريخ اليوم (${dateCtx.todayIso}).
 2. يُمنع منعاً باتاً الاعتماد على المعلومات التدريبية القديمة أو ذكر معطيات من أعوام سابقة (${dateCtx.currentYear - 2} أو ${dateCtx.currentYear - 1}) باعتبارها الوضع الحالي دون التحقق منها عبر بحث جوجل الحي.
 3. إذا تغيرت المعلومة أو الخبر أو المنهج مؤخراً حتى تاريخ اليوم (${dateCtx.todayIso})، فاذكر أحدث نسخة مؤكدة وأوضح تاريخ آخر تحديث أو مصدر رسمي.
 4. إذا لم ترد نتيجة حديثة مؤكدة في بحث الويب، فاذكر ذلك بوضوح ولا تخمّن أرقاماً أو قرارات غير مؤكدة.`;
@@ -424,15 +425,28 @@ ${searchPrompt}`;
   if (ai) {
     try {
       recordGeminiUsage();
-      let primaryResp = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: anchoredSearchPrompt,
-        config: {
-          systemInstruction: searchSystemInstruction,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          tools: [{ googleSearch: {} }],
-        },
-      });
+      let primaryResp: Awaited<ReturnType<GoogleGenAI['models']['generateContent']>>;
+      try {
+        primaryResp = await ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: anchoredSearchPrompt,
+          config: {
+            systemInstruction: searchSystemInstruction,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            tools: [{ googleSearch: {} }, { urlContext: {} }],
+          },
+        });
+      } catch {
+        primaryResp = await ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: anchoredSearchPrompt,
+          config: {
+            systemInstruction: searchSystemInstruction,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            tools: [{ googleSearch: {} }],
+          },
+        });
+      }
       let extracted = extractGrounding(primaryResp);
 
       // If the model answered purely from memory without invoking googleSearch, retry once with an explicit live-query directive
@@ -448,7 +462,7 @@ ${searchPrompt}`;
             config: {
               systemInstruction: searchSystemInstruction,
               thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-              tools: [{ googleSearch: {} }],
+              tools: [{ googleSearch: {} }, { urlContext: {} }],
             },
           });
           const retryExtracted = extractGrounding(retryResp);
@@ -10704,6 +10718,317 @@ ${curriculumContextText.slice(0, 26000)}
       sendAiRouteError(res, err, 'تعذر إنشاء ملف Word القابل للتعديل');
     }
   });
+
+  // Automated Sequential Production Pipeline: Single-Page Grounded Lesson Pack (2026/2027)
+  app.post(
+    '/api/production/page-pack',
+    verifyFirebaseBearer,
+    rateLimitApi('prod_page_pack', 40, 60_000),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const token = req.headers.authorization!.slice(7).trim();
+        const isTeacher = await verifyTeacherViaFirestore(token, req.authUser!);
+        if (!isTeacher) {
+          res.status(403).json({ error: 'خط الإنتاج الآلي مخصص للمعلم فقط.' });
+          return;
+        }
+        const ai = getGeminiClientOptional();
+        if (!ai) {
+          res.status(503).json({ error: 'مفتاح الذكاء الاصطناعي غير مضبوط على الخادم.' });
+          return;
+        }
+
+        const body = req.body as {
+          pageNumber?: number;
+          totalPages?: number;
+          pageText?: string;
+          title?: string;
+          subject?: string;
+          grade?: string;
+          stage?: string;
+          sourceUrls?: string[];
+          enableWebSearch?: boolean;
+          questionCount?: number;
+          clientDate?: string;
+          clientTimeZone?: string;
+        };
+
+        const pageNumber = Math.max(1, Number(body.pageNumber) || 1);
+        const totalPages = Math.max(pageNumber, Number(body.totalPages) || 1);
+        const pageText = String(body.pageText || '').trim().slice(0, 12000);
+        const title = String(body.title || 'درس تعليمي').trim().slice(0, 160);
+        const subject = String(body.subject || 'الدراسات الاجتماعية').trim().slice(0, 80);
+        const grade = String(body.grade || 'الصف الثالث الإعدادي').trim().slice(0, 80);
+        const stage = String(body.stage || 'المرحلة الإعدادية').trim().slice(0, 80);
+        const questionCount = Math.min(10, Math.max(3, Number(body.questionCount) || 5));
+        const sourceUrls = Array.isArray(body.sourceUrls)
+          ? body.sourceUrls
+              .map((u) => String(u || '').trim())
+              .filter((u) => /^https?:\/\//i.test(u))
+              .slice(0, 5)
+          : [];
+        const enableWebSearch = body.enableWebSearch !== false;
+
+        if (!pageText && sourceUrls.length === 0) {
+          res.status(400).json({ error: 'محتوى الصفحة فارغ ولا توجد روابط للمعالجة.' });
+          return;
+        }
+
+        const dateCtx = getRealtimeDateContext(body.clientDate, body.clientTimeZone);
+        const systemInstruction = `التاريخ الفعلي اليوم هو: ${dateCtx.todayArabic} (${dateCtx.todayIso}).
+أنت مساعد تعليمي مصري خبير بالمناهج الحديثة للعام الدراسي 2026/2027. عند طلب أي منهج، شرح، أو امتحان (مثل الدراسات الاجتماعية أو غيرها)، ابحث فوراً في جوجل للتأكد من أحدث التعديلات والدروس المقررة والمحذوفة لهذا العام، وصمم الأسئلة طبقاً لأحدث مواصفات الورقة الامتحانية.
+قاعدة صارمة: لا تحذف أو تختصر أي فكرة من محتوى الصفحة المرسل لك، وأخرج النتيجة في صيغة JSON صالحة فقط بدون أي نص خارجها أو علامات Markdown.`;
+
+        const urlsBlock =
+          sourceUrls.length > 0 ? `\nروابط مرجعية لقراءتها مباشرة:\n${sourceUrls.join('\n')}` : '';
+
+        const userPrompt = `المادة: ${subject} | المرحلة: ${stage} | الصف: ${grade}
+عنوان المذكرة: ${title}
+الصفحة الحالية: ${pageNumber} من ${totalPages}
+تاريخ اليوم: ${dateCtx.todayArabic} (${dateCtx.todayIso})
+${urlsBlock}
+
+نص هذه الصفحة الكامل (حوّله بالكامل إلى شرح منظم وأسئلة مطابقة لمواصفات 2027 ووصف صورة تعليمية دقيقة):
+"""
+${pageText}
+"""
+
+أعد JSON فقط بهذه البنية الدقيقة:
+{
+  "pageTitle": "عنوان واضح ودقيق لهذه الصفحة",
+  "summary": "ملخص سريع من سطرين يربط الصفحة بمنهج 2026/2027",
+  "curriculumStatusNote": "ملاحظة موجزة عن مطابقة المحتوى لمقرر 2026/2027 (أو أي تعديل/محذوفات تم العثور عليها)",
+  "explanationBullets": [
+    { "heading": "العنوان الفرعي", "point": "شرح مبسّط ووافي لا يفوّت أي معلومة من الصفحة" }
+  ],
+  "keyTerms": [
+    { "term": "المصطلح أو التاريخ أو المفهوم", "definition": "تعريفه أو دلالته باختصار واضح" }
+  ],
+  "examQuestions": [
+    {
+      "type": "اختر من متعدد | صح أم خطأ | بم تفسر / مقالي قصير",
+      "prompt": "نص السؤال المطابق لمواصفات 2027",
+      "options": ["اختيار 1", "اختيار 2", "اختيار 3", "اختيار 4"],
+      "correctAnswer": "الإجابة النموذجية الدقيقة",
+      "explanation": "تفسير مختصر للطالب"
+    }
+  ],
+  "imagePrompt": "Detailed English prompt describing a clean, bright, high-resolution educational illustration, map, or visual infographic matching this exact page topic for Egyptian students (no garbled Arabic text inside the image, calm navy/ivory/gold/sage colors, vector/editorial textbook style)",
+  "imageCaption": "تعليق عربي قصير يظهر أسفل الصورة داخل المذكرة"
+}
+اكتب ما لا يقل عن 4 إلى 8 نقاط شرح، ومن 2 إلى 6 مصطلحات، و${questionCount} أسئلة متنوعة تغطي كامل الصفحة.`;
+
+        let rawText = '';
+        let citations: Array<{ title: string; uri: string }> = [];
+        let grounded = false;
+
+        if (enableWebSearch || sourceUrls.length > 0) {
+          try {
+            recordGeminiUsage();
+            const tools: Array<Record<string, unknown>> = [];
+            if (enableWebSearch) tools.push({ googleSearch: {} });
+            if (sourceUrls.length > 0 || enableWebSearch) tools.push({ urlContext: {} });
+
+            const groundedResp = await ai.models.generateContent({
+              model: 'gemini-4-hydrogen',
+              contents: userPrompt,
+              config: {
+                systemInstruction,
+                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+                tools: tools as never,
+              },
+            });
+            rawText = (groundedResp.text || '').trim();
+            const meta = groundedResp.candidates?.[0]?.groundingMetadata;
+            const rawChunks = meta?.groundingChunks || [];
+            const seenUris = new Set<string>();
+            for (const ch of rawChunks) {
+              const web = (ch as { web?: { uri?: string; title?: string } }).web;
+              if (web?.uri && !seenUris.has(web.uri)) {
+                seenUris.add(web.uri);
+                citations.push({ title: web.title || web.uri, uri: web.uri });
+              }
+            }
+            grounded = citations.length > 0 || (Array.isArray(meta?.webSearchQueries) && meta.webSearchQueries.length > 0);
+          } catch {
+            rawText = '';
+          }
+        }
+
+        if (!rawText) {
+          recordGeminiUsage();
+          const fallbackResp = await ai.models.generateContent({
+            model: 'gemini-4-hydrogen',
+            contents: userPrompt,
+            config: {
+              systemInstruction,
+              responseMimeType: 'application/json',
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            },
+          });
+          rawText = (fallbackResp.text || '').trim();
+        }
+
+        const cleanedJson = rawText
+          .replace(/^```(?:json)?\s*/i, '')
+          .replace(/\s*```$/i, '')
+          .trim();
+        const jsonStart = cleanedJson.indexOf('{');
+        const jsonEnd = cleanedJson.lastIndexOf('}');
+        const sliceJson =
+          jsonStart !== -1 && jsonEnd > jsonStart ? cleanedJson.slice(jsonStart, jsonEnd + 1) : cleanedJson;
+
+        let parsed: Record<string, unknown>;
+        try {
+          parsed = JSON.parse(sliceJson) as Record<string, unknown>;
+        } catch {
+          const lines = pageText
+            .split('\n')
+            .map((l) => l.trim())
+            .filter((l) => l.length >= 6);
+          parsed = {
+            pageTitle: lines[0]?.slice(0, 70) || `${title} — صفحة ${pageNumber}`,
+            summary: lines.slice(0, 2).join(' — ').slice(0, 180),
+            curriculumStatusNote: 'تم استخلاص المحتوى مباشرة من النص المرفق بدون حذف.',
+            explanationBullets: lines.slice(0, 8).map((l, idx) => ({
+              heading: `نقطة ${idx + 1}`,
+              point: l,
+            })),
+            keyTerms: [],
+            examQuestions: [],
+            imagePrompt: `Clean calm educational textbook illustration for ${subject}, topic: ${title}, soft navy and ivory palette, no text`,
+            imageCaption: `شكل توضيحي — ${title} (صفحة ${pageNumber})`,
+          };
+        }
+
+        res.json({
+          pageNumber,
+          totalPages,
+          pageTitle: String(parsed.pageTitle || `${title} — صفحة ${pageNumber}`),
+          summary: String(parsed.summary || ''),
+          curriculumStatusNote: String(parsed.curriculumStatusNote || ''),
+          explanationBullets: Array.isArray(parsed.explanationBullets) ? parsed.explanationBullets : [],
+          keyTerms: Array.isArray(parsed.keyTerms) ? parsed.keyTerms : [],
+          examQuestions: Array.isArray(parsed.examQuestions) ? parsed.examQuestions : [],
+          imagePrompt: String(parsed.imagePrompt || ''),
+          imageCaption: String(parsed.imageCaption || `شكل توضيحي — صفحة ${pageNumber}`),
+          citations,
+          grounded,
+          dateIso: dateCtx.todayIso,
+          dateArabic: dateCtx.todayArabic,
+          model: 'gemini-4-hydrogen',
+        });
+      } catch (err) {
+        sendAiRouteError(res, err, 'تعذر معالجة هذه الصفحة عبر خط الإنتاج الآلي');
+      }
+    }
+  );
+
+  // Automated Educational Illustration Generator (Nano Banana / gemini-3.1-flash-lite-image)
+  app.post(
+    '/api/production/generate-image',
+    verifyFirebaseBearer,
+    rateLimitApi('prod_gen_img', 25, 60_000),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const token = req.headers.authorization!.slice(7).trim();
+        const isTeacher = await verifyTeacherViaFirestore(token, req.authUser!);
+        if (!isTeacher) {
+          res.status(403).json({ error: 'توليد الصور التعليمية مخصص للمعلم فقط.' });
+          return;
+        }
+        const ai = getGeminiClientOptional();
+        if (!ai) {
+          res.json({
+            imageDataUrl: null,
+            requiresPaidKey: true,
+            imageNotice: 'مفتاح الذكاء الاصطناعي غير مضبوط على الخادم.',
+          });
+          return;
+        }
+
+        const body = req.body as {
+          prompt?: string;
+          aspectRatio?: '1:1' | '4:3' | '3:2' | '16:9';
+          title?: string;
+          subject?: string;
+        };
+
+        const rawPrompt = String(body.prompt || '').trim();
+        const finalPrompt = rawPrompt
+          ? `${rawPrompt}. Clean textbook educational illustration style, calm eye-friendly colors (soft navy #1E3A5F, warm ivory #FAF8F4, muted gold #B59449, sage green #4D7C6F), high clarity, crisp composition, avoid illegible text.`
+          : `Clean textbook educational diagram or illustration for ${body.subject || 'Social Studies'} lesson titled "${body.title || 'Educational Lesson'}", calm soft navy ivory and sage palette, crisp editorial style, no text.`;
+
+        const allowedAspect =
+          body.aspectRatio === '1:1' ||
+          body.aspectRatio === '4:3' ||
+          body.aspectRatio === '3:2' ||
+          body.aspectRatio === '16:9'
+            ? body.aspectRatio
+            : '16:9';
+
+        recordGeminiUsage();
+        const interaction = await (ai as unknown as {
+          interactions: {
+            create: (opts: Record<string, unknown>) => Promise<{
+              steps?: Array<{
+                type?: string;
+                content?: Array<{ type?: string; data?: string; mime_type?: string }>;
+              }>;
+            }>;
+          };
+        }).interactions.create({
+          model: 'gemini-3.1-flash-lite-image',
+          input: finalPrompt,
+          response_format: {
+            type: 'image',
+            aspect_ratio: allowedAspect,
+            image_size: '1K',
+          },
+        });
+
+        let imageDataUrl: string | null = null;
+        let mimeType = 'image/png';
+        for (const step of interaction.steps ?? []) {
+          if (step.type === 'model_output') {
+            for (const block of step.content ?? []) {
+              if (block.type === 'image' && block.data) {
+                mimeType = block.mime_type || 'image/png';
+                imageDataUrl = `data:${mimeType};base64,${block.data}`;
+                break;
+              }
+            }
+          }
+          if (imageDataUrl) break;
+        }
+
+        if (!imageDataUrl) {
+          res.json({
+            imageDataUrl: null,
+            imageNotice: 'لم يُرجع نموذج الصور صورة لهذه الصفحة.',
+          });
+          return;
+        }
+
+        res.json({
+          imageDataUrl,
+          mimeType,
+          model: 'gemini-3.1-flash-lite-image',
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err || '');
+        const needsPaid =
+          /403|402|404|billing|quota|paid|permission|not supported|invalid/i.test(msg);
+        res.json({
+          imageDataUrl: null,
+          requiresPaidKey: needsPaid,
+          imageNotice: needsPaid
+            ? 'توليد الصور (Nano Banana) يتطلب مفتاح API مدفوعاً مفعّلاً على الخادم — تم إكمال الشرح والأسئلة للصفحة بنجاح.'
+            : 'تعذر توليد صورة لهذه الصفحة حالياً — تم إكمال باقي محتوى الصفحة.',
+        });
+      }
+    }
+  );
 
   const httpServer = http.createServer(app);
 

@@ -103,6 +103,7 @@ export default defineConfig(() => {
       }),
     ],
     resolve: {
+      dedupe: ['react', 'react-dom'],
       alias: {
         '@': path.resolve(import.meta.dirname, '.'),
       },
@@ -129,16 +130,22 @@ export default defineConfig(() => {
     optimizeDeps: {
       include: [
         'react',
+        'react/jsx-runtime',
+        'react/jsx-dev-runtime',
         'react-dom',
+        'react-dom/client',
         'lucide-react',
         'firebase/app',
         'firebase/auth',
         'firebase/firestore',
         'jszip',
+        'docx',
+        'pptxgenjs',
         'html-to-image',
         'qrcode',
         'jsqr',
         'jspdf',
+        'tesseract.js',
         '@vis.gl/react-google-maps',
       ],
     },

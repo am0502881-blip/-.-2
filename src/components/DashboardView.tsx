@@ -121,6 +121,7 @@ import { SocialPostStudioModal } from './SocialPostStudioModal';
 import { VisualMindMapModal } from './VisualMindMapModal';
 import { CallsNeededTodayModal } from './CallsNeededTodayModal';
 import { OneClickLessonHubModal } from './OneClickLessonHubModal';
+import { AutoNotebookProducerModal } from './AutoNotebookProducerModal';
 import {
   SmartCalendarRegion,
   StudentFollowupRegion,
@@ -517,6 +518,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [mindMapOpen, setMindMapOpen] = useState(false);
   const [callsTodayOpen, setCallsTodayOpen] = useState(false);
   const [lessonHubOpen, setLessonHubOpen] = useState(false);
+  const [autoProducerOpen, setAutoProducerOpen] = useState(false);
   const [backupReminderDismissed, setBackupReminderDismissed] = useState(false);
   const daysSinceLastBackup = useMemo(() => {
     try {
@@ -2439,6 +2441,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 text-[11px] sm:text-xs w-full sm:w-auto">
             <button
               type="button"
+              onClick={() => setAutoProducerOpen(true)}
+              className="col-span-2 sm:col-span-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#D4AF37] text-[#0A192F] px-2.5 sm:px-3.5 py-2.5 sm:py-2 font-black hover:brightness-105 whitespace-nowrap shadow-sm min-w-0"
+            >
+              <Sparkles className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">إنتاج مذكرة A4 آلية (2027)</span>
+            </button>
+            <button
+              type="button"
               onClick={() => setLessonHubOpen(true)}
               className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 text-white px-2.5 sm:px-3.5 py-2.5 sm:py-2 font-black hover:bg-emerald-700 whitespace-nowrap shadow-sm min-w-0"
             >
@@ -3442,6 +3452,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         onOpenInfographics={() => trackedNavigate('poster_studio', 'archive')}
         onOpenExams={() => trackedNavigate('exams', 'factory')}
         onRefresh={onRefresh}
+        notify={notify}
+      />
+
+      <AutoNotebookProducerModal
+        open={autoProducerOpen}
+        onClose={() => setAutoProducerOpen(false)}
+        settings={settings}
         notify={notify}
       />
     </div>

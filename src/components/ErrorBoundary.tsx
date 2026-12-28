@@ -31,7 +31,11 @@ export class ErrorBoundary extends React.Component<
       msg.includes('Failed to fetch dynamically imported module') ||
       msg.includes('Loading chunk') ||
       msg.includes('Importing a module script failed') ||
-      msg.includes('error loading dynamically imported module');
+      msg.includes('error loading dynamically imported module') ||
+      msg.includes("Cannot read properties of null (reading 'useState')") ||
+      msg.includes("Cannot read properties of null (reading 'useEffect')") ||
+      msg.includes("Cannot read properties of null (reading 'useContext')") ||
+      msg.includes('Invalid hook call');
     if (isDynamicChunkError && typeof window !== 'undefined') {
       const key = 'platform-eb-chunk-reload-at';
       const last = Number(window.sessionStorage.getItem(key) || '0');

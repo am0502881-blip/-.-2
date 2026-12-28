@@ -57,6 +57,7 @@ import { CustomBandsManager } from './CustomBandsManager';
 import { DivisionFeatureMatrixPanel } from './DivisionFeatureMatrixPanel';
 import { InviteManagerPanel } from './InviteManagerPanel';
 import { ConfirmModal, TeacherGalleryShowcase } from './TeacherBrand';
+import { DashboardPinSettingsCard } from './DashboardPinLock';
 
 interface SettingsBackupViewProps {
   settings: PlatformSettings;
@@ -76,6 +77,7 @@ interface SettingsBackupViewProps {
   onOpenDivisionWorkspace?: (divisionId: string) => void;
   onOpenSourceVault?: () => void;
   onOpenProductionCenter?: () => void;
+  onLockDashboard?: () => void;
   notify: (type: 'success' | 'error' | 'info', text: string) => void;
 }
 
@@ -97,6 +99,7 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
   onOpenDivisionWorkspace,
   onOpenSourceVault,
   onOpenProductionCenter,
+  onLockDashboard,
   notify,
 }) => {
   const [sectionFocus, setSectionFocus] = useState<'all' | 'general' | 'divisions_matrix' | 'backup' | 'assistants' | 'audit'>('all');
@@ -370,6 +373,10 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
             <strong>لمالك المنصة فقط</strong>. يظهر لك هنا فقط ما تم تحديده لك من المزامنة وسجل المراجعة.
           </p>
         </div>
+      )}
+
+      {(sectionFocus === 'all' || sectionFocus === 'general') && !readOnlyDemo && (
+        <DashboardPinSettingsCard notify={notify} onLockNow={onLockDashboard} />
       )}
 
       {isOwner && (sectionFocus === 'all' || sectionFocus === 'general') && (
