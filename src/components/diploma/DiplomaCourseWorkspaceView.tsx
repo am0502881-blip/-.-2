@@ -725,6 +725,33 @@ export const DiplomaCourseWorkspaceView: React.FC<DiplomaCourseWorkspaceViewProp
         </div>
       </div>
 
+      {/* Ready Exams Quick Strip for this Course */}
+      {activeCourse && courseExams.length > 0 && (
+        <div className="rounded-2xl border border-[#C89B3C]/50 bg-[#0A192F] text-white px-4 py-3.5 flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-0.5 min-w-0">
+            <p className="text-xs sm:text-sm font-bold text-[#D4AF37] tabular-nums">
+              امتحانات جاهزة للحل في «{activeCourse.name}»: {courseExams.length} امتحاناً
+            </p>
+            <p className="text-[11px] text-slate-300 tabular-nums">
+              إجمالي الأسئلة في هذه الامتحانات:{' '}
+              {courseExams.reduce((sum, ex) => sum + (ex.questions?.length || 0), 0)} سؤالاً
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() =>
+              ctx.launchScopedExam({
+                courseId: activeCourse.id,
+                courseName: activeCourse.name,
+              })
+            }
+            className="inline-flex items-center gap-1.5 rounded-xl bg-[#C89B3C] text-[#0A192F] hover:opacity-95 px-4 py-2 text-xs font-bold whitespace-nowrap shrink-0"
+          >
+            <span>فتح وحل امتحانات المقرر الآن</span>
+          </button>
+        </div>
+      )}
+
       {/* 3-Column Curriculum Studio */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
         {/* Column 1: Units List */}

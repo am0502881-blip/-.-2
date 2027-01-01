@@ -6346,6 +6346,9 @@ ${groundedNotes ? `\nمعلومات مرجعية تربوية إضافية:\n"""
         questionCount = 15,
         mode = 'standard',
         questionStyle = 'mcq4',
+        exactMcqCount,
+        exactTrueFalseCount,
+        avoidPrompts = [],
         dueMistakes = [],
       } = req.body as {
         title?: string;
@@ -6357,6 +6360,9 @@ ${groundedNotes ? `\nمعلومات مرجعية تربوية إضافية:\n"""
         questionCount?: number;
         mode?: 'standard' | 'mistakes_drill' | 'pre_diploma';
         questionStyle?: 'mcq4' | 'true_false' | 'mixed';
+        exactMcqCount?: number;
+        exactTrueFalseCount?: number;
+        avoidPrompts?: string[];
         dueMistakes?: Array<{
           id: string;
           prompt: string;
@@ -6371,7 +6377,14 @@ ${groundedNotes ? `\nمعلومات مرجعية تربوية إضافية:\n"""
         }>;
       };
 
-      const targetCount = Math.min(60, Math.max(1, Number(questionCount) || 15));
+      const targetCount = Math.min(150, Math.max(1, Number(questionCount) || 15));
+      const cleanAvoidPrompts = Array.isArray(avoidPrompts)
+        ? avoidPrompts.map((p) => String(p || '').trim()).filter(Boolean).slice(-80)
+        : [];
+      const seenNormalizedPrompts = new Set<string>(
+        cleanAvoidPrompts.map((p) => normalizeArabicText(p))
+      );
+
       const cleanMistakes = Array.isArray(dueMistakes)
         ? dueMistakes.filter((m) => m.prompt && Array.isArray(m.options) && m.options.length >= 2)
         : [];
@@ -6394,6 +6407,9 @@ ${groundedNotes ? `\nمعلومات مرجعية تربوية إضافية:\n"""
         lessonName: m.lessonName || lessonName,
         fromMistakeId: m.id,
       }));
+      for (const mq of selectedMistakeQuestions) {
+        seenNormalizedPrompts.add(normalizeArabicText(mq.prompt));
+      }
 
       const freshNeeded = Math.max(0, targetCount - selectedMistakeQuestions.length);
       const freshQuestions: Array<{
@@ -6414,23 +6430,45 @@ ${groundedNotes ? `\nمعلومات مرجعية تربوية إضافية:\n"""
         const structuredFallback = parseStructuredArabicQuestions(trimmedSource, courseName);
 
         const ai = getGeminiClient();
+        const combinedAvoid = [
+          ...selectedMistakeQuestions.map((q) => q.prompt),
+          ...cleanAvoidPrompts,
+        ].slice(0, 60);
         const mistakePromptsHint =
-          selectedMistakeQuestions.length > 0
-            ? `\nتجنب تكرار هذه الأسئلة الموجودة بالفعل:\n${selectedMistakeQuestions.map((q) => `- ${q.prompt}`).join('\n')}`
+          combinedAvoid.length > 0
+            ? `\nتجنب تكرار أي من هذه الأسئلة أو صياغة نفس الفكرة حرفياً:\n${combinedAvoid.map((p) => `- ${p.slice(0, 140)}`).join('\n')}`
             : '';
+
+        const hasExactSplit =
+          questionStyle === 'mixed' &&
+          Number.isFinite(Number(exactTrueFalseCount)) &&
+          Number.isFinite(Number(exactMcqCount)) &&
+          Number(exactTrueFalseCount) >= 0 &&
+          Number(exactMcqCount) >= 0 &&
+          Number(exactTrueFalseCount) + Number(exactMcqCount) > 0;
+        const desiredTf = hasExactSplit
+          ? Math.max(0, Math.round(Number(exactTrueFalseCount)))
+          : questionStyle === 'true_false'
+          ? freshNeeded
+          : questionStyle === 'mixed'
+          ? Math.floor(freshNeeded / 2)
+          : 0;
+        const desiredMcq = Math.max(0, freshNeeded - desiredTf);
 
         const styleRule =
           questionStyle === 'true_false'
-            ? `1. كل سؤال يجب أن يكون من نوع "صح أم خطأ" بحيث تحتوي مصفوفة options على خيارين فقط بالضبط: ["صح", "خطأ"].
-2. ضع رقم الإجابة الصحيحة (0 لـ "صح" أو 1 لـ "خطأ") في correctIndex.`
+            ? `1. كل سؤال (${freshNeeded} سؤالاً) يجب أن يكون من نوع "صح أم خطأ" بحيث تحتوي مصفوفة options على خيارين فقط بالضبط: ["صح", "خطأ"].
+2. اجعل نحو نصف العبارات صحيحة ونصفها خاطئة (مع تعديل مفهوم أو عالم أو مصطلح بدقة في العبارات الخاطئة لاختبار الفهم الحقيقي).
+3. ضع رقم الإجابة الصحيحة (0 لـ "صح" أو 1 لـ "خطأ") في correctIndex.`
             : questionStyle === 'mixed'
-            ? `1. نوّع الأسئلة بين "اختر من متعدد (4 اختيارات في options بدون كتابة حروف أ/ب/ج/د)" و"صح أم خطأ (خيارين في options: ["صح", "خطأ"])".
-2. ضع رقم الإجابة الصحيحة في correctIndex (0..3 للاختيار من متعدد، أو 0..1 لصح وخطأ).`
+            ? `1. أنشئ EXACTLY: ${desiredTf} سؤال "صح أم خطأ" (مصفوفة options: ["صح", "خطأ"] فقط) + ${desiredMcq} سؤال "اختر من متعدد" (مصفوفة options: 4 اختيارات دقيقة بدون كتابة حروف أ/ب/ج/د).
+2. اجعل نحو نصف عبارات صح وخطأ صحيحة ونصفها خاطئة بمغالطة علمية/تربوية واضحة.
+3. ضع رقم الإجابة الصحيحة في correctIndex (0..1 لصح وخطأ، و0..3 للاختيار من متعدد)، والنص الدقيق لها في correctAnswer.`
             : `1. كل سؤال يجب أن يحتوي على 4 اختيارات بالضبط في options (بدون كتابة حروف أ/ب/ج/د داخل النص نفسه).
 2. ضع رقم الإجابة الصحيحة (0 أو 1 أو 2 أو 3) في correctIndex، والنص الدقيق لها في correctAnswer.`;
 
         const prompt = `أنت واضع امتحانات "بابل شيت" محترف لطلاب الدبلومة العامة في التربية بالجامعات المصرية.
-أنشئ ${freshNeeded} سؤالاً.
+أنشئ ${freshNeeded} سؤالاً جديداً ومتنوعاً.
 
 البيانات:
 - عنوان الامتحان: ${title}
@@ -6453,9 +6491,9 @@ ${trimmedSource || `مقرر الدبلومة العامة في التربية: 
 
 قواعد إلزامية:
 ${styleRule}
-3. التزم بالمحتوى المرجعي بدقة عالية؛ وإذا كان المحتوى يحتوي على أسئلة جاهزة مع مفتاح إجابات فاعتمد حقائقه ومعلوماته الدقيقة.
-4. ركز على الفهم والتمييز بين النظريات والعلماء والمصطلحات والتطبيقات التربوية (مستوى امتحانات البابل شيت الفعلية).
-5. اكتب explanation واضحاً، وfocusTip من سطر واحد ("قاعدة ذهبية للتثبيت").`;
+4. التزم بالمحتوى المرجعي بدقة عالية؛ وإذا كان المحتوى يحتوي على أسئلة جاهزة مع مفتاح إجابات فاعتمد حقائقه ومعلوماته الدقيقة.
+5. غطِّ أفكاراً ومفاهيم وتطبيقات تربوية متنوعة من كافة أجزاء النص ولا تكرر نفس الفكرة.
+6. اكتب explanation واضحاً، وfocusTip من سطر واحد ("قاعدة ذهبية للتثبيت").`;
 
         let parsed: Array<{
           prompt: string;
@@ -6519,19 +6557,41 @@ ${styleRule}
 
         for (let i = 0; i < parsed.length; i++) {
           const item = parsed[i];
+          const promptText = String(item.prompt || '').trim();
           const opts = Array.isArray(item.options) ? item.options.map((o) => String(o).trim()).filter(Boolean) : [];
-          if (!item.prompt || opts.length < 2) continue;
-          const cleanOpts = opts.length >= 4 ? opts.slice(0, 4) : opts.slice(0, 2);
+          if (!promptText || opts.length < 2) continue;
+
+          const normPrompt = normalizeArabicText(promptText);
+          if (normPrompt && seenNormalizedPrompts.has(normPrompt)) continue;
+
+          const isTfCandidate =
+            opts.length === 2 ||
+            (opts.length >= 2 &&
+              normalizeArabicText(opts[0]) === normalizeArabicText('صح') &&
+              normalizeArabicText(opts[1]).includes(normalizeArabicText('خط')));
+
+          const cleanOpts = isTfCandidate
+            ? ['صح', 'خطأ']
+            : opts.length >= 4
+            ? opts.slice(0, 4)
+            : opts.slice(0, 2);
+
           let cIdx = Number(item.correctIndex);
           if (!Number.isInteger(cIdx) || cIdx < 0 || cIdx >= cleanOpts.length) {
-            const foundIdx = cleanOpts.findIndex(
-              (o) => normalizeArabicText(o) === normalizeArabicText(item.correctAnswer || '')
-            );
-            cIdx = foundIdx >= 0 ? foundIdx : 0;
+            const normAns = normalizeArabicText(item.correctAnswer || '');
+            const foundIdx = cleanOpts.findIndex((o) => normalizeArabicText(o) === normAns);
+            cIdx =
+              foundIdx >= 0
+                ? foundIdx
+                : isTfCandidate && (normAns.includes('خط') || normAns === 'false' || normAns === 'لا')
+                ? 1
+                : 0;
           }
+
+          if (normPrompt) seenNormalizedPrompts.add(normPrompt);
           freshQuestions.push({
             id: `dq_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 5)}`,
-            prompt: item.prompt.trim(),
+            prompt: promptText,
             options: cleanOpts,
             correctIndex: cIdx,
             correctAnswer: cleanOpts[cIdx],
@@ -6605,6 +6665,176 @@ ${styleRule}
       });
     } catch (err) {
       sendAiRouteError(res, err, 'تعذر توليد ملاحظة التثبيت');
+    }
+  });
+
+  app.post('/api/diploma/rephrase-exam', verifyFirebaseBearer, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const token = req.headers.authorization!.slice(7).trim();
+      const allowedDiploma = await verifyDiplomaAccessViaFirestore(token, req.authUser!);
+      if (!allowedDiploma) {
+        res.status(403).json({ error: 'إعادة صياغة الامتحان مخصصة للمعلم الرئيسي وزملاء الدبلومة المصرّح لهم فقط.' });
+        return;
+      }
+
+      const body = req.body as {
+        examTitle?: string;
+        courseName?: string;
+        questions?: Array<{
+          id?: string;
+          questionType?: string;
+          prompt?: string;
+          options?: string[];
+          correctIndex?: number;
+          correctAnswer?: string;
+          explanation?: string;
+          focusTip?: string;
+          marks?: number;
+        }>;
+      };
+
+      const rawQuestions = Array.isArray(body.questions) ? body.questions.slice(0, 120) : [];
+      if (rawQuestions.length === 0) {
+        res.status(400).json({ error: 'لا توجد أسئلة لإعادة صياغتها.' });
+        return;
+      }
+
+      const ai = getGeminiClient();
+      const chunkSize = 15;
+      const chunks: Array<typeof rawQuestions> = [];
+      for (let i = 0; i < rawQuestions.length; i += chunkSize) {
+        chunks.push(rawQuestions.slice(i, i + chunkSize));
+      }
+
+      const rephraseChunk = async (chunk: typeof rawQuestions) => {
+        const inputItems = chunk.map((q, idx) => ({
+          idx,
+          questionType: q.questionType || 'mcq',
+          prompt: String(q.prompt || '').trim(),
+          options: Array.isArray(q.options) ? q.options : [],
+          correctIndex: typeof q.correctIndex === 'number' ? q.correctIndex : 0,
+          correctAnswer: String(q.correctAnswer || '').trim(),
+        }));
+
+        const interaction = await ai.interactions.create({
+          model: 'gemini-helium',
+          store: false,
+          system_instruction: `أنت أستاذ تربية وخبير قياس وتقويم أكاديمي في الدبلومة التربوية.
+مهمتك: إعادة صياغة نفس الأسئلة بدقة علمية كاملة ولكن بصياغة عربية جديدة ومختلفة تماماً عن الأصل (تركيب جملة مختلف، مرادفات دقيقة، أسلوب سؤال متجدد أو موقف تطبيقي قصير مكافئ)، مع الحفاظ على نفس المفهوم العلمي ونفس مستوى الصعوبة.
+
+قواعد إلزامية لكل سؤال:
+1. حافظ على قيمة idx كما هي بالضبط لكل عنصر وبنفس عدد العناصر.
+2. لا تنسخ صياغة السؤال الأصلية حرفياً؛ غيّر بنية الجملة وطريقة الطرح بشكل واضح وطبيعي باللغة العربية الفصحى السليمة.
+3. لأسئلة صح أو خطأ (true_false):
+   - options يجب أن تكون دائماً ["صح", "خطأ"].
+   - أعد صياغة العبارة بوضوح (ويُفضّل تنويع بعض العبارات لتحويلها إلى صح أو خطأ بعكس دقيقة علمياً أو إبقائها مع صياغة مختلفة).
+   - الأهم: اضبط correctIndex بدقة (0 إذا كانت العبارة الجديدة صحيحة، 1 إذا كانت العبارة الجديدة خاطئة) وتأكد 100% من صحتها العلمية!
+   - اكتب explanation سطراً واحداً يشرح سبب الصواب أو الخطأ للعبارة الجديدة.
+4. لأسئلة الاختيار من متعدد (mcq):
+   - أعد صياغة السؤال وأعد صياغة الاختيارات بلغة عربية طبيعية مختلفة مع بقاء إجابة واحدة فقط صحيحة علمياً ومكافئة للأصل.
+   - اضبط correctIndex (0-based) ليتطابق تماماً مع ترتيب الاختيار الصحيح في مصفوفة options الجديدة.
+   - يجب أن يكون عدد الاختيارات 4 (أو نفس العدد الأصلي).
+5. لأسئلة أكمل / قصيرة / مقالي:
+   - أعد صياغة رأس السؤال فقط بطريقة مختلفة وواضحة تقيس نفس الإجابة.`,
+          input: JSON.stringify({
+            courseName: body.courseName || 'الدبلومة التربوية',
+            examTitle: body.examTitle || '',
+            questions: inputItems,
+          }),
+          generation_config: {
+            thinking_level: 'low',
+          },
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  idx: { type: 'integer' },
+                  prompt: { type: 'string' },
+                  options: {
+                    type: 'array',
+                    items: { type: 'string' },
+                  },
+                  correctIndex: { type: 'integer' },
+                  explanation: { type: 'string' },
+                },
+                required: ['idx', 'prompt', 'options', 'correctIndex'],
+              },
+            },
+          },
+        });
+
+        const rawJson = (interaction.output_text || '')
+          .trim()
+          .replace(/^```(?:json)?\s*/i, '')
+          .replace(/\s*```$/, '')
+          .trim();
+        if (!rawJson) {
+          throw new Error('لم يصل رد من خدمة إعادة الصياغة.');
+        }
+        const parsed = JSON.parse(rawJson) as Array<{
+          idx?: number;
+          prompt?: string;
+          options?: string[];
+          correctIndex?: number;
+          explanation?: string;
+        }>;
+        if (!Array.isArray(parsed)) {
+          throw new Error('تنسيق استجابة إعادة الصياغة غير صالح.');
+        }
+
+        const byIdx = new Map(parsed.map((item) => [Number(item.idx), item]));
+        return chunk.map((orig, idx) => {
+          const item = byIdx.get(idx);
+          const qType = orig.questionType || 'mcq';
+          const newPrompt = item?.prompt?.trim() || String(orig.prompt || '').trim();
+          let newOptions: string[] = Array.isArray(orig.options) ? [...orig.options] : [];
+          let newCorrectIdx = typeof orig.correctIndex === 'number' ? orig.correctIndex : 0;
+
+          if (qType === 'true_false') {
+            newOptions = ['صح', 'خطأ'];
+            newCorrectIdx = item?.correctIndex === 1 ? 1 : item?.correctIndex === 0 ? 0 : newCorrectIdx;
+          } else if (qType === 'mcq' && Array.isArray(item?.options) && item.options.length >= 2) {
+            const cleanOpts = item.options.map((o) => String(o || '').trim()).filter(Boolean);
+            if (cleanOpts.length >= 2) {
+              newOptions = cleanOpts.slice(0, 6);
+              const rawIdx = typeof item.correctIndex === 'number' ? Math.round(item.correctIndex) : 0;
+              newCorrectIdx = rawIdx >= 0 && rawIdx < newOptions.length ? rawIdx : 0;
+            }
+          }
+
+          return {
+            ...orig,
+            id: `${orig.id || `q_${idx}`}_rp_${Date.now()}_${idx}`,
+            questionType: qType,
+            prompt: newPrompt,
+            options: newOptions,
+            correctIndex: newCorrectIdx,
+            correctAnswer:
+              qType === 'true_false'
+                ? newOptions[newCorrectIdx] || 'صح'
+                : qType === 'mcq'
+                ? newOptions[newCorrectIdx] || orig.correctAnswer || ''
+                : orig.correctAnswer || '',
+            explanation: item?.explanation?.trim() || orig.explanation || '',
+            marks: orig.marks || 1,
+          };
+        });
+      };
+
+      const chunkResults = await Promise.all(chunks.map((c) => rephraseChunk(c)));
+      const rephrased = chunkResults.flat();
+
+      res.json({
+        questions: rephrased,
+        count: rephrased.length,
+      });
+    } catch (err) {
+      console.error('Diploma rephrase-exam error:', err);
+      sendAiRouteError(res, err, 'تعذر إعادة صياغة أسئلة الامتحان');
     }
   });
 
@@ -7326,7 +7556,7 @@ ${departmentName ? `الشعبة: ${departmentName}\n` : ''}استفسار ال�
         }
       }
 
-      const safeCount = Math.min(50, Math.max(1, Number(questionCount) || 10));
+      const safeCount = Math.min(150, Math.max(1, Number(questionCount) || 10));
       const allowedTypes = new Set([
         'mcq',
         'true_false',

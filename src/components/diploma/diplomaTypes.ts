@@ -66,6 +66,7 @@ export interface DiplomaPreselectedExamScope {
   sourceIds?: string[];
   folderSection?: string;
   openSelfExam?: boolean;
+  openMistakesTab?: boolean;
   openOfficialBuilder?: boolean;
   nonce: number;
 }
@@ -162,6 +163,17 @@ export interface DiplomaSharedContext {
   onPatchLocalState: (patch: DiplomaPatchPayload) => void;
   onRefresh: () => Promise<void>;
   notify: (type: 'success' | 'error' | 'info', text: string) => void;
+  ltaPersistedStatus?: {
+    courseSaved: boolean;
+    examsCount: number;
+    questionsCount: number;
+    totalExams: number;
+    totalQuestions: number;
+  };
+  rawDiplomaCourses?: DiplomaCourse[];
+  rawDiplomaQuestionBank?: DiplomaBankQuestion[];
+  rawDiplomaExams?: DiplomaExam[];
+  onOpenLearningTechExams?: () => void;
   openCourseWorkspace: (courseId: string) => void;
   navigateHubSection: (section: DiplomaHubSection) => void;
   launchScopedExam: (scope: Omit<DiplomaPreselectedExamScope, 'nonce'>) => void;
@@ -311,6 +323,27 @@ export function doesDiplomaSourceMatchCourse(
   if (itemStem && courseStem && itemStem === courseStem) return true;
   if (itemStem.length >= 8 && courseStem.length >= 8) {
     if (itemStem.includes(courseStem) || courseStem.includes(itemStem)) return true;
+  }
+  return false;
+}
+
+export function doesDiplomaCourseMatchDepartment(
+  course: Pick<DiplomaCourse, 'id' | 'name' | 'departmentIds'>,
+  deptId?: string,
+  departments?: Array<Pick<DiplomaDepartment, 'id' | 'courses'>>
+): boolean {
+  if (!deptId) return true;
+  if (Array.isArray(course.departmentIds) && course.departmentIds.includes(deptId)) {
+    return true;
+  }
+  const dept = departments?.find((d) => d.id === deptId);
+  if (dept && Array.isArray(dept.courses) && dept.courses.length > 0) {
+    const courseNorm = normalizeArabicDiplomaText(course.name);
+    if (courseNorm) {
+      return dept.courses.some(
+        (name) => normalizeArabicDiplomaText(name) === courseNorm
+      );
+    }
   }
   return false;
 }

@@ -3588,13 +3588,22 @@ export default function App() {
           rewardRedemptions={rewardRedemptions}
           paymentTransferRequests={paymentTransferRequests}
           whiteboards={whiteboards}
+          questionBank={questionBank}
+          payments={payments}
+          expenses={expenses}
+          schedule={schedule}
+          booklets={booklets}
+          videoLessons={videoLessons}
+          diplomaCourses={diplomaCourses}
+          diplomaLessons={diplomaLessons}
+          diplomaExams={diplomaExams}
           diplomaJoinRequests={diplomaJoinRequests}
           diplomaSources={diplomaSources}
           diplomaTasks={diplomaTasks}
           diplomaTaskSubmissions={diplomaTaskSubmissions}
           securityAlerts={isActualOwner ? ownerSecurityAlerts : []}
           onSelectLibraryItem={(item) => setPreselectedLibraryItem(item)}
-          onOpenSmartAssistant={() => handleOpenSmartAssistant()}
+          onOpenSmartAssistant={(prompt) => handleOpenSmartAssistant(prompt)}
           onOpenMap={() => setCampusMapOpen(true)}
         />
 

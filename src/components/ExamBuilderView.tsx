@@ -280,10 +280,23 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
   const matchingLibrarySources = useMemo(
     () =>
       libraryItems.filter(
-        (item) => item.subject === subject && (showCrossGradeSources || item.grade === grade)
+        (item) =>
+          item.subject === subject &&
+          (showCrossGradeSources ||
+            (item.grade === grade && (!item.stage || item.stage === stage)))
       ),
-    [libraryItems, subject, grade, showCrossGradeSources]
+    [libraryItems, subject, grade, stage, showCrossGradeSources]
   );
+
+  const resetScopedSelections = () => {
+    setSelectedLibraryIds([]);
+    setLessonWeights([]);
+    setCurriculumId('');
+    setSelectedCurriculumIds([]);
+    setCurriculumVersionId(undefined);
+    setCurriculumSourceIds([]);
+    setShowCrossGradeSources(false);
+  };
 
   interface AtomicLessonNode {
     key: string;
@@ -301,7 +314,7 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
   }
 
   const atomicUnits = useMemo<AtomicUnitNode[]>(() => {
-    const basePool = matchingLibrarySources.length > 0 ? matchingLibrarySources : libraryItems;
+    const basePool = matchingLibrarySources;
     const unitMap = new Map<string, Map<string, LibraryItem[]>>();
 
     for (const item of basePool) {
@@ -420,7 +433,7 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
   };
 
   const selectAllMatchingAtoms = () => {
-    const pool = matchingLibrarySources.length > 0 ? matchingLibrarySources : libraryItems;
+    const pool = matchingLibrarySources;
     const nextIds = pool.map((s) => s.id);
     setSelectedLibraryIds(nextIds);
     recomputeWeightsFromIds(nextIds);
@@ -462,6 +475,22 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
         (c) => c.status === 'معتمد' || c.approvalStatus === 'approved' || c.approvedForOutputs
       ),
     [curriculumEntries]
+  );
+
+  const scopedCurriculumEntries = useMemo(
+    () =>
+      curriculumEntries.filter(
+        (c) => c.subject === subject && c.grade === grade && (!c.stage || c.stage === stage)
+      ),
+    [curriculumEntries, subject, grade, stage]
+  );
+
+  const scopedApprovedCurriculumEntries = useMemo(
+    () =>
+      approvedCurriculumEntries.filter(
+        (c) => c.subject === subject && c.grade === grade && (!c.stage || c.stage === stage)
+      ),
+    [approvedCurriculumEntries, subject, grade, stage]
   );
 
   const selectedCurriculumEntry = useMemo(
@@ -558,15 +587,18 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
   };
 
   const handleSmartPickFromBank = (unusedOnly = false) => {
-    const pool = questionBank.filter((q) => {
+    const sourcePool = questionBank.filter((q) => {
       if (q.subject !== subject || q.grade !== grade) return false;
       if (unusedOnly && (q.usageCount || 0) > 0) return false;
       return true;
     });
-    const fallback = unusedOnly ? questionBank.filter((q) => (q.usageCount || 0) === 0) : questionBank;
-    const sourcePool = pool.length > 0 ? pool : fallback;
     if (sourcePool.length === 0) {
-      notify('error', unusedOnly ? 'لا توجد أسئلة غير مستخدمة حالياً.' : 'بنك الأسئلة فارغ حالياً.');
+      notify(
+        'error',
+        unusedOnly
+          ? `لا توجد أسئلة غير مستخدمة مطابقة لـ (${grade} — ${subject}) حالياً.`
+          : `لا توجد أسئلة في بنك الأسئلة مطابقة لـ (${grade} — ${subject}) حالياً.`
+      );
       return;
     }
     const chosen = [...sourcePool].sort(() => Math.random() - 0.5).slice(0, questionCount);
@@ -1150,6 +1182,7 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
                   const st = e.target.value as StageType;
                   setStage(st);
                   setGrade((GRADES_BY_STAGE[st] || ALL_GRADES)[0]);
+                  resetScopedSelections();
                 }}
                 className="rounded-xl bg-white/10 border border-white/20 text-white px-2.5 py-2 font-bold [&>option]:text-slate-900"
               >
@@ -1159,7 +1192,10 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
               </select>
               <select
                 value={grade}
-                onChange={(e) => setGrade(e.target.value)}
+                onChange={(e) => {
+                  setGrade(e.target.value);
+                  resetScopedSelections();
+                }}
                 className="rounded-xl bg-white/10 border border-white/20 text-white px-2.5 py-2 font-bold [&>option]:text-slate-900"
               >
                 {(GRADES_BY_STAGE[stage] || ALL_GRADES).map((g) => (
@@ -1168,7 +1204,10 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
               </select>
               <select
                 value={subject}
-                onChange={(e) => setSubject(e.target.value)}
+                onChange={(e) => {
+                  setSubject(e.target.value);
+                  resetScopedSelections();
+                }}
                 className="rounded-xl bg-white/10 border border-white/20 text-white px-2.5 py-2 font-bold [&>option]:text-slate-900"
               >
                 {(settings.subjects && settings.subjects.length > 0 ? settings.subjects : SUBJECTS).map((s) => (
@@ -1213,8 +1252,12 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
                 }}
                 className="rounded-xl bg-white/10 border border-white/20 text-white px-2.5 py-2 font-bold [&>option]:text-slate-900"
               >
-                <option value="">بدون ملف (من المنهج العام)</option>
-                {libraryItems.slice(0, 30).map((it) => (
+                <option value="">
+                  {matchingLibrarySources.length === 0
+                    ? 'لا توجد ملفات أو منهج لهذه المرحلة والصف'
+                    : 'بدون ملف محدد (من المنهج المحدد)'}
+                </option>
+                {matchingLibrarySources.slice(0, 30).map((it) => (
                   <option key={it.id} value={it.id}>{it.title}</option>
                 ))}
               </select>
@@ -1330,6 +1373,7 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
                       setSystem('الدبلومة التربوية');
                       setSubject('التربوي');
                     }
+                    resetScopedSelections();
                   }}
                   className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-2"
                 >
@@ -1342,7 +1386,10 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
                 <label className="block font-semibold mb-1">الصف</label>
                 <select
                   value={grade}
-                  onChange={(e) => setGrade(e.target.value)}
+                  onChange={(e) => {
+                    setGrade(e.target.value);
+                    resetScopedSelections();
+                  }}
                   className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-2"
                 >
                   {(GRADES_BY_STAGE[stage] || ALL_GRADES).map((g) => (
@@ -1355,7 +1402,10 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
                 <div className="grid grid-cols-2 gap-1.5">
                   <select
                     value={subject}
-                    onChange={(e) => setSubject(e.target.value)}
+                    onChange={(e) => {
+                      setSubject(e.target.value);
+                      resetScopedSelections();
+                    }}
                     className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-2"
                   >
                     {(settings.subjects && settings.subjects.length > 0 ? settings.subjects : SUBJECTS).map((s) => (
@@ -1375,6 +1425,14 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
               </div>
             </div>
 
+            {stage === 'الدبلومة التربوية (التربوي)' && (
+              <div className="rounded-xl border border-[#C89B3C]/60 bg-[#0A192F] text-white px-3.5 py-2.5 text-xs leading-relaxed">
+                <strong className="text-[#D4AF37]">ملحوظة هامة لقسم التربوي:</strong>{' '}
+                بنك أسئلة <strong>تطبيقات تكنولوجيا التعلم</strong> الكامل (801 سؤالاً فريداً و26 امتحاناً جاهزاً للحل)، مع مصنع الامتحانات وتكرار الأخطاء، موجود داخل قائمة{' '}
+                <strong>«الدبلومة التربوية (خاص) ← الامتحانات»</strong>.
+              </div>
+            )}
+
             <div className="grid grid-cols-2 gap-3 text-xs">
               <input
                 type="text"
@@ -1392,118 +1450,123 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
               />
             </div>
 
-            {(approvedCurriculumEntries.length > 0 || designCatalog.length > 0) && (
-              <div className="rounded-2xl border border-emerald-200 dark:border-emerald-900/50 bg-emerald-50/40 dark:bg-emerald-950/15 p-3 space-y-2 text-xs">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  <div>
-                    <label className="block font-semibold text-emerald-900 dark:text-emerald-300 mb-1">
-                      ربط بدرس معتمد من مركز المناهج (اختياري)
-                    </label>
+            <div className="rounded-2xl border border-emerald-200 dark:border-emerald-900/50 bg-emerald-50/40 dark:bg-emerald-950/15 p-3 space-y-2 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div>
+                  <label className="block font-semibold text-emerald-900 dark:text-emerald-300 mb-1">
+                    ربط بدرس معتمد من مركز المناهج (خاص بالمرحلة والصف والمادة)
+                  </label>
+                  <select
+                    value={curriculumId}
+                    onChange={(e) => handleSelectApprovedCurriculum(e.target.value)}
+                    className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-2"
+                  >
+                    <option value="">
+                      {scopedApprovedCurriculumEntries.length === 0
+                        ? 'لا يوجد منهج معتمد لهذه المرحلة والصف والمادة'
+                        : 'بدون ربط مباشر (من المكتبة أو الإدخال الحر)'}
+                    </option>
+                    {scopedApprovedCurriculumEntries.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.academicYear} · {c.educationSystem} · {c.grade} · {c.subject} — {c.lesson} (v{c.activeVersionNumber})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-semibold text-emerald-900 dark:text-emerald-300 mb-1">
+                    السنة الدراسية وقالب الكتالوج الورقي
+                  </label>
+                  <div className="grid grid-cols-2 gap-1.5">
                     <select
-                      value={curriculumId}
-                      onChange={(e) => handleSelectApprovedCurriculum(e.target.value)}
-                      className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-2"
+                      value={academicYear}
+                      onChange={(e) => setAcademicYear(e.target.value)}
+                      className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-2"
                     >
-                      <option value="">بدون ربط مباشر (من المكتبة أو الإدخال الحر)</option>
-                      {approvedCurriculumEntries.map((c) => (
-                        <option key={c.id} value={c.id}>
-                          {c.academicYear} · {c.educationSystem} · {c.grade} · {c.subject} — {c.lesson} (v{c.activeVersionNumber})
-                        </option>
+                      {Array.from(new Set([...(settings.academicYears || []), ...DEFAULT_ACADEMIC_YEARS, academicYear].filter(Boolean))).map((y) => (
+                        <option key={y} value={y}>{y}</option>
                       ))}
                     </select>
-                  </div>
-                  <div>
-                    <label className="block font-semibold text-emerald-900 dark:text-emerald-300 mb-1">
-                      السنة الدراسية وقالب الكتالوج الورقي
-                    </label>
-                    <div className="grid grid-cols-2 gap-1.5">
-                      <select
-                        value={academicYear}
-                        onChange={(e) => setAcademicYear(e.target.value)}
-                        className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-2"
-                      >
-                        {Array.from(new Set([...(settings.academicYears || []), ...DEFAULT_ACADEMIC_YEARS, academicYear].filter(Boolean))).map((y) => (
-                          <option key={y} value={y}>{y}</option>
+                    <select
+                      value={designTemplateId}
+                      onChange={(e) => {
+                        const id = e.target.value;
+                        setDesignTemplateId(id);
+                        const tpl = designCatalog.find((d) => d.id === id);
+                        if (tpl?.paperDesign) {
+                          setCatalogPaperDesign(tpl.paperDesign);
+                          notify('info', `تم تطبيق قالب التصميم "${tpl.name}" على مسودة الورقة.`);
+                        } else {
+                          setCatalogPaperDesign(undefined);
+                        }
+                      }}
+                      className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-2"
+                    >
+                      <option value="">القالب الافتراضي للمنصة</option>
+                      {designCatalog
+                        .filter((t) => t.enabled)
+                        .map((t) => (
+                          <option key={t.id} value={t.id}>
+                            {t.name} ({t.outputType})
+                          </option>
                         ))}
-                      </select>
-                      <select
-                        value={designTemplateId}
-                        onChange={(e) => {
-                          const id = e.target.value;
-                          setDesignTemplateId(id);
-                          const tpl = designCatalog.find((d) => d.id === id);
-                          if (tpl?.paperDesign) {
-                            setCatalogPaperDesign(tpl.paperDesign);
-                            notify('info', `تم تطبيق قالب التصميم "${tpl.name}" على مسودة الورقة.`);
-                          } else {
-                            setCatalogPaperDesign(undefined);
-                          }
-                        }}
-                        className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-2"
-                      >
-                        <option value="">القالب الافتراضي للمنصة</option>
-                        {designCatalog
-                          .filter((t) => t.enabled)
-                          .map((t) => (
-                            <option key={t.id} value={t.id}>
-                              {t.name} ({t.outputType})
-                            </option>
-                          ))}
-                      </select>
-                    </div>
+                    </select>
                   </div>
                 </div>
-                {selectedCurriculumEntry && (
-                  <p className="text-[11px] text-emerald-800 dark:text-emerald-300 font-semibold">
-                    تم ربط الدرس المعتمد: {selectedCurriculumEntry.unit} — {selectedCurriculumEntry.lesson} (إصدار v{selectedCurriculumEntry.activeVersionNumber} · {selectedCurriculumEntry.sources?.length || 0} مصدر)
-                  </p>
-                )}
+              </div>
+              {selectedCurriculumEntry && (
+                <p className="text-[11px] text-emerald-800 dark:text-emerald-300 font-semibold">
+                  تم ربط الدرس المعتمد: {selectedCurriculumEntry.unit} — {selectedCurriculumEntry.lesson} (إصدار v{selectedCurriculumEntry.activeVersionNumber} · {selectedCurriculumEntry.sources?.length || 0} مصدر)
+                </p>
+              )}
 
-                {curriculumEntries.length > 0 && (
-                  <div className="pt-2 border-t border-emerald-200/70 dark:border-emerald-900/40 space-y-1.5">
-                    <div className="flex items-center justify-between text-[11px] font-bold text-emerald-900 dark:text-emerald-300">
-                      <span>تحديد متعدد من دروس ووحدات المنهج ({selectedCurriculumIds.length} محدد):</span>
-                      {selectedCurriculumIds.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => setSelectedCurriculumIds([])}
-                          className="text-rose-600 hover:underline"
-                        >
-                          مسح التحديد
-                        </button>
-                      )}
-                    </div>
-                    <div className="max-h-28 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-1">
-                      {curriculumEntries
-                        .filter((c) => c.subject === subject || selectedCurriculumIds.includes(c.id))
-                        .slice(0, 40)
-                        .map((c) => {
-                          const checked = selectedCurriculumIds.includes(c.id);
-                          return (
-                            <label
-                              key={c.id}
-                              className="flex items-center gap-1.5 rounded-lg border border-emerald-200 dark:border-emerald-800/60 bg-white/80 dark:bg-slate-900/60 px-2 py-1 text-[11px] cursor-pointer"
-                            >
-                              <input
-                                type="checkbox"
-                                checked={checked}
-                                onChange={() =>
-                                  setSelectedCurriculumIds((prev) =>
-                                    checked ? prev.filter((x) => x !== c.id) : [...prev, c.id]
-                                  )
-                                }
-                              />
-                              <span className="truncate font-medium">
-                                {c.unit} — {c.lesson}
-                              </span>
-                            </label>
-                          );
-                        })}
-                    </div>
+              <div className="pt-2 border-t border-emerald-200/70 dark:border-emerald-900/40 space-y-1.5">
+                <div className="flex items-center justify-between text-[11px] font-bold text-emerald-900 dark:text-emerald-300">
+                  <span>تحديد متعدد من دروس ووحدات المنهج ({selectedCurriculumIds.length} محدد):</span>
+                  {selectedCurriculumIds.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedCurriculumIds([])}
+                      className="text-rose-600 hover:underline"
+                    >
+                      مسح التحديد
+                    </button>
+                  )}
+                </div>
+                {scopedCurriculumEntries.length === 0 ? (
+                  <p className="rounded-lg border border-dashed border-amber-300/80 dark:border-amber-800/60 bg-amber-50/50 dark:bg-amber-950/20 px-3 py-2 text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                    لا يوجد منهج أو خطة دراسية مسجلة لـ ({stage} · {grade} · {subject}) حالياً.
+                  </p>
+                ) : (
+                  <div className="max-h-28 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-1">
+                    {scopedCurriculumEntries
+                      .slice(0, 40)
+                      .map((c) => {
+                        const checked = selectedCurriculumIds.includes(c.id);
+                        return (
+                          <label
+                            key={c.id}
+                            className="flex items-center gap-1.5 rounded-lg border border-emerald-200 dark:border-emerald-800/60 bg-white/80 dark:bg-slate-900/60 px-2 py-1 text-[11px] cursor-pointer"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() =>
+                                setSelectedCurriculumIds((prev) =>
+                                  checked ? prev.filter((x) => x !== c.id) : [...prev, c.id]
+                                )
+                              }
+                            />
+                            <span className="truncate font-medium">
+                              {c.unit} — {c.lesson}
+                            </span>
+                          </label>
+                        );
+                      })}
                   </div>
                 )}
               </div>
-            )}
+            </div>
 
             {/* Atomic Curriculum Lesson Selector ("النظام الذري لاختيار الدروس والوحدات") */}
             <div className="rounded-2xl border border-[#C89B3C]/45 bg-amber-50/35 dark:bg-amber-950/10 p-3.5 space-y-2.5">
@@ -1518,7 +1581,7 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
                   <button
                     type="button"
                     onClick={selectAllMatchingAtoms}
-                    disabled={libraryItems.length === 0}
+                    disabled={matchingLibrarySources.length === 0}
                     className="px-2 py-1 rounded-lg bg-[#0A192F] text-[#D4AF37] font-bold disabled:opacity-40"
                   >
                     تحديد كل الدروس
@@ -1544,23 +1607,27 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
                 </div>
               </div>
 
-              {matchingLibrarySources.length === 0 && libraryItems.length > 0 && (
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-white/80 dark:bg-slate-900/70 px-3 py-2 text-[11px] text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800">
-                  <span>لا توجد مصادر مسجلة لهذا الصف تحديداً — يتم عرض مصادر المكتبة البديلة.</span>
-                  <button
-                    type="button"
-                    onClick={() => setShowCrossGradeSources((v) => !v)}
-                    className="font-bold text-[#C89B3C] underline"
-                  >
-                    {showCrossGradeSources ? 'تقييد بالصف فقط' : 'عرض مصادر المادة في كل الصفوف'}
-                  </button>
+              {matchingLibrarySources.length === 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-white/80 dark:bg-slate-900/70 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-300 border border-amber-300/70 dark:border-amber-800/60 font-semibold">
+                  <span>لا يوجد منهج أو خطة دراسية أو ملفات خاصة بهذه المرحلة ({stage} · {grade} · {subject}) حالياً.</span>
+                  {libraryItems.some((item) => item.subject === subject) && (
+                    <button
+                      type="button"
+                      onClick={() => setShowCrossGradeSources((v) => !v)}
+                      className="font-bold text-[#C89B3C] underline"
+                    >
+                      {showCrossGradeSources ? 'تقييد بالصف فقط' : 'بحث يدوي في باقي صفوف المادة'}
+                    </button>
+                  )}
                 </div>
               )}
 
               <div className="max-h-72 overflow-y-auto space-y-2.5 pr-0.5">
                 {atomicUnits.length === 0 ? (
-                  <p className="text-xs text-slate-400 p-3 text-center">
-                    المكتبة فارغة حالياً — أضف كتباً أو نصوصاً من «مساعد ChatGPT للكتب والدروس» لتظهر هنا تلقائياً كذرات دروس.
+                  <p className="text-xs text-slate-500 p-3 text-center">
+                    {libraryItems.length === 0
+                      ? 'المكتبة فارغة حالياً — أضف كتباً أو نصوصاً من المكتبة لتظهر هنا تلقائياً كذرات دروس.'
+                      : `لا يوجد منهج أو ملفات مطابقة لـ (${stage} · ${grade} · ${subject}) — لن يتم عرض ملفات من مراحل أو مواد أخرى.`}
                   </p>
                 ) : (
                   atomicUnits.map((unitNode) => (

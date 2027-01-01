@@ -20,6 +20,7 @@ import {
   saveDiplomaCourse,
 } from '../../services/platformService';
 import { canAccessCourse, hasDiplomaPerm, type DiplomaSharedContext } from './diplomaTypes';
+import { LearningTechBundleBanner } from './LearningTechBundleBanner';
 
 interface DiplomaSharedCoursesViewProps {
   ctx: DiplomaSharedContext;
@@ -231,6 +232,8 @@ export const DiplomaSharedCoursesView: React.FC<DiplomaSharedCoursesViewProps> =
           </div>
         </div>
       </div>
+
+      <LearningTechBundleBanner ctx={ctx} compact />
 
       {/* Courses Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">

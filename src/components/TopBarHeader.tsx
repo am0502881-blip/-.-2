@@ -31,7 +31,11 @@ import {
 import { buildWhatsAppUrl } from '../lib/whatsapp';
 import type {
   Announcement,
+  BookletInventoryItem,
+  DiplomaCourse,
+  DiplomaExam,
   DiplomaJoinRequest,
+  DiplomaLesson,
   DiplomaSource,
   DiplomaTask,
   DiplomaTaskSubmission,
@@ -42,19 +46,30 @@ import type {
   JoinRequest,
   LibraryItem,
   MakeupRequest,
+  Payment,
   PaymentTransferRequest,
+  PlatformExpense,
   PlatformSettings,
+  QuestionBankItem,
   RewardRedemption,
+  ScheduleSlot,
   SecurityAlertEntry,
   SmartWhiteboard,
   Student,
   StudentQuestion,
+  VideoLesson,
 } from '../types';
 import { getLastSyncTimestamp, getPendingSyncOps, type PendingSyncOp } from '../lib/offlineSync';
 import {
   getBrowserNotificationPermission,
   requestBrowserNotificationPermission,
 } from '../lib/pushNotifications';
+import {
+  buildHighlightSegments,
+  getMatchTypeBadgeLabel,
+  scoreSearchFields,
+  type SearchMatchType,
+} from '../lib/universalSearchEngine';
 import { BrandEmblem, TeacherAvatar } from './TeacherBrand';
 import { PWAInstallButton } from './PWAInstallButton';
 import type { NavSection } from './DashboardView';
@@ -97,21 +112,42 @@ interface TopBarHeaderProps {
   rewardRedemptions: RewardRedemption[];
   paymentTransferRequests?: PaymentTransferRequest[];
   whiteboards?: SmartWhiteboard[];
+  questionBank?: QuestionBankItem[];
+  payments?: Payment[];
+  expenses?: PlatformExpense[];
+  schedule?: ScheduleSlot[];
+  booklets?: BookletInventoryItem[];
+  videoLessons?: VideoLesson[];
+  diplomaCourses?: DiplomaCourse[];
+  diplomaLessons?: DiplomaLesson[];
+  diplomaExams?: DiplomaExam[];
   diplomaJoinRequests?: DiplomaJoinRequest[];
   diplomaSources?: DiplomaSource[];
   diplomaTasks?: DiplomaTask[];
   diplomaTaskSubmissions?: DiplomaTaskSubmission[];
   securityAlerts?: SecurityAlertEntry[];
   onSelectLibraryItem?: (item: LibraryItem) => void;
-  onOpenSmartAssistant?: () => void;
+  onOpenSmartAssistant?: (initialPrompt?: string) => void;
   onOpenMap?: () => void;
 }
 
 interface SearchResultEntry {
   id: string;
-  category: 'pages' | 'students' | 'groups' | 'exams' | 'library';
+  category:
+    | 'pages'
+    | 'students'
+    | 'groups'
+    | 'exams'
+    | 'library'
+    | 'questions'
+    | 'finance'
+    | 'schedule'
+    | 'announcements';
   title: string;
   meta: string;
+  score: number;
+  matchType: SearchMatchType;
+  matchLabel: string;
   target: NavSection;
   subAction?: string;
   libraryItem?: LibraryItem;
@@ -161,6 +197,15 @@ export const TopBarHeader: React.FC<TopBarHeaderProps> = ({
   rewardRedemptions,
   paymentTransferRequests = [],
   whiteboards = [],
+  questionBank = [],
+  payments = [],
+  expenses = [],
+  schedule = [],
+  booklets = [],
+  videoLessons = [],
+  diplomaCourses = [],
+  diplomaLessons = [],
+  diplomaExams = [],
   diplomaJoinRequests = [],
   diplomaSources = [],
   diplomaTasks = [],
@@ -174,6 +219,7 @@ export const TopBarHeader: React.FC<TopBarHeaderProps> = ({
   const [searchFocused, setSearchFocused] = useState(false);
   const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [paletteSeedQuery, setPaletteSeedQuery] = useState('');
   const [notifOpen, setNotifOpen] = useState(false);
   const [syncOpen, setSyncOpen] = useState(false);
   const [themeMenuOpen, setThemeMenuOpen] = useState(false);
@@ -221,6 +267,7 @@ export const TopBarHeader: React.FC<TopBarHeaderProps> = ({
         closeAllMenus();
         setSearchFocused(false);
         setMobileSearchOpen(false);
+        setPaletteSeedQuery('');
         setCommandPaletteOpen((prev) => !prev);
       } else if (e.key === 'Escape') {
         setCommandPaletteOpen(false);
@@ -258,33 +305,45 @@ export const TopBarHeader: React.FC<TopBarHeaderProps> = ({
     setProfileMenuOpen(false);
   };
 
-  // Global Categorized Search (Permitted Sidebar Pages + Platform Data)
-  const searchResults = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return { pages: [], students: [], groups: [], exams: [], library: [] };
+  // Smart Ranked Global Search for TopBar Quick Dropdown (uses universalSearchEngine)
+  const searchSummary = useMemo(() => {
+    const rawQ = searchQuery.trim();
+    if (!rawQ) return { allHits: [] as SearchResultEntry[], totalCount: 0 };
 
-    const matchedPages: SearchResultEntry[] = [];
+    const hits: SearchResultEntry[] = [];
+
     for (const item of SIDEBAR_ITEMS) {
-      if (isSectionPermitted(item.targetSection) && item.label.toLowerCase().includes(q)) {
-        matchedPages.push({
-          id: `page_${item.id}`,
-          category: 'pages',
-          title: item.label,
-          meta: 'قسم رئيسي',
-          target: item.targetSection,
-          subAction: item.defaultSubAction,
-        });
+      if (isSectionPermitted(item.targetSection)) {
+        const m = scoreSearchFields(rawQ, [{ key: 'label', label: 'قسم', text: item.label, weight: 3.6 }]);
+        if (m) {
+          hits.push({
+            id: `page_${item.id}`,
+            category: 'pages',
+            title: item.label,
+            meta: 'قسم رئيسي',
+            score: m.score + 10,
+            matchType: m.matchType,
+            matchLabel: m.matchedLabel,
+            target: item.targetSection,
+            subAction: item.defaultSubAction,
+          });
+        }
       }
       for (const sub of item.subItems || []) {
-        if (
-          isSectionPermitted(sub.targetSection) &&
-          (sub.label.toLowerCase().includes(q) || item.label.toLowerCase().includes(q))
-        ) {
-          matchedPages.push({
+        if (!isSectionPermitted(sub.targetSection)) continue;
+        const m = scoreSearchFields(rawQ, [
+          { key: 'label', label: 'صفحة فرعية', text: sub.label, weight: 3.5 },
+          { key: 'parent', label: 'قسم رئيسي', text: item.label, weight: 1.6 },
+        ]);
+        if (m) {
+          hits.push({
             id: `sub_${sub.id}`,
             category: 'pages',
             title: sub.label,
             meta: item.label,
+            score: m.score,
+            matchType: m.matchType,
+            matchLabel: m.matchedLabel,
             target: sub.targetSection,
             subAction: sub.subAction,
           });
@@ -292,99 +351,203 @@ export const TopBarHeader: React.FC<TopBarHeaderProps> = ({
       }
     }
 
-    const matchedStudents: SearchResultEntry[] = isSectionPermitted('students')
-      ? students
-          .filter((s) => !s.isArchived)
-          .filter(
-            (s) =>
-              s.fullName.toLowerCase().includes(q) ||
-              (s.parentPhone && s.parentPhone.includes(q)) ||
-              (s.studentPhone && s.studentPhone.includes(q)) ||
-              s.grade.toLowerCase().includes(q)
-          )
-          .slice(0, 4)
-          .map((s) => ({
+    if (isSectionPermitted('students')) {
+      for (const s of students) {
+        const m = scoreSearchFields(rawQ, [
+          { key: 'name', label: 'الاسم', text: s.fullName, weight: 4.5 },
+          { key: 'phone', label: 'هاتف ولي الأمر', text: s.parentPhone, weight: 4, isPhone: true },
+          { key: 'sPhone', label: 'هاتف الطالب', text: s.studentPhone, weight: 4, isPhone: true },
+          { key: 'code', label: 'الكود', text: `${s.studentCode || ''} ${s.parentCode || ''}`, weight: 4, isCode: true },
+          { key: 'grade', label: 'الصف', text: `${s.stage} ${s.grade}`, weight: 1.8 },
+          { key: 'notes', label: 'ملاحظات', text: s.notes, weight: 1.4 },
+        ]);
+        if (m) {
+          hits.push({
             id: s.id,
             category: 'students',
             title: s.fullName,
-            meta: `${s.grade} · ${s.parentPhone || 'بدون هاتف'}`,
+            meta: `${s.grade}${s.parentPhone ? ` · ${s.parentPhone}` : ''}${s.isArchived ? ' · مؤرشف' : ''}`,
+            score: s.isArchived ? Math.max(10, m.score - 60) : m.score + 40,
+            matchType: m.matchType,
+            matchLabel: m.matchedLabel,
             target: 'students',
-          }))
-      : [];
+            subAction: 'profiles',
+          });
+        }
+      }
 
-    const matchedGroups: SearchResultEntry[] = isSectionPermitted('students')
-      ? groups
-          .filter(
-            (g) =>
-              g.name.toLowerCase().includes(q) ||
-              g.subject.toLowerCase().includes(q) ||
-              g.grade.toLowerCase().includes(q)
-          )
-          .slice(0, 4)
-          .map((g) => ({
+      for (const g of groups) {
+        const m = scoreSearchFields(rawQ, [
+          { key: 'name', label: 'اسم المجموعة', text: g.name, weight: 4.2 },
+          { key: 'meta', label: 'المادة والصف', text: `${g.subject} ${g.grade}`, weight: 2.3 },
+        ]);
+        if (m) {
+          hits.push({
             id: g.id,
             category: 'groups',
             title: g.name,
             meta: `${g.subject} · ${g.grade}`,
+            score: m.score + 10,
+            matchType: m.matchType,
+            matchLabel: m.matchedLabel,
             target: 'students',
             subAction: 'groups',
-          }))
-      : [];
+          });
+        }
+      }
+    }
 
-    const matchedExams: SearchResultEntry[] = isSectionPermitted('exams')
-      ? exams
-          .filter(
-            (ex) =>
-              ex.title.toLowerCase().includes(q) ||
-              ex.subject.toLowerCase().includes(q) ||
-              ex.grade.toLowerCase().includes(q)
-          )
-          .slice(0, 4)
-          .map((ex) => ({
+    if (isSectionPermitted('exams')) {
+      for (const ex of exams) {
+        const m = scoreSearchFields(rawQ, [
+          { key: 'title', label: 'الامتحان', text: ex.title, weight: 4.3 },
+          { key: 'meta', label: 'المادة والصف', text: `${ex.subject} ${ex.grade} ${ex.lesson || ''}`, weight: 2.2 },
+          { key: 'qs', label: 'داخل الأسئلة', text: (ex.questions || []).map((q) => q.prompt).join(' '), weight: 1.4 },
+        ]);
+        if (m) {
+          hits.push({
             id: ex.id,
             category: 'exams',
             title: ex.title,
             meta: `${ex.subject} · ${ex.totalMarks} درجة · ${ex.published ? 'منشور' : 'مسودة'}`,
+            score: m.score + 15,
+            matchType: m.matchType,
+            matchLabel: m.matchedLabel,
             target: 'exams',
             subAction: 'exams',
-          }))
-      : [];
+          });
+        }
+      }
+    }
 
-    const matchedLibrary: SearchResultEntry[] = isSectionPermitted('library')
-      ? libraryItems
-          .filter(
-            (item) =>
-              item.title.toLowerCase().includes(q) ||
-              (item.lesson && item.lesson.toLowerCase().includes(q)) ||
-              (item.unit && item.unit.toLowerCase().includes(q)) ||
-              item.subject.toLowerCase().includes(q)
-          )
-          .slice(0, 4)
-          .map((item) => ({
+    if (isSectionPermitted('library')) {
+      for (const item of libraryItems) {
+        const m = scoreSearchFields(rawQ, [
+          { key: 'title', label: 'العنوان', text: item.title, weight: 4.3 },
+          { key: 'meta', label: 'الدرس/الوحدة', text: `${item.lesson || ''} ${item.unit || ''} ${item.subject} ${item.grade}`, weight: 2.5 },
+          { key: 'body', label: 'داخل النص', text: item.extractedText, weight: 1.5 },
+        ]);
+        if (m) {
+          hits.push({
             id: item.id,
             category: 'library',
             title: item.title,
             meta: `${item.contentType} · ${item.subject} · ${item.lesson || item.grade}`,
+            score: m.score + 15,
+            matchType: m.matchType,
+            matchLabel: m.matchedLabel,
             target: 'library',
             libraryItem: item,
-          }))
-      : [];
+          });
+        }
+      }
+    }
 
+    if (isSectionPermitted('question_bank')) {
+      for (const qb of questionBank) {
+        const m = scoreSearchFields(rawQ, [
+          { key: 'prompt', label: 'السؤال', text: qb.prompt, weight: 3.9 },
+          { key: 'ans', label: 'الإجابة', text: qb.correctAnswer, weight: 2.8 },
+          { key: 'meta', label: 'المادة والدرس', text: `${qb.subject} ${qb.grade} ${qb.lesson || ''}`, weight: 2 },
+        ]);
+        if (m) {
+          hits.push({
+            id: qb.id,
+            category: 'questions',
+            title: qb.prompt.length > 72 ? `${qb.prompt.slice(0, 72)}…` : qb.prompt,
+            meta: `بنك الأسئلة · ${qb.subject}`,
+            score: m.score,
+            matchType: m.matchType,
+            matchLabel: m.matchedLabel,
+            target: 'question_bank',
+          });
+        }
+      }
+    }
+
+    if (isSectionPermitted('payments')) {
+      for (const p of payments) {
+        const m = scoreSearchFields(rawQ, [
+          { key: 'receipt', label: 'رقم الإيصال', text: p.receiptCode, weight: 4.3, isCode: true },
+          { key: 'student', label: 'الطالب', text: p.studentName, weight: 3.2 },
+          { key: 'month', label: 'الشهر', text: `${p.monthKey} ${p.method}`, weight: 2 },
+        ]);
+        if (m) {
+          hits.push({
+            id: p.id,
+            category: 'finance',
+            title: `${p.studentName || 'سداد'} — ${p.monthKey}`,
+            meta: `${p.paidAmount} / ${p.requiredAmount} ج.م`,
+            score: m.score,
+            matchType: m.matchType,
+            matchLabel: m.matchedLabel,
+            target: 'payments',
+          });
+        }
+      }
+    }
+
+    if (isSectionPermitted('schedule_attendance')) {
+      for (const slot of schedule) {
+        const m = scoreSearchFields(rawQ, [
+          { key: 'group', label: 'المجموعة', text: slot.groupName, weight: 3.5 },
+          { key: 'day', label: 'الموعد', text: `${slot.dayOfWeek} ${slot.startTime}`, weight: 3 },
+        ]);
+        if (m) {
+          hits.push({
+            id: slot.id,
+            category: 'schedule',
+            title: `${slot.groupName} — ${slot.dayOfWeek}`,
+            meta: `${slot.startTime} - ${slot.endTime}`,
+            score: m.score,
+            matchType: m.matchType,
+            matchLabel: m.matchedLabel,
+            target: 'schedule_attendance',
+          });
+        }
+      }
+    }
+
+    if (isSectionPermitted('announcements')) {
+      for (const ann of announcements) {
+        const m = scoreSearchFields(rawQ, [
+          { key: 'title', label: 'الإعلان', text: ann.title, weight: 3.8 },
+          { key: 'body', label: 'نص الإعلان', text: ann.body, weight: 1.9 },
+        ]);
+        if (m) {
+          hits.push({
+            id: ann.id,
+            category: 'announcements',
+            title: ann.title,
+            meta: `إعلان · ${ann.category}`,
+            score: m.score,
+            matchType: m.matchType,
+            matchLabel: m.matchedLabel,
+            target: 'announcements',
+          });
+        }
+      }
+    }
+
+    hits.sort((a, b) => b.score - a.score);
     return {
-      pages: matchedPages.slice(0, 5),
-      students: matchedStudents,
-      groups: matchedGroups,
-      exams: matchedExams,
-      library: matchedLibrary,
+      allHits: hits.slice(0, 8),
+      totalCount: hits.length,
     };
-  }, [searchQuery, students, groups, exams, libraryItems, isSectionPermitted]);
+  }, [
+    searchQuery,
+    students,
+    groups,
+    exams,
+    libraryItems,
+    questionBank,
+    payments,
+    schedule,
+    announcements,
+    isSectionPermitted,
+  ]);
 
-  const totalSearchHits =
-    searchResults.pages.length +
-    searchResults.students.length +
-    searchResults.groups.length +
-    searchResults.exams.length +
-    searchResults.library.length;
+  const totalSearchHits = searchSummary.totalCount;
 
   const handleSelectSearchResult = (entry: SearchResultEntry) => {
     if (entry.libraryItem && onSelectLibraryItem) {
@@ -688,52 +851,96 @@ export const TopBarHeader: React.FC<TopBarHeaderProps> = ({
     }
   }, [lastSyncAt]);
 
+  const openFullPaletteWithQuery = (seed = '') => {
+    closeAllMenus();
+    setSearchFocused(false);
+    setMobileSearchOpen(false);
+    setPaletteSeedQuery(seed);
+    setCommandPaletteOpen(true);
+  };
+
   const renderSearchDropdown = () => {
     if (!searchQuery.trim()) return null;
+    const catLabels: Record<SearchResultEntry['category'], string> = {
+      pages: 'قسم',
+      students: 'طالب',
+      groups: 'مجموعة',
+      exams: 'امتحان',
+      library: 'مكتبة',
+      questions: 'سؤال',
+      finance: 'دفع',
+      schedule: 'حصة',
+      announcements: 'إعلان',
+    };
     return (
-      <div className="absolute top-full right-0 left-0 mt-1.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1B30] shadow-xl p-2 z-50 max-h-[65vh] overflow-y-auto">
-        {totalSearchHits === 0 ? (
-          <p className="py-6 text-center text-xs text-slate-500 dark:text-slate-400">
-            لا توجد نتائج مطابقة لـ «{searchQuery}»
-          </p>
+      <div className="absolute top-full right-0 left-0 mt-1.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1B30] shadow-2xl p-2 z-50 max-h-[70vh] overflow-y-auto">
+        {searchSummary.allHits.length === 0 ? (
+          <div className="py-5 px-3 text-center space-y-2.5">
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              لا توجد نتائج سريعة لـ «{searchQuery}»
+            </p>
+            <button
+              type="button"
+              onClick={() => openFullPaletteWithQuery(searchQuery)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#0A192F] dark:bg-[#C89B3C] text-[#D4AF37] dark:text-[#0A192F] px-3 py-1.5 text-[11px] font-bold"
+            >
+              <Search className="w-3.5 h-3.5" />
+              <span>ابحث بعمق في المذكرات والدبلومة وكل السجلات</span>
+            </button>
+          </div>
         ) : (
-          <div className="space-y-2">
-            {(
-              [
-                { key: 'pages', label: 'الصفحات والأقسام', icon: Compass, items: searchResults.pages },
-                { key: 'students', label: 'الطلاب', icon: Users, items: searchResults.students },
-                { key: 'groups', label: 'المجموعات', icon: GraduationCap, items: searchResults.groups },
-                { key: 'exams', label: 'الامتحانات', icon: FileSpreadsheet, items: searchResults.exams },
-                { key: 'library', label: 'المكتبة والدروس', icon: BookOpen, items: searchResults.library },
-              ] as const
-            ).map(
-              (group) =>
-                group.items.length > 0 && (
-                  <div key={group.key}>
-                    <div className="px-2.5 py-1 flex items-center gap-1.5 text-[11px] font-bold text-slate-500 dark:text-slate-400">
-                      <group.icon className="w-3.5 h-3.5 text-[#C89B3C]" />
-                      <span>{group.label}</span>
+          <div className="space-y-1.5">
+            <div className="px-2.5 py-1 flex items-center justify-between text-[11px] font-bold text-slate-500 dark:text-slate-400">
+              <span className="text-[#8A6518] dark:text-[#D4AF37]">الأفضل مطابقة</span>
+              <span className="font-mono text-[10px] tabular-nums">{totalSearchHits} نتيجة</span>
+            </div>
+            <div className="space-y-0.5">
+              {searchSummary.allHits.map((item) => {
+                const segs = buildHighlightSegments(item.title, searchQuery);
+                const hint = getMatchTypeBadgeLabel(item.matchType, item.matchLabel);
+                return (
+                  <button
+                    key={`${item.category}_${item.id}`}
+                    type="button"
+                    onClick={() => handleSelectSearchResult(item)}
+                    className="w-full text-right px-3 py-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800/80 transition-colors flex items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <p className="text-xs font-semibold text-slate-900 dark:text-white truncate">
+                        {segs.map((s, idx) =>
+                          s.highlight ? (
+                            <mark
+                              key={idx}
+                              className="rounded px-0.5 bg-[#D4AF37]/30 text-[#0A192F] dark:text-[#FCE7A2] font-bold"
+                            >
+                              {s.text}
+                            </mark>
+                          ) : (
+                            <React.Fragment key={idx}>{s.text}</React.Fragment>
+                          )
+                        )}
+                      </p>
+                      <p className="text-[10px] text-slate-500 dark:text-slate-400 truncate tabular-nums">
+                        {catLabels[item.category]} · {item.meta}
+                      </p>
                     </div>
-                    <div className="space-y-0.5">
-                      {group.items.map((item) => (
-                        <button
-                          key={`${item.category}_${item.id}`}
-                          type="button"
-                          onClick={() => handleSelectSearchResult(item)}
-                          className="w-full text-right px-3 py-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800/80 transition-colors flex items-center justify-between gap-2"
-                        >
-                          <span className="text-xs font-semibold text-slate-900 dark:text-white truncate">
-                            {item.title}
-                          </span>
-                          <span className="text-[11px] text-slate-500 dark:text-slate-400 truncate shrink-0 max-w-[45%] tabular-nums">
-                            {item.meta}
-                          </span>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )
-            )}
+                    <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 shrink-0 max-w-[38%] truncate">
+                      {hint}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+            <button
+              type="button"
+              onClick={() => openFullPaletteWithQuery(searchQuery)}
+              className="w-full mt-1 rounded-lg border border-[#C89B3C]/40 bg-[#C89B3C]/10 hover:bg-[#C89B3C]/20 text-[#0A192F] dark:text-[#D4AF37] py-2 px-3 text-[11px] font-bold flex items-center justify-center gap-1.5 transition-colors"
+            >
+              <Search className="w-3.5 h-3.5" />
+              <span className="tabular-nums">
+                فتح البحث الشامل وعرض كل الاختيارات ({totalSearchHits})
+              </span>
+            </button>
           </div>
         )}
       </div>
@@ -848,7 +1055,13 @@ export const TopBarHeader: React.FC<TopBarHeaderProps> = ({
               setSearchQuery(e.target.value);
               setSearchFocused(true);
             }}
-            placeholder="بحث شامل: طالب، مجموعة، امتحان، أو درس..."
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && searchQuery.trim()) {
+                e.preventDefault();
+                openFullPaletteWithQuery(searchQuery);
+              }
+            }}
+            placeholder="بحث شامل: طالب، هاتف، كود، سؤال، درس، إيصال..."
             className="w-full h-9 pr-9 pl-20 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0D1B30] text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-[#C89B3C] transition-colors"
           />
           {searchQuery ? (
@@ -863,12 +1076,8 @@ export const TopBarHeader: React.FC<TopBarHeaderProps> = ({
           ) : null}
           <button
             type="button"
-            onClick={() => {
-              closeAllMenus();
-              setSearchFocused(false);
-              setCommandPaletteOpen(true);
-            }}
-            title="فتح لوحة الأوامر السريعة (Ctrl+K)"
+            onClick={() => openFullPaletteWithQuery(searchQuery)}
+            title="فتح البحث الشامل ولوحة الأوامر السريعة (Ctrl+K)"
             className="absolute left-1.5 px-1.5 py-0.5 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0A192F] text-[10px] font-mono text-slate-500 dark:text-slate-300 hover:border-[#C89B3C] hover:text-[#C89B3C]"
           >
             Ctrl+K
@@ -1309,7 +1518,13 @@ export const TopBarHeader: React.FC<TopBarHeaderProps> = ({
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="بحث شامل: طالب، مجموعة، امتحان، أو درس..."
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && searchQuery.trim()) {
+                  e.preventDefault();
+                  openFullPaletteWithQuery(searchQuery);
+                }
+              }}
+              placeholder="بحث شامل: طالب، هاتف، كود، سؤال، درس، إيصال..."
               className="w-full h-10 pr-9 pl-9 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0D1B30] text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#C89B3C]"
             />
             <button
@@ -1339,6 +1554,23 @@ export const TopBarHeader: React.FC<TopBarHeaderProps> = ({
         groups={groups}
         exams={exams}
         libraryItems={libraryItems}
+        questionBank={questionBank}
+        payments={payments}
+        expenses={expenses}
+        schedule={schedule}
+        announcements={announcements}
+        joinRequests={joinRequests}
+        makeupRequests={makeupRequests}
+        studentQuestions={studentQuestions}
+        booklets={booklets}
+        videoLessons={videoLessons}
+        whiteboards={whiteboards}
+        diplomaCourses={diplomaCourses}
+        diplomaLessons={diplomaLessons}
+        diplomaSources={diplomaSources}
+        diplomaTasks={diplomaTasks}
+        diplomaExams={diplomaExams}
+        initialQuery={paletteSeedQuery}
         onSelectLibraryItem={onSelectLibraryItem}
         onOpenSmartAssistant={onOpenSmartAssistant}
         onManualSync={onManualSync}

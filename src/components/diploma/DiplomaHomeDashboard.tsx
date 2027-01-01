@@ -32,6 +32,7 @@ import {
   TASK_STATUS_META,
   type DiplomaSharedContext,
 } from './diplomaTypes';
+import { LearningTechBundleBanner } from './LearningTechBundleBanner';
 
 interface DiplomaHomeDashboardProps {
   ctx: DiplomaSharedContext;
@@ -423,6 +424,9 @@ export const DiplomaHomeDashboard: React.FC<DiplomaHomeDashboardProps> = ({ ctx 
           )}
         </div>
       </div>
+
+      {/* تطبيقات تكنولوجيا التعلم — 801 سؤال · 26 امتحان جاهز */}
+      {canSeeExams && <LearningTechBundleBanner ctx={ctx} />}
 
       {/* Notification Center Drawer */}
       {notificationsOpen && (

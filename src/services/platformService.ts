@@ -118,6 +118,7 @@ import {
   type DiplomaExam,
   type DiplomaFocusPoint,
   type DiplomaInvite,
+  type DiplomaMcqQuestion,
   type DiplomaJoinRequest,
   type DiplomaJoinRequestStatus,
   type DiplomaLesson,
@@ -7940,7 +7941,8 @@ export async function recordRichDiplomaAttempt(params: {
   existingMistakes: DiplomaMistake[];
   ownerUid?: string;
   ownerName?: string;
-}): Promise<{ attempt: DiplomaAttempt; newMistakesAdded: number }> {
+  onImmediateAttempt?: (attempt: DiplomaAttempt) => void;
+}): Promise<{ attempt: DiplomaAttempt; newMistakesAdded: number; masteredCount: number; updatedMistakes: DiplomaMistake[] }> {
   const now = new Date().toISOString();
   const uid = params.ownerUid || auth.currentUser?.uid || '';
   const uName = params.ownerName || auth.currentUser?.displayName || 'عضو الدبلومة';
@@ -8125,6 +8127,9 @@ export async function recordRichDiplomaAttempt(params: {
     createdAt: now,
   });
 
+  // Deliver graded result synchronously so exam submission feels instantaneous
+  params.onImmediateAttempt?.(attempt);
+
   await persistDoc('diplomaAttempts', attempt.id, attempt as unknown as Record<string, unknown>, `تسليم امتحان: ${attempt.examTitle}`);
   if (uid) {
     const basePts = isOfficial
@@ -8143,14 +8148,24 @@ export async function recordRichDiplomaAttempt(params: {
   }
 
   let newMistakesAdded = 0;
-  const mistakeHashes = new Set(params.existingMistakes.map((m) => m.questionHash));
+  let masteredCount = 0;
+  const mistakesByHash = new Map<string, DiplomaMistake>();
+  for (const m of params.existingMistakes) {
+    mistakesByHash.set(m.questionHash, m);
+  }
+  const changedMistakes = new Map<string, DiplomaMistake>();
+
   for (let i = 0; i < activeQuestions.length; i++) {
     const q = activeQuestions[i];
     const b = breakdown[i];
-    if (!b.isCorrect && (q.questionType || 'mcq') !== 'essay' && (q.questionType || 'mcq') !== 'short_answer') {
-      const qHash = computeDiplomaQuestionHash(q.prompt);
-      if (!mistakeHashes.has(qHash)) {
-        await saveDiplomaMistake({
+    const qType = q.questionType || 'mcq';
+    if (qType === 'essay' || qType === 'short_answer') continue;
+    const qHash = computeDiplomaQuestionHash(q.prompt);
+    const existing = mistakesByHash.get(qHash);
+
+    if (!b.isCorrect) {
+      if (!existing) {
+        const created: DiplomaMistake = {
           id: makeId('dmis'),
           questionHash: qHash,
           departmentId: params.exam.departmentId,
@@ -8172,14 +8187,53 @@ export async function recordRichDiplomaAttempt(params: {
           lastWrongAt: now,
           createdAt: now,
           updatedAt: now,
-        });
-        mistakeHashes.add(qHash);
+        };
+        await saveDiplomaMistake(created);
+        mistakesByHash.set(qHash, created);
+        changedMistakes.set(created.id, created);
         newMistakesAdded += 1;
+      } else {
+        const updated: DiplomaMistake = {
+          ...existing,
+          options:
+            q.options && q.options.length >= 2 ? q.options.slice(0, 4) : existing.options,
+          correctIndex: Math.max(0, q.correctIndex ?? existing.correctIndex ?? 0),
+          correctAnswer: b.correctAnswer || existing.correctAnswer,
+          lastChosenAnswer: b.chosenAnswer,
+          wrongCount: (existing.wrongCount || 1) + 1,
+          consecutiveCorrect: 0,
+          status: 'active_reminder',
+          pinned: true,
+          lastWrongAt: now,
+          updatedAt: now,
+        };
+        await saveDiplomaMistake(updated);
+        mistakesByHash.set(qHash, updated);
+        changedMistakes.set(updated.id, updated);
       }
+    } else if (existing && existing.status === 'active_reminder') {
+      const nextConsec = (existing.consecutiveCorrect || 0) + 1;
+      const isNowMastered = nextConsec >= 2;
+      const updated: DiplomaMistake = {
+        ...existing,
+        consecutiveCorrect: nextConsec,
+        status: isNowMastered ? 'mastered' : 'active_reminder',
+        pinned: !isNowMastered,
+        updatedAt: now,
+      };
+      await saveDiplomaMistake(updated);
+      mistakesByHash.set(qHash, updated);
+      changedMistakes.set(updated.id, updated);
+      if (isNowMastered) masteredCount += 1;
     }
   }
 
-  return { attempt, newMistakesAdded };
+  const updatedMistakes = [
+    ...Array.from(changedMistakes.values()),
+    ...params.existingMistakes.filter((m) => !changedMistakes.has(m.id)),
+  ];
+
+  return { attempt, newMistakesAdded, masteredCount, updatedMistakes };
 }
 
 export async function fetchDiplomaFocusPoints(payload: {
@@ -8317,6 +8371,9 @@ export async function generateDiplomaMcqExam(payload: {
   questionCount: number;
   mode: 'standard' | 'mistakes_drill' | 'pre_diploma';
   questionStyle?: 'mcq4' | 'true_false' | 'mixed';
+  exactMcqCount?: number;
+  exactTrueFalseCount?: number;
+  avoidPrompts?: string[];
   dueMistakes: DiplomaMistake[];
 }): Promise<{
   questions: DiplomaExam['questions'];
@@ -8469,6 +8526,41 @@ export async function reinforceDiplomaMistakeWithAi(mistake: DiplomaMistake): Pr
     throw new Error(data.error || 'تعذر توليد ملاحظة التثبيت.');
   }
   return data.reinforcementNote || '';
+}
+
+export async function rephraseDiplomaExamWithAi(params: {
+  examTitle: string;
+  courseName?: string;
+  questions: DiplomaMcqQuestion[];
+}): Promise<DiplomaMcqQuestion[]> {
+  const headers = await getAuthHeader();
+  const resp = await fetch('/api/diploma/rephrase-exam', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify({
+      examTitle: params.examTitle,
+      courseName: params.courseName,
+      questions: params.questions.map((q) => ({
+        id: q.id,
+        questionType: q.questionType || 'mcq',
+        prompt: q.prompt,
+        options: q.options,
+        correctIndex: q.correctIndex,
+        correctAnswer: q.correctAnswer,
+        explanation: q.explanation,
+        focusTip: q.focusTip,
+        marks: q.marks || 1,
+      })),
+    }),
+  });
+  const data = await safeParseJsonResponse<{ error?: string; questions?: DiplomaMcqQuestion[] }>(resp);
+  if (!resp.ok) {
+    throw new Error(data.error || 'تعذر إعادة صياغة أسئلة الامتحان.');
+  }
+  if (!Array.isArray(data.questions) || data.questions.length === 0) {
+    throw new Error('لم ترجع أسئلة معادة الصياغة، حاول مرة أخرى.');
+  }
+  return data.questions;
 }
 
 export async function exportDiplomaStudyDocx(payload: {

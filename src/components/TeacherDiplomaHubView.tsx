@@ -81,6 +81,13 @@ import { PlatformUserGuideView } from './PlatformUserGuideView';
 import { PosterStudioView } from './PosterStudioView';
 import type { PosterLaunchPrefill } from '../types/poster';
 import { DEFAULT_PLATFORM_SETTINGS } from '../services/platformService';
+import {
+  buildLearningTechDiplomaBundle,
+  LEARNING_TECH_APPS_QUESTIONS,
+  LEARNING_TECH_COURSE_ID,
+  LEARNING_TECH_COURSE_NAME,
+  LEARNING_TECH_EXAM_COUNT,
+} from '../data/learningTechAppsQuestions';
 
 interface TeacherDiplomaHubViewProps {
   tracks?: DiplomaTrack[];
@@ -218,15 +225,27 @@ export const TeacherDiplomaHubView: React.FC<TeacherDiplomaHubViewProps> = ({
 
   useEffect(() => {
     if (!subAction) return;
+    if (subAction === 'mistakes') {
+      setPreselectedExamScope({
+        openSelfExam: true,
+        openMistakesTab: true,
+        nonce: Date.now(),
+      });
+      setSection('exams');
+      return;
+    }
     const mapped: Record<string, DiplomaHubSection> = {
       home: 'home',
+      overview: 'home',
       tracks_depts: 'tracks_depts',
       shared_courses: 'shared_courses',
       course_workspace: 'course_workspace',
       libraries: 'libraries',
+      sources: 'libraries',
       videos_whiteboard: 'videos_whiteboard',
       poster_studio: 'poster_studio',
       exams: 'exams',
+      bubble_exam: 'exams',
       tasks: 'tasks',
       community: 'community',
       competitions: 'competitions',
@@ -274,7 +293,8 @@ export const TeacherDiplomaHubView: React.FC<TeacherDiplomaHubViewProps> = ({
           })),
     [departments]
   );
-  const effectiveCourses = useMemo<DiplomaCourse[]>(
+  const rawCoursesList = courses || [];
+  const baseEffectiveCourses = useMemo<DiplomaCourse[]>(
     () =>
       courses && courses.length > 0
         ? courses
@@ -285,6 +305,53 @@ export const TeacherDiplomaHubView: React.FC<TeacherDiplomaHubViewProps> = ({
           })),
     [courses]
   );
+
+  // Track real cloud persistence (Firestore props only — never inflated by bundled fallback)
+  const ltaPersistedStatus = useMemo(() => {
+    const courseSaved = rawCoursesList.some((c) => c.id === LEARNING_TECH_COURSE_ID);
+    const examsCount = exams.filter((e) => e.id.startsWith('dexm_lta_v2_')).length;
+    const questionsCount = questionBank.filter((q) => q.id.startsWith('dbkq_lta_')).length;
+    return {
+      courseSaved,
+      examsCount,
+      questionsCount,
+      totalExams: LEARNING_TECH_EXAM_COUNT,
+      totalQuestions: LEARNING_TECH_APPS_QUESTIONS.length,
+    };
+  }, [rawCoursesList, exams, questionBank]);
+
+  // Built-in fallback bundle so تطبيقات تكنولوجيا التعلم (801Q · 26 exams) is always visible & solvable
+  const ltaPreviewBundle = useMemo(() => {
+    const allDeptIds = effectiveDepartments
+      .filter((d) => !d.isShared && !d.archived)
+      .map((d) => d.id);
+    return buildLearningTechDiplomaBundle({
+      createdByUid: currentUserUid || 'system',
+      createdByName: currentUserName || 'بنك المنصة الجاهز',
+      isOwner: true,
+      allDepartmentIds: allDeptIds,
+      publishOfficially: true,
+    });
+  }, [effectiveDepartments, currentUserUid, currentUserName]);
+
+  const effectiveCourses = useMemo<DiplomaCourse[]>(() => {
+    if (baseEffectiveCourses.some((c) => c.id === LEARNING_TECH_COURSE_ID)) {
+      return baseEffectiveCourses;
+    }
+    return [...baseEffectiveCourses, ltaPreviewBundle.course];
+  }, [baseEffectiveCourses, ltaPreviewBundle.course]);
+
+  const effectiveQuestionBank = useMemo<DiplomaBankQuestion[]>(() => {
+    const existingIds = new Set(questionBank.map((q) => q.id));
+    const missing = ltaPreviewBundle.bankQuestions.filter((q) => !existingIds.has(q.id));
+    return missing.length > 0 ? [...questionBank, ...missing] : questionBank;
+  }, [questionBank, ltaPreviewBundle.bankQuestions]);
+
+  const effectiveExams = useMemo<DiplomaExam[]>(() => {
+    const existingIds = new Set(exams.map((e) => e.id));
+    const missing = ltaPreviewBundle.exams.filter((e) => !existingIds.has(e.id));
+    return missing.length > 0 ? [...exams, ...missing] : exams;
+  }, [exams, ltaPreviewBundle.exams]);
 
   const previewAdminMember = useMemo(
     () =>
@@ -382,9 +449,9 @@ export const TeacherDiplomaHubView: React.FC<TeacherDiplomaHubViewProps> = ({
     courses: effectiveCourses,
     units,
     lessons,
-    questionBank,
+    questionBank: effectiveQuestionBank,
     sources,
-    exams,
+    exams: effectiveExams,
     attempts,
     departmentAttempts,
     mistakes,
@@ -428,6 +495,18 @@ export const TeacherDiplomaHubView: React.FC<TeacherDiplomaHubViewProps> = ({
     onPatchLocalState,
     onRefresh,
     notify,
+    ltaPersistedStatus,
+    rawDiplomaCourses: rawCoursesList,
+    rawDiplomaQuestionBank: questionBank,
+    rawDiplomaExams: exams,
+    onOpenLearningTechExams: () => {
+      setPreselectedExamScope({
+        courseId: LEARNING_TECH_COURSE_ID,
+        courseName: LEARNING_TECH_COURSE_NAME,
+        nonce: Date.now(),
+      });
+      setSection('exams');
+    },
     openCourseWorkspace,
     navigateHubSection: setSection,
     launchScopedExam,

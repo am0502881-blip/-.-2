@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Award,
@@ -52,6 +52,7 @@ import {
   parseDiplomaExamTextWithAi,
   recordRichDiplomaAttempt,
   reinforceDiplomaMistakeWithAi,
+  rephraseDiplomaExamWithAi,
   saveDiplomaBankQuestion,
   saveDiplomaExam,
   saveDiplomaSource,
@@ -59,6 +60,10 @@ import {
   sendScopedDiplomaNotification,
   transitionDiplomaApprovalStatus,
 } from '../../services/platformService';
+import {
+  LEARNING_TECH_COURSE_ID,
+} from '../../data/learningTechAppsQuestions';
+import { LearningTechBundleBanner } from './LearningTechBundleBanner';
 import { copyTextSafely, getShareableAppOrigin } from '../../lib/clipboard';
 import {
   buildDiplomaExamAlertWhatsAppMessage,
@@ -67,10 +72,12 @@ import {
 } from '../../lib/whatsapp';
 import { DiplomaPrintTemplates, type DiplomaPrintPayload } from './DiplomaPrintTemplates';
 import { DiplomaAdminAnalyticsModal } from './DiplomaAdminAnalyticsModal';
+import { DiplomaBatchExamFactoryModal } from './DiplomaBatchExamFactoryModal';
 import {
   APPROVAL_STATUS_LABELS,
   canAccessCourse,
   canAccessDepartment,
+  doesDiplomaCourseMatchDepartment,
   doesDiplomaSourceMatchCourse,
   hasDiplomaPerm,
   isSourceExamEligible,
@@ -160,6 +167,13 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
   const [restoredFromDraft, setRestoredFromDraft] = useState(false);
   const [submittingExam, setSubmittingExam] = useState(false);
   const [lastAttempt, setLastAttempt] = useState<DiplomaAttempt | null>(null);
+  const [lastAttemptQuestions, setLastAttemptQuestions] = useState<DiplomaMcqQuestion[]>([]);
+  const [lastAttemptSourceExam, setLastAttemptSourceExam] = useState<DiplomaExam | null>(null);
+  const [rephrasingExamId, setRephrasingExamId] = useState<string | null>(null);
+  const [showExitConfirm, setShowExitConfirm] = useState(false);
+  const [resultOverlayOpen, setResultOverlayOpen] = useState(false);
+  const [resultReviewTab, setResultReviewTab] = useState<'mistakes' | 'correct' | 'all'>('mistakes');
+  const autoSubmittedExamIdRef = useRef<string | null>(null);
 
   // Official Exam Builder Modal
   const [builderOpen, setBuilderOpen] = useState(false);
@@ -180,10 +194,12 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
   const [exSourceFolderFilter, setExSourceFolderFilter] = useState('all');
   const [selectedBankIds, setSelectedBankIds] = useState<string[]>([]);
   const [selectedSourceIds, setSelectedSourceIds] = useState<string[]>([]);
-  const [genFromFilesCount, setGenFromFilesCount] = useState(10);
-  const [genFromFilesStyle, setGenFromFilesStyle] = useState<'mcq4' | 'true_false' | 'mixed'>('mcq4');
-  const [genIncludeMistakes, setGenIncludeMistakes] = useState(false);
+  const [genFromFilesCount, setGenFromFilesCount] = useState(30);
+  const [genFromFilesStyle, setGenFromFilesStyle] = useState<'mcq4' | 'true_false' | 'mixed'>('mixed');
+  const [genIncludeMistakes, setGenIncludeMistakes] = useState(true);
   const [generatingFromFiles, setGeneratingFromFiles] = useState(false);
+  const [batchFactoryOpen, setBatchFactoryOpen] = useState(false);
+  const [bankVisibleLimit, setBankVisibleLimit] = useState(80);
   const [builderDirectText, setBuilderDirectText] = useState('');
   const [builderDirectFileName, setBuilderDirectFileName] = useState('');
   const [builderExtractingFile, setBuilderExtractingFile] = useState(false);
@@ -228,9 +244,9 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
   const [selfCourseId, setSelfCourseId] = useState('');
   const [selfFolderFilter, setSelfFolderFilter] = useState<string>('all');
   const [selectedSelfSourceIds, setSelectedSelfSourceIds] = useState<string[]>([]);
-  const [selfCount, setSelfCount] = useState(5);
+  const [selfCount, setSelfCount] = useState(15);
   const [selfDiff, setSelfDiff] = useState<'easy' | 'medium' | 'hard' | 'mixed'>('medium');
-  const [selfTypes, setSelfTypes] = useState<DiplomaQuestionType[]>(['mcq', 'true_false', 'short_answer']);
+  const [selfTypes, setSelfTypes] = useState<DiplomaQuestionType[]>(['mcq', 'true_false']);
   const [generatingSelf, setGeneratingSelf] = useState(false);
   const [selfDirectText, setSelfDirectText] = useState('');
   const [selfDirectFileName, setSelfDirectFileName] = useState('');
@@ -337,26 +353,45 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
       }
       setBuilderStrictCourseFilter(true);
       setBuilderOpen(true);
-    } else if (scope.openSelfExam) {
+    } else if (scope.openSelfExam || scope.openMistakesTab) {
       setActiveTab('student_self');
       if (matchedCourse) setSelfCourseId(matchedCourse.id);
       if (eligibleScopeIds.length > 0) {
         setSelectedSelfSourceIds(eligibleScopeIds);
       }
+    } else if (matchedCourse || scope.courseId) {
+      setActiveTab('official');
+      setExamSubjectFilter(matchedCourse?.id || scope.courseId || 'all');
+      if (matchedCourse) setPullCourseId(matchedCourse.id);
     }
   }, [ctx.preselectedExamScope?.nonce]);
 
+  const builderFilteredCourses = useMemo(() => {
+    if (!exDeptId) return accessibleCourses;
+    return accessibleCourses.filter((c) =>
+      doesDiplomaCourseMatchDepartment(c, exDeptId, ctx.departments)
+    );
+  }, [accessibleCourses, exDeptId, ctx.departments]);
+
   const builderFolderOptions = useMemo(() => {
-    const selectedCourse = accessibleCourses.find((c) => c.id === exCourseId);
+    if (exDeptId && builderFilteredCourses.length === 0 && !exCourseId) return [] as string[];
+    const selectedCourse = builderFilteredCourses.find((c) => c.id === exCourseId);
+    if (exCourseId && !selectedCourse) return [] as string[];
     const folders = new Set<string>(selectedCourse?.librarySections || []);
     ctx.sources.forEach((s) => {
       if (!isSourceExamEligible(s)) return;
-      if (exDeptId && s.departmentId && s.departmentId !== exDeptId) return;
-      if (selectedCourse && !doesDiplomaSourceMatchCourse(s, selectedCourse)) return;
+      if (selectedCourse) {
+        if (!doesDiplomaSourceMatchCourse(s, selectedCourse)) return;
+        if (exDeptId && s.departmentId && s.departmentId !== exDeptId) return;
+      } else if (exDeptId && s.departmentId !== exDeptId) {
+        return;
+      } else if (!exDeptId && !selectedCourse) {
+        return;
+      }
       if (s.folderSection?.trim()) folders.add(s.folderSection.trim());
     });
     return Array.from(folders);
-  }, [ctx.sources, accessibleCourses, exCourseId, exDeptId]);
+  }, [ctx.sources, builderFilteredCourses, exCourseId, exDeptId]);
 
   const pullActiveCourse = useMemo(
     () => accessibleCourses.find((c) => c.id === pullCourseId) || accessibleCourses[0] || null,
@@ -388,16 +423,28 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
   }, [ctx, pullActiveCourse, pullFolderSection]);
 
   const accessibleBuilderSources = useMemo(() => {
-    const selectedCourse = accessibleCourses.find((c) => c.id === exCourseId);
+    const selectedCourse = builderFilteredCourses.find((c) => c.id === exCourseId);
+    if (builderStrictCourseFilter) {
+      if (!exCourseId && !exDeptId) return [] as DiplomaSource[];
+      if (exCourseId && !selectedCourse) return [] as DiplomaSource[];
+      if (exDeptId && !exCourseId && builderFilteredCourses.length === 0) {
+        return ctx.sources.filter(
+          (s) =>
+            (isSourceExamEligible(s) || s.createdByUid === ctx.currentUserUid) &&
+            s.departmentId === exDeptId &&
+            canAccessDepartment(ctx, s.departmentId)
+        );
+      }
+    }
     const filtered = ctx.sources.filter((s) => {
       if (!isSourceExamEligible(s) && s.createdByUid !== ctx.currentUserUid) return false;
       if (s.departmentId && !canAccessDepartment(ctx, s.departmentId)) return false;
       if (builderStrictCourseFilter) {
-        if (exDeptId && s.departmentId && s.departmentId !== exDeptId && s.departmentId !== 'dept_general') {
-          return false;
-        }
-        if (selectedCourse && !doesDiplomaSourceMatchCourse(s, selectedCourse)) {
-          return false;
+        if (selectedCourse) {
+          if (!doesDiplomaSourceMatchCourse(s, selectedCourse)) return false;
+          if (exDeptId && s.departmentId && s.departmentId !== exDeptId) return false;
+        } else if (exDeptId) {
+          if (s.departmentId !== exDeptId) return false;
         }
         if (exSourceFolderFilter !== 'all' && (s.folderSection?.trim() || '') !== exSourceFolderFilter) {
           return false;
@@ -411,24 +458,28 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
       const bMatch = doesDiplomaSourceMatchCourse(b, selectedCourse) ? 0 : 1;
       return aMatch - bMatch;
     });
-  }, [ctx, accessibleCourses, exCourseId, exDeptId, builderStrictCourseFilter, exSourceFolderFilter]);
+  }, [ctx, builderFilteredCourses, exCourseId, exDeptId, builderStrictCourseFilter, exSourceFolderFilter]);
 
   const builderScopedBankQuestions = useMemo(() => {
-    const selectedCourse = accessibleCourses.find((c) => c.id === exCourseId);
+    const selectedCourse = builderFilteredCourses.find((c) => c.id === exCourseId);
+    if (builderStrictCourseFilter) {
+      if (!exCourseId && !exDeptId) return [];
+      if (exCourseId && !selectedCourse) return [];
+    }
     return ctx.questionBank.filter((q) => {
       if (!canManageExams && !canApproveContent && q.approvalStatus !== 'approved' && q.createdByUid !== ctx.currentUserUid) {
         return false;
       }
       if (!builderStrictCourseFilter) return true;
-      if (exDeptId && q.departmentId && q.departmentId !== exDeptId && q.departmentId !== 'dept_general') {
-        return false;
-      }
-      if (selectedCourse && !doesDiplomaSourceMatchCourse(q, selectedCourse)) {
-        return false;
+      if (selectedCourse) {
+        if (!doesDiplomaSourceMatchCourse(q, selectedCourse)) return false;
+        if (exDeptId && q.departmentId && q.departmentId !== exDeptId) return false;
+      } else if (exDeptId) {
+        if (q.departmentId !== exDeptId) return false;
       }
       return true;
     });
-  }, [ctx.questionBank, accessibleCourses, exCourseId, exDeptId, builderStrictCourseFilter, canManageExams, canApproveContent, ctx.currentUserUid]);
+  }, [ctx.questionBank, builderFilteredCourses, exCourseId, exDeptId, builderStrictCourseFilter, canManageExams, canApproveContent, ctx.currentUserUid]);
 
   const activeSelfCourse = useMemo(
     () => accessibleCourses.find((c) => c.id === selfCourseId) || accessibleCourses[0] || null,
@@ -475,10 +526,19 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
   const getDraftStorageKey = (examId: string) =>
     `diploma_exam_draft_${ctx.currentUserUid || 'anon'}_${examId}`;
 
-  // Countdown timer for active exam
+  // Countdown timer for active exam + auto-submit immediately at 00:00
   useEffect(() => {
-    if (!takingExam) return;
-    if (secondsLeft <= 0) return;
+    if (!takingExam) {
+      autoSubmittedExamIdRef.current = null;
+      return;
+    }
+    if (secondsLeft <= 0) {
+      if (autoSubmittedExamIdRef.current !== takingExam.id) {
+        autoSubmittedExamIdRef.current = takingExam.id;
+        void handleSubmitActiveExam();
+      }
+      return;
+    }
     const t = window.setInterval(() => {
       setSecondsLeft((prev) => (prev <= 1 ? 0 : prev - 1));
     }, 1000);
@@ -496,6 +556,16 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => document.removeEventListener('visibilitychange', onVisibilityChange);
   }, [takingExam]);
+
+  // Lock page scroll so distraction-free fullscreen exam / mistakes page owns the entire viewport
+  useEffect(() => {
+    if (!takingExam && !(resultOverlayOpen && lastAttempt)) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [takingExam, resultOverlayOpen, lastAttempt]);
 
   // Auto-save exam draft to localStorage while solving
   useEffect(() => {
@@ -624,7 +694,88 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
     setTakingExam(exam);
     setEssayEvals({});
     setLastAttempt(null);
+    setResultOverlayOpen(false);
+    setShowExitConfirm(false);
+    autoSubmittedExamIdRef.current = null;
     setExamStartedAt(Date.now());
+  };
+
+  const isQuestionAnswered = (q: DiplomaMcqQuestion): boolean => {
+    const qType: DiplomaQuestionType = q.questionType || 'mcq';
+    if (qType === 'mcq' || qType === 'true_false') {
+      return typeof mcqAnswers[q.id] === 'number';
+    }
+    if (qType === 'fill_blank' || qType === 'short_answer' || qType === 'essay') {
+      return Boolean((subjectiveAnswers[q.id] || '').trim());
+    }
+    if (qType === 'matching') {
+      return (
+        Array.isArray(q.matchingPairs) &&
+        q.matchingPairs.length > 0 &&
+        q.matchingPairs.every((p) => Boolean(matchingAnswers[q.id]?.[p.left]))
+      );
+    }
+    if (qType === 'ordering') {
+      return Array.isArray(orderingAnswers[q.id]) && orderingAnswers[q.id].length > 0;
+    }
+    return false;
+  };
+
+  const handleRetakeRephrasedExam = async (
+    baseExam: DiplomaExam,
+    overrideQuestions?: DiplomaMcqQuestion[]
+  ) => {
+    const sourceQs =
+      overrideQuestions && overrideQuestions.length > 0
+        ? overrideQuestions
+        : baseExam.questions || [];
+    if (sourceQs.length === 0) {
+      ctx.notify('error', 'لا توجد أسئلة في هذا الامتحان لإعادة صياغتها.');
+      return;
+    }
+    setRephrasingExamId(baseExam.id);
+    ctx.notify('info', `جاري إعادة صياغة ${sourceQs.length} سؤالاً بصياغة جديدة ومختلفة...`);
+    try {
+      const rephrasedQs = await rephraseDiplomaExamWithAi({
+        examTitle: baseExam.title,
+        courseName: baseExam.courseName,
+        questions: sourceQs,
+      });
+      const now = new Date().toISOString();
+      const baseTitle = baseExam.title.replace(/^إعادة بصياغة مختلفة:\s*/, '');
+      const variantExam: DiplomaExam = {
+        ...baseExam,
+        id: `dexm_rp_${Date.now()}`,
+        title: `إعادة بصياغة مختلفة: ${baseTitle}`.slice(0, 220),
+        questions: rephrasedQs,
+        totalMarks: rephrasedQs.reduce((s, q) => s + (q.marks || 1), 0),
+        shuffleQuestions: true,
+        shuffleOptions: true,
+        examOrigin: 'student_self',
+        examKind: 'practice',
+        isPrivate: true,
+        publishedToDept: false,
+        maxAttempts: 99,
+        answerRevealPolicy: 'immediate',
+        openAt: undefined,
+        closeAt: undefined,
+        unlockRule: undefined,
+        createdAt: now,
+        updatedAt: now,
+      };
+      ctx.notify(
+        'success',
+        `تم تجهيز نسخة جديدة بنفس الأسئلة بصياغات مختلفة (${rephrasedQs.length} سؤالاً) — ابدأ الحل الآن!`
+      );
+      startExamRunner(variantExam);
+    } catch (err) {
+      ctx.notify(
+        'error',
+        err instanceof Error ? err.message : 'تعذر إعادة صياغة الامتحان حالياً.'
+      );
+    } finally {
+      setRephrasingExamId(null);
+    }
   };
 
   const handleEvaluateEssayQuestion = async (q: DiplomaMcqQuestion) => {
@@ -656,13 +807,38 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
   };
 
   const handleSubmitActiveExam = async () => {
-    if (!takingExam) return;
+    if (!takingExam || submittingExam) return;
     setSubmittingExam(true);
+    const submittedExamSnapshot = takingExam;
+    const submittedQuestions =
+      activeQuestions.length > 0 ? activeQuestions : takingExam.questions;
+    const usedSec = Math.max(1, Math.round((Date.now() - examStartedAt) / 1000));
+
+    let openedImmediately = false;
+    const openResultNow = (attempt: DiplomaAttempt) => {
+      if (openedImmediately) return;
+      openedImmediately = true;
+      setLastAttempt(attempt);
+      setLastAttemptQuestions(submittedQuestions);
+      setLastAttemptSourceExam(submittedExamSnapshot);
+      setResultReviewTab(attempt.wrongCount > 0 ? 'mistakes' : 'correct');
+      setResultOverlayOpen(true);
+      setTakingExam(null);
+      setActiveQuestions([]);
+      setRestoredFromDraft(false);
+      setShowExitConfirm(false);
+    };
+
     try {
-      const usedSec = Math.max(5, Math.round((Date.now() - examStartedAt) / 1000));
+      window.localStorage.removeItem(getDraftStorageKey(submittedExamSnapshot.id));
+    } catch {
+      // ignore
+    }
+
+    try {
       const res = await recordRichDiplomaAttempt({
-        exam: takingExam,
-        questionsOverride: activeQuestions.length > 0 ? activeQuestions : takingExam.questions,
+        exam: submittedExamSnapshot,
+        questionsOverride: submittedQuestions,
         answers: mcqAnswers,
         subjectiveAnswers,
         matchingAnswers,
@@ -675,30 +851,100 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
         existingMistakes: ctx.mistakes,
         ownerUid: ctx.currentUserUid,
         ownerName: ctx.currentUserName,
+        onImmediateAttempt: openResultNow,
       });
-      try {
-        window.localStorage.removeItem(getDraftStorageKey(takingExam.id));
-      } catch {
-        // ignore
-      }
+      openResultNow(res.attempt);
       ctx.onPatchLocalState({
-        diplomaAttempts: [res.attempt, ...ctx.attempts],
+        diplomaAttempts: [res.attempt, ...ctx.attempts.filter((a) => a.id !== res.attempt.id)],
+        diplomaMistakes: res.updatedMistakes,
       });
-      setLastAttempt(res.attempt);
-      setTakingExam(null);
-      setActiveQuestions([]);
-      setRestoredFromDraft(false);
       ctx.notify(
         'success',
-        `تم تسليم الامتحان! نتيجتك: ${res.attempt.scorePct}%${
-          res.attempt.speedBonusPoints ? ` · مكافأة سرعة ودقة +${res.attempt.speedBonusPoints}` : ''
-        }${res.newMistakesAdded > 0 ? ` · أضيف ${res.newMistakesAdded} خطأ للمراجعة` : ''}.`
+        `تم تسليم الامتحان فوراً! نتيجتك: ${res.attempt.scorePct}%${
+          res.attempt.wrongCount > 0
+            ? ` · ${res.attempt.wrongCount} خطأ معروض الآن في صفحة الأخطاء`
+            : ' · بدون أي خطأ'
+        }${res.masteredCount > 0 ? ` · أتقنت ${res.masteredCount} سؤالاً` : ''}.`
       );
     } catch (err) {
-      ctx.notify('error', err instanceof Error ? err.message : 'تعذر تسليم الامتحان.');
+      ctx.notify(
+        'error',
+        err instanceof Error
+          ? `تم عرض النتيجة لكن تعذر الحفظ السحابي: ${err.message}`
+          : 'تعذر حفظ المحاولة في السحابة، تحقق من الاتصال.'
+      );
     } finally {
       setSubmittingExam(false);
     }
+  };
+
+  const startMistakesDrillExam = (
+    items: Array<{
+      id: string;
+      prompt: string;
+      options: string[];
+      correctIndex: number;
+      correctAnswer: string;
+      explanation?: string;
+      focusTip?: string;
+      courseName?: string;
+      questionType?: DiplomaQuestionType;
+    }>,
+    label: string,
+    courseNameFallback = 'مراجعة الأخطاء'
+  ) => {
+    const valid = items.filter(
+      (x) => x.prompt && Array.isArray(x.options) && x.options.length >= 2
+    );
+    if (valid.length === 0) {
+      ctx.notify('info', 'لا توجد أسئلة موضوعية (صح وخطأ / اختر) قابلة لإعادة الحل حالياً.');
+      return;
+    }
+    const now = new Date().toISOString();
+    const mappedQs: DiplomaMcqQuestion[] = valid.map((m, idx) => {
+      const safeOpts = m.options.slice(0, 4);
+      const isTf =
+        safeOpts.length === 2 && safeOpts[0].trim() === 'صح' && safeOpts[1].trim().includes('خط');
+      const safeIdx = Math.min(safeOpts.length - 1, Math.max(0, m.correctIndex || 0));
+      return {
+        id: `dmq_retry_${m.id}_${idx}`,
+        questionType: m.questionType || (isTf ? 'true_false' : 'mcq'),
+        prompt: m.prompt,
+        options: safeOpts,
+        correctIndex: safeIdx,
+        correctAnswer: m.correctAnswer || safeOpts[safeIdx],
+        explanation: m.explanation || `الإجابة الصحيحة: ${m.correctAnswer || safeOpts[safeIdx]}`,
+        focusTip: m.focusTip || `تثبيت الخطأ السابق: ${m.correctAnswer || safeOpts[safeIdx]}`,
+        courseName: m.courseName || courseNameFallback,
+        marks: 1,
+      };
+    });
+    const drillExam: DiplomaExam = {
+      id: makeId('ddrill'),
+      title: label,
+      courseName: courseNameFallback,
+      durationMinutes: Math.max(10, Math.round(mappedQs.length * 1.2)),
+      questions: mappedQs,
+      questionTypes: Array.from(new Set(mappedQs.map((q) => q.questionType || 'mcq'))),
+      shuffleQuestions: true,
+      shuffleOptions: false,
+      includesMistakesCount: mappedQs.length,
+      mode: 'mistakes_drill',
+      examOrigin: 'student_self',
+      examKind: 'practice',
+      totalMarks: mappedQs.length,
+      passingScorePct: 80,
+      answerRevealPolicy: 'immediate',
+      isPrivate: true,
+      publishedToDept: false,
+      maxAttempts: 99,
+      createdByUid: ctx.currentUserUid,
+      createdByName: ctx.currentUserName,
+      createdAt: now,
+      updatedAt: now,
+    };
+    setLastAttempt(null);
+    startExamRunner(drillExam);
   };
 
   const handleSaveBankQuestion = async (e: React.FormEvent) => {
@@ -1336,6 +1582,14 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setBatchFactoryOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-[#C89B3C] text-[#0A192F] hover:opacity-95 px-3.5 py-2 text-xs font-bold whitespace-nowrap shrink-0 shadow-sm"
+          >
+            <Layers className="w-3.5 h-3.5" />
+            <span>مصنع امتحانات (صح/خطأ + اختر)</span>
+          </button>
           {canManageExams && (
             <>
               <button
@@ -1359,399 +1613,795 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
         </div>
       </div>
 
-      {/* Active Exam Runner */}
-      {takingExam && (
-        <div className="rounded-2xl border border-[#C89B3C] bg-white dark:bg-[#0D1B30] p-5 sm:p-6 space-y-5">
-          <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-200 dark:border-slate-800">
-            <div className="space-y-1">
-              <p className="text-xs font-bold text-[#9A721C] dark:text-[#D4AF37] tabular-nums">
-                {takingExam.courseName} · {(activeQuestions.length || takingExam.questions.length)} سؤال
-                {restoredFromDraft ? ' · تم استرجاع تقدمك المحفوظ تلقائياً' : ''}
-              </p>
-              <h3 className="text-lg font-display font-bold text-slate-900 dark:text-white">
-                {takingExam.title}
-              </h3>
-              {tabSwitchCount > 0 && (
-                <p className="text-[11px] font-semibold text-amber-700 dark:text-amber-300 flex items-center gap-1 tabular-nums">
-                  <Eye className="w-3.5 h-3.5" />
-                  <span>تنبيه التركيز: غادرت نافذة الامتحان {tabSwitchCount} مرة</span>
-                </p>
-              )}
-            </div>
-            <div className="flex items-center gap-3">
-              <div className="rounded-xl bg-[#0A192F] text-[#D4AF37] px-3.5 py-2 font-mono text-sm font-bold flex items-center gap-1.5 tabular-nums">
-                <Clock className="w-4 h-4" />
-                <span>{formatTimer(secondsLeft)}</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  try {
-                    window.localStorage.removeItem(getDraftStorageKey(takingExam.id));
-                  } catch {
-                    // ignore
-                  }
-                  setTakingExam(null);
-                  setActiveQuestions([]);
-                }}
-                className="rounded-xl border border-slate-300 dark:border-slate-700 px-3 py-2 text-xs font-semibold"
-              >
-                إلغاء
-              </button>
-            </div>
-          </div>
+      {/* Ready-to-Import Complete Bundle: تطبيقات تكنولوجيا التعلم (ص 1–52 كاملة) */}
+      {!takingExam && (
+        <LearningTechBundleBanner
+          ctx={ctx}
+          showOpenExamsButton={examSubjectFilter !== LEARNING_TECH_COURSE_ID || activeTab !== 'official'}
+          onPublished={() => {
+            setExamSubjectFilter(LEARNING_TECH_COURSE_ID);
+            setActiveTab('official');
+          }}
+        />
+      )}
 
-          <div className="space-y-4">
-            {(activeQuestions.length > 0 ? activeQuestions : takingExam.questions).map((q, idx) => {
-              const qType: DiplomaQuestionType = q.questionType || 'mcq';
-              const isFlagged = flaggedIds.includes(q.id);
-              return (
-                <div
-                  key={q.id}
-                  className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-3"
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="space-y-1">
-                      <span className="text-[10px] font-bold text-[#9A721C] dark:text-[#D4AF37]">
-                        سؤال {idx + 1} · {QUESTION_TYPE_LABELS[qType]} · {q.marks || 1} درجة
-                      </span>
-                      <p className="text-sm font-bold text-slate-900 dark:text-white leading-relaxed">
-                        {q.prompt}
-                      </p>
+      {/* Active Exam Runner — Distraction-Free Fullscreen Mode */}
+      {takingExam && (() => {
+        const renderedQuestions =
+          activeQuestions.length > 0 ? activeQuestions : takingExam.questions;
+        const totalQs = renderedQuestions.length;
+        const answeredCount = renderedQuestions.filter((q) => isQuestionAnswered(q)).length;
+        const remainingCount = Math.max(0, totalQs - answeredCount);
+        const progressPct = totalQs > 0 ? Math.round((answeredCount / totalQs) * 100) : 0;
+        const firstUnanswered = renderedQuestions.find((q) => !isQuestionAnswered(q));
+        const isUrgentTime = secondsLeft > 0 && secondsLeft <= 60;
+
+        const scrollToQuestion = (qId: string) => {
+          const el = document.getElementById(`exam_q_${qId}`);
+          if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        };
+
+        return (
+          <div
+            dir="rtl"
+            className="fixed inset-0 z-[80] bg-slate-50 dark:bg-[#071120] overflow-y-auto flex flex-col"
+          >
+            {/* Distraction-Free Sticky Top Bar */}
+            <header className="sticky top-0 z-20 bg-[#0A192F] text-white border-b border-[#C89B3C]/50 shadow-md">
+              <div className="max-w-4xl mx-auto px-4 py-3 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <p className="text-[11px] font-bold text-[#D4AF37] truncate tabular-nums">
+                      {takingExam.courseName}
+                      {takingExam.id.startsWith('dexm_rp_') ? ' · نسخة معادة بصياغات مختلفة' : ''}
+                      {restoredFromDraft ? ' · تم استرجاع تقدمك المحفوظ' : ''}
+                    </p>
+                    <h3 className="text-sm sm:text-base font-display font-bold text-white truncate">
+                      {takingExam.title}
+                    </h3>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <div
+                      className={`rounded-xl border px-3 py-1.5 font-mono text-sm font-bold flex items-center gap-1.5 tabular-nums ${
+                        isUrgentTime
+                          ? 'border-rose-400 bg-rose-600/20 text-rose-200 animate-pulse'
+                          : 'border-[#C89B3C]/60 bg-white/10 text-[#D4AF37]'
+                      }`}
+                    >
+                      <Clock className="w-4 h-4" />
+                      <span>{formatTimer(secondsLeft)}</span>
                     </div>
                     <button
                       type="button"
-                      onClick={() =>
-                        setFlaggedIds((prev) =>
-                          prev.includes(q.id) ? prev.filter((x) => x !== q.id) : [...prev, q.id]
-                        )
-                      }
-                      className={`p-1.5 rounded-lg border ${
-                        isFlagged
-                          ? 'border-amber-400 bg-amber-50 text-amber-700'
-                          : 'border-slate-200 dark:border-slate-700 text-slate-400'
-                      }`}
+                      onClick={() => setShowExitConfirm(true)}
+                      className="inline-flex items-center gap-1 rounded-xl border border-white/25 bg-white/5 hover:bg-white/15 px-3 py-1.5 text-xs font-bold text-white transition-colors"
                     >
-                      <Flag className="w-3.5 h-3.5" />
+                      <X className="w-3.5 h-3.5" />
+                      <span>خروج</span>
                     </button>
                   </div>
+                </div>
 
-                  {/* Type 1 & 2: MCQ / True False */}
-                  {(qType === 'mcq' || qType === 'true_false') && (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      {(q.options || ['صح', 'خطأ']).map((opt, optIdx) => {
-                        const selected = mcqAnswers[q.id] === optIdx;
-                        return (
-                          <button
-                            key={optIdx}
-                            type="button"
-                            onClick={() => setMcqAnswers((prev) => ({ ...prev, [q.id]: optIdx }))}
-                            className={`text-right rounded-xl border px-3.5 py-2.5 text-xs font-semibold transition-colors ${
-                              selected
-                                ? 'border-[#C89B3C] bg-[#0A192F] text-[#D4AF37]'
-                                : 'border-slate-200 dark:border-slate-800 hover:border-[#C89B3C]/60'
-                            }`}
-                          >
-                            {opt}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-
-                  {/* Type 3: Fill Blank */}
-                  {qType === 'fill_blank' && (
-                    <input
-                      type="text"
-                      value={subjectiveAnswers[q.id] || ''}
-                      onChange={(e) =>
-                        setSubjectiveAnswers((prev) => ({ ...prev, [q.id]: e.target.value }))
-                      }
-                      placeholder="أكمل الفراغ بالإجابة الدقيقة..."
-                      className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs"
+                {/* Live Solved / Remaining Progress Strip */}
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-bold tabular-nums">
+                    <span className="text-emerald-300">
+                      تم حل: {answeredCount} / {totalQs} ({progressPct}%)
+                    </span>
+                    <span className={remainingCount > 0 ? 'text-amber-300' : 'text-emerald-300'}>
+                      {remainingCount > 0
+                        ? `متبقي بدون إجابة: ${remainingCount} سؤال`
+                        : '✓ تم حل جميع الأسئلة — جاهز للتسليم'}
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full rounded-full bg-white/15 overflow-hidden">
+                    <div
+                      className="h-full bg-[#C89B3C] transition-all duration-300"
+                      style={{ width: `${progressPct}%` }}
                     />
-                  )}
+                  </div>
+                </div>
 
-                  {/* Type 4 & 5: Short Answer & Essay + Assisted Advisory Evaluator */}
-                  {(qType === 'short_answer' || qType === 'essay') && (
-                    <div className="space-y-2">
-                      <textarea
-                        rows={qType === 'essay' ? 4 : 2}
+                {/* Clickable Question Number Navigator */}
+                <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
+                  {renderedQuestions.map((q, i) => {
+                    const answered = isQuestionAnswered(q);
+                    const flagged = flaggedIds.includes(q.id);
+                    return (
+                      <button
+                        key={q.id}
+                        type="button"
+                        onClick={() => scrollToQuestion(q.id)}
+                        title={
+                          flagged
+                            ? `سؤال ${i + 1} (مميز للمراجعة)`
+                            : answered
+                            ? `سؤال ${i + 1} (تم حله)`
+                            : `سؤال ${i + 1} (لم يُحل بعد)`
+                        }
+                        className={`w-7 h-7 rounded-lg text-[11px] font-mono font-bold shrink-0 transition-colors tabular-nums ${
+                          flagged
+                            ? 'bg-amber-400 text-[#0A192F]'
+                            : answered
+                            ? 'bg-emerald-500 text-white'
+                            : 'bg-white/10 text-slate-200 hover:bg-white/25'
+                        }`}
+                      >
+                        {i + 1}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {tabSwitchCount > 0 && (
+                  <p className="text-[11px] font-semibold text-amber-300 flex items-center gap-1 tabular-nums">
+                    <Eye className="w-3.5 h-3.5" />
+                    <span>تنبيه التركيز: غادرت صفحة الامتحان {tabSwitchCount} مرة</span>
+                  </p>
+                )}
+              </div>
+            </header>
+
+            {/* Inline Exit Confirmation */}
+            {showExitConfirm && (
+              <div className="max-w-4xl w-full mx-auto px-4 pt-4">
+                <div className="rounded-2xl border border-amber-400 bg-amber-50 dark:bg-amber-950/40 p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+                  <p className="font-bold text-amber-900 dark:text-amber-200">
+                    تم حل {answeredCount} من {totalQs} سؤالاً (متبقي {remainingCount}). هل تريد الخروج؟
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowExitConfirm(false)}
+                      className="rounded-xl bg-[#0A192F] text-white px-3.5 py-2 font-bold"
+                    >
+                      الاستمرار في الحل
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowExitConfirm(false);
+                        setTakingExam(null);
+                        setActiveQuestions([]);
+                      }}
+                      className="rounded-xl border border-[#C89B3C] bg-white dark:bg-slate-900 text-[#9A721C] dark:text-[#D4AF37] px-3.5 py-2 font-bold"
+                    >
+                      حفظ التقدم والخروج
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        try {
+                          window.localStorage.removeItem(getDraftStorageKey(takingExam.id));
+                        } catch {
+                          // ignore
+                        }
+                        setShowExitConfirm(false);
+                        setTakingExam(null);
+                        setActiveQuestions([]);
+                      }}
+                      className="rounded-xl border border-rose-300 text-rose-700 dark:text-rose-300 px-3.5 py-2 font-bold"
+                    >
+                      إلغاء وحذف المسودة
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Focused Questions Body */}
+            <main className="flex-1 max-w-4xl w-full mx-auto px-4 py-6 space-y-4">
+              {renderedQuestions.map((q, idx) => {
+                const qType: DiplomaQuestionType = q.questionType || 'mcq';
+                const isFlagged = flaggedIds.includes(q.id);
+                const answered = isQuestionAnswered(q);
+                return (
+                  <div
+                    key={q.id}
+                    id={`exam_q_${q.id}`}
+                    className={`rounded-2xl border bg-white dark:bg-[#0D1B30] p-5 space-y-3.5 transition-colors ${
+                      answered
+                        ? 'border-emerald-300/80 dark:border-emerald-800/80'
+                        : 'border-slate-200 dark:border-slate-800'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="space-y-1">
+                        <span className="text-[11px] font-bold text-[#9A721C] dark:text-[#D4AF37] flex items-center gap-2 flex-wrap">
+                          <span>
+                            سؤال {idx + 1} من {totalQs} · {QUESTION_TYPE_LABELS[qType]} · {q.marks || 1} درجة
+                          </span>
+                          {answered && (
+                            <span className="text-emerald-600 dark:text-emerald-400">✓ محلول</span>
+                          )}
+                        </span>
+                        <p className="text-sm sm:text-base font-bold text-slate-900 dark:text-white leading-relaxed">
+                          {q.prompt}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setFlaggedIds((prev) =>
+                            prev.includes(q.id) ? prev.filter((x) => x !== q.id) : [...prev, q.id]
+                          )
+                        }
+                        title={isFlagged ? 'إزالة علامة المراجعة' : 'تمييز السؤال للمراجعة'}
+                        className={`p-2 rounded-xl border shrink-0 ${
+                          isFlagged
+                            ? 'border-amber-400 bg-amber-50 text-amber-700'
+                            : 'border-slate-200 dark:border-slate-700 text-slate-400 hover:text-amber-600'
+                        }`}
+                      >
+                        <Flag className="w-4 h-4" />
+                      </button>
+                    </div>
+
+                    {/* Type 1 & 2: MCQ / True False */}
+                    {(qType === 'mcq' || qType === 'true_false') && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        {(q.options || ['صح', 'خطأ']).map((opt, optIdx) => {
+                          const selected = mcqAnswers[q.id] === optIdx;
+                          return (
+                            <button
+                              key={optIdx}
+                              type="button"
+                              onClick={() => setMcqAnswers((prev) => ({ ...prev, [q.id]: optIdx }))}
+                              className={`text-right rounded-xl border px-4 py-3 text-sm font-semibold transition-colors ${
+                                selected
+                                  ? 'border-[#C89B3C] bg-[#0A192F] text-[#D4AF37]'
+                                  : 'border-slate-200 dark:border-slate-800 hover:border-[#C89B3C]/60'
+                              }`}
+                            >
+                              {opt}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {/* Type 3: Fill Blank */}
+                    {qType === 'fill_blank' && (
+                      <input
+                        type="text"
                         value={subjectiveAnswers[q.id] || ''}
                         onChange={(e) =>
                           setSubjectiveAnswers((prev) => ({ ...prev, [q.id]: e.target.value }))
                         }
-                        placeholder="اكتب إجابتك التربوية الوافية هنا..."
-                        className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs"
+                        placeholder="أكمل الفراغ بالإجابة الدقيقة..."
+                        className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2.5 text-sm"
                       />
-                      <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          disabled={evaluatingQId === q.id}
-                          onClick={() => void handleEvaluateEssayQuestion(q)}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-[#C89B3C] px-3 py-1.5 text-[11px] font-bold text-[#9A721C] dark:text-[#D4AF37]"
-                        >
-                          <Sparkles className="w-3.5 h-3.5" />
-                          <span>
-                            {evaluatingQId === q.id
-                              ? 'جاري التقييم الاسترشادي...'
-                              : 'طلب تقييم استرشادي آلي (غير نهائي)'}
-                          </span>
-                        </button>
-                      </div>
-                      {essayEvals?.[q.id] && (
-                        <div className="rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50/70 dark:bg-amber-950/25 p-3 space-y-1 text-xs">
-                          <p className="font-bold text-amber-900 dark:text-amber-200 flex items-center gap-1.5">
-                            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                            <span>{essayEvals[q.id].advisoryNote}</span>
-                          </p>
-                          <p className="font-bold tabular-nums">
-                            الدرجة الاسترشادية المقترحة: {essayEvals[q.id].suggestedScore} /{' '}
-                            {essayEvals[q.id].maxMarks}
-                          </p>
-                          <p className="text-slate-700 dark:text-slate-200">
-                            {essayEvals[q.id].feedback}
-                          </p>
-                        </div>
-                      )}
-                    </div>
-                  )}
+                    )}
 
-                  {/* Type 6: Matching */}
-                  {qType === 'matching' && Array.isArray(q.matchingPairs) && (
-                    <div className="space-y-2">
-                      {q.matchingPairs.map((pair, pIdx) => (
-                        <div
-                          key={pIdx}
-                          className="grid grid-cols-1 sm:grid-cols-2 gap-2 items-center"
-                        >
-                          <div className="rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-2 text-xs font-semibold">
-                            {pair.left}
-                          </div>
-                          <select
-                            value={matchingAnswers[q.id]?.[pair.left] || ''}
-                            onChange={(e) =>
-                              setMatchingAnswers((prev) => ({
-                                ...prev,
-                                [q.id]: {
-                                  ...(prev[q.id] || {}),
-                                  [pair.left]: e.target.value,
-                                },
-                              }))
-                            }
-                            className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs"
+                    {/* Type 4 & 5: Short Answer & Essay + Assisted Advisory Evaluator */}
+                    {(qType === 'short_answer' || qType === 'essay') && (
+                      <div className="space-y-2">
+                        <textarea
+                          rows={qType === 'essay' ? 4 : 2}
+                          value={subjectiveAnswers[q.id] || ''}
+                          onChange={(e) =>
+                            setSubjectiveAnswers((prev) => ({ ...prev, [q.id]: e.target.value }))
+                          }
+                          placeholder="اكتب إجابتك التربوية الوافية هنا..."
+                          className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2.5 text-sm"
+                        />
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={evaluatingQId === q.id}
+                            onClick={() => void handleEvaluateEssayQuestion(q)}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-[#C89B3C] px-3 py-1.5 text-[11px] font-bold text-[#9A721C] dark:text-[#D4AF37]"
                           >
-                            <option value="">اختر المطابق...</option>
-                            {q.matchingPairs?.map((optPair, oIdx) => (
-                              <option key={oIdx} value={optPair.right}>
-                                {optPair.right}
-                              </option>
-                            ))}
-                          </select>
+                            <Sparkles className="w-3.5 h-3.5" />
+                            <span>
+                              {evaluatingQId === q.id
+                                ? 'جاري التقييم الاسترشادي...'
+                                : 'طلب تقييم استرشادي آلي (غير نهائي)'}
+                            </span>
+                          </button>
                         </div>
-                      ))}
-                    </div>
-                  )}
-
-                  {/* Type 7: Ordering */}
-                  {qType === 'ordering' && (
-                    <div className="space-y-1.5">
-                      {(orderingAnswers[q.id] || q.orderingItems || []).map((item, oIdx, arr) => (
-                        <div
-                          key={`${item}_${oIdx}`}
-                          className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-2 text-xs"
-                        >
-                          <span className="font-semibold">
-                            {oIdx + 1}. {item}
-                          </span>
-                          <div className="flex items-center gap-1">
-                            <button
-                              type="button"
-                              disabled={oIdx === 0}
-                              onClick={() => {
-                                const copy = [...arr];
-                                const [el] = copy.splice(oIdx, 1);
-                                copy.splice(oIdx - 1, 0, el);
-                                setOrderingAnswers((prev) => ({ ...prev, [q.id]: copy }));
-                              }}
-                              className="px-2 py-0.5 rounded border border-slate-300 dark:border-slate-600 disabled:opacity-40"
-                            >
-                              أعلى
-                            </button>
-                            <button
-                              type="button"
-                              disabled={oIdx === arr.length - 1}
-                              onClick={() => {
-                                const copy = [...arr];
-                                const [el] = copy.splice(oIdx, 1);
-                                copy.splice(oIdx + 1, 0, el);
-                                setOrderingAnswers((prev) => ({ ...prev, [q.id]: copy }));
-                              }}
-                              className="px-2 py-0.5 rounded border border-slate-300 dark:border-slate-600 disabled:opacity-40"
-                            >
-                              أسفل
-                            </button>
+                        {essayEvals?.[q.id] && (
+                          <div className="rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50/70 dark:bg-amber-950/25 p-3 space-y-1 text-xs">
+                            <p className="font-bold text-amber-900 dark:text-amber-200 flex items-center gap-1.5">
+                              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                              <span>{essayEvals[q.id].advisoryNote}</span>
+                            </p>
+                            <p className="font-bold tabular-nums">
+                              الدرجة الاسترشادية المقترحة: {essayEvals[q.id].suggestedScore} /{' '}
+                              {essayEvals[q.id].maxMarks}
+                            </p>
+                            <p className="text-slate-700 dark:text-slate-200">
+                              {essayEvals[q.id].feedback}
+                            </p>
                           </div>
-                        </div>
-                      ))}
-                    </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Type 6: Matching */}
+                    {qType === 'matching' && Array.isArray(q.matchingPairs) && (
+                      <div className="space-y-2">
+                        {q.matchingPairs.map((pair, pIdx) => (
+                          <div
+                            key={pIdx}
+                            className="grid grid-cols-1 sm:grid-cols-2 gap-2 items-center"
+                          >
+                            <div className="rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-2 text-xs font-semibold">
+                              {pair.left}
+                            </div>
+                            <select
+                              value={matchingAnswers[q.id]?.[pair.left] || ''}
+                              onChange={(e) =>
+                                setMatchingAnswers((prev) => ({
+                                  ...prev,
+                                  [q.id]: {
+                                    ...(prev[q.id] || {}),
+                                    [pair.left]: e.target.value,
+                                  },
+                                }))
+                              }
+                              className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs"
+                            >
+                              <option value="">اختر المطابق...</option>
+                              {q.matchingPairs?.map((optPair, oIdx) => (
+                                <option key={oIdx} value={optPair.right}>
+                                  {optPair.right}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Type 7: Ordering */}
+                    {qType === 'ordering' && (
+                      <div className="space-y-1.5">
+                        {(orderingAnswers[q.id] || q.orderingItems || []).map((item, oIdx, arr) => (
+                          <div
+                            key={`${item}_${oIdx}`}
+                            className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-2 text-xs"
+                          >
+                            <span className="font-semibold">
+                              {oIdx + 1}. {item}
+                            </span>
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={oIdx === 0}
+                                onClick={() => {
+                                  const copy = [...arr];
+                                  const [el] = copy.splice(oIdx, 1);
+                                  copy.splice(oIdx - 1, 0, el);
+                                  setOrderingAnswers((prev) => ({ ...prev, [q.id]: copy }));
+                                }}
+                                className="px-2 py-0.5 rounded border border-slate-300 dark:border-slate-600 disabled:opacity-40"
+                              >
+                                أعلى
+                              </button>
+                              <button
+                                type="button"
+                                disabled={oIdx === arr.length - 1}
+                                onClick={() => {
+                                  const copy = [...arr];
+                                  const [el] = copy.splice(oIdx, 1);
+                                  copy.splice(oIdx + 1, 0, el);
+                                  setOrderingAnswers((prev) => ({ ...prev, [q.id]: copy }));
+                                }}
+                                className="px-2 py-0.5 rounded border border-slate-300 dark:border-slate-600 disabled:opacity-40"
+                              >
+                                أسفل
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+
+            </main>
+
+            {/* Sticky Bottom Submit Action Bar — Instant Submit on Single Click */}
+            <footer className="sticky bottom-0 z-20 border-t border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-[#0A192F]/95 backdrop-blur-md">
+              <div className="max-w-4xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2 text-xs font-bold tabular-nums">
+                  <span className="text-slate-700 dark:text-slate-200">
+                    تم حل {answeredCount} من {totalQs}
+                  </span>
+                  {remainingCount > 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => firstUnanswered && scrollToQuestion(firstUnanswered.id)}
+                      className="text-amber-700 dark:text-amber-300 underline"
+                    >
+                      متبقي {remainingCount} (انتقل إليه)
+                    </button>
+                  ) : (
+                    <span className="text-emerald-600 dark:text-emerald-400">
+                      · جميع الأسئلة محلولة
+                    </span>
                   )}
                 </div>
-              );
-            })}
-          </div>
 
-          <div className="flex justify-end gap-3 pt-2">
-            <button
-              type="button"
-              disabled={submittingExam}
-              onClick={() => void handleSubmitActiveExam()}
-              className="rounded-xl bg-[#0A192F] text-white px-6 py-2.5 text-sm font-bold"
-            >
-              {submittingExam ? 'جاري التسليم والاحتساب...' : 'إنهاء وتسليم الامتحان'}
-            </button>
+                <button
+                  type="button"
+                  disabled={submittingExam}
+                  onClick={() => void handleSubmitActiveExam()}
+                  className="rounded-xl bg-[#0A192F] dark:bg-[#C89B3C] text-white dark:text-[#0A192F] px-6 py-2.5 text-sm font-bold disabled:opacity-60"
+                >
+                  {submittingExam ? 'جاري التسليم...' : 'إنهاء وتسليم الامتحان'}
+                </button>
+              </div>
+            </footer>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
-      {/* Last Attempt Result Banner */}
-      {lastAttempt && (
-        <div className="rounded-2xl border border-emerald-300 dark:border-emerald-700 bg-white dark:bg-[#0D1B30] p-5 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="space-y-1">
-              <p className="text-xs font-bold text-emerald-700 dark:text-emerald-300">
-                نتيجة المحاولة المسجلة · {lastAttempt.examTitle}
-              </p>
-              <h4 className="text-xl font-display font-bold text-slate-900 dark:text-white tabular-nums">
-                {lastAttempt.scorePct}% ({lastAttempt.correctCount} / {lastAttempt.totalQuestions})
-              </h4>
-              {lastAttempt.speedBonusPoints && lastAttempt.speedBonusPoints > 0 && (
-                <p className="text-xs font-bold text-[#9A721C] dark:text-[#D4AF37] flex items-center gap-1.5 tabular-nums">
-                  <Zap className="w-4 h-4 shrink-0" />
-                  <span>
-                    مكافأة التفوق والسرعة: +{lastAttempt.speedBonusPoints} نقطة إضافية في لوحة الشرف!
-                  </span>
-                </p>
-              )}
-            </div>
+      {/* Compact Reopen Strip when user leaves the fullscreen result/mistakes page */}
+      {lastAttempt && !takingExam && !resultOverlayOpen && (
+        <div className="rounded-2xl border border-[#C89B3C]/50 bg-white dark:bg-[#0D1B30] px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-0.5 min-w-0">
+            <p className="text-xs font-bold text-slate-900 dark:text-white truncate tabular-nums">
+              آخر نتيجة: {lastAttempt.examTitle} — {lastAttempt.scorePct}% ({lastAttempt.correctCount}/{lastAttempt.totalQuestions})
+            </p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+              {lastAttempt.wrongCount > 0
+                ? `يوجد ${lastAttempt.wrongCount} سؤال خطأ محفوظ للمراجعة`
+                : 'ممتاز! جميع إجاباتك كانت صحيحة'}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={() => {
-                const certCode = `CERT_${lastAttempt.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80)}`;
-                const issuedDate = lastAttempt.createdAt.slice(0, 10);
-                if (ctx.isOwner || ctx.memberRole !== 'member') {
-                  void saveVerifiedCertificate({
-                    certCode,
-                    studentName: ctx.currentUserName,
-                    category: 'diploma',
-                    title: lastAttempt.examTitle,
-                    departmentOrGrade: lastAttempt.departmentName || 'الدبلومة التربوية',
-                    scoreSummary: `${lastAttempt.correctCount} / ${lastAttempt.totalQuestions} (${lastAttempt.scorePct}%)`,
-                    issuedDate,
-                    issuedBy: 'إدارة الدبلومة التربوية',
-                    createdAt: new Date().toISOString(),
-                  }).catch(() => {});
-                }
-                setPrintPayload({
-                  kind: 'certificate',
-                  certCode,
-                  studentName: ctx.currentUserName,
-                  departmentName: lastAttempt.departmentName || 'الدبلومة التربوية',
-                  examTitle: lastAttempt.examTitle,
-                  scorePct: lastAttempt.scorePct,
-                  correctCount: lastAttempt.correctCount,
-                  totalQuestions: lastAttempt.totalQuestions,
-                  issuedDate,
-                });
+                setResultReviewTab(lastAttempt.wrongCount > 0 ? 'mistakes' : 'correct');
+                setResultOverlayOpen(true);
               }}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[#0A192F] text-white px-4 py-2 text-xs font-bold"
+              className="rounded-xl bg-[#0A192F] text-[#D4AF37] px-4 py-2 text-xs font-bold"
             >
-              <Award className="w-4 h-4 text-[#D4AF37]" />
-              <span>طباعة شهادة التقدير</span>
+              {lastAttempt.wrongCount > 0
+                ? `فتح صفحة الأخطاء (${lastAttempt.wrongCount})`
+                : 'عرض النتيجة التفصيلية'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setLastAttempt(null)}
+              className="rounded-xl border border-slate-300 dark:border-slate-700 px-3 py-2 text-xs font-semibold text-slate-500"
+            >
+              إخفاء
             </button>
           </div>
+        </div>
+      )}
 
-          {/* Adaptive Remedial Card when score < 70% */}
-          {lastAttempt.scorePct < 70 && (() => {
-            const sourceExam = ctx.exams.find((x) => x.id === lastAttempt.examId);
-            const wrongItems = lastAttempt.breakdown.filter((b) => !b.isCorrect);
-            const linkedSources = (sourceExam?.sourceIds || [])
-              .map((sid) => ctx.sources.find((s) => s.id === sid))
-              .filter((s): s is DiplomaSource => Boolean(s));
-            return (
-              <div className="rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50/70 dark:bg-amber-950/20 p-4 space-y-2.5 text-xs">
-                <p className="font-bold text-amber-900 dark:text-amber-200 flex items-center gap-1.5">
-                  <AlertTriangle className="w-4 h-4 shrink-0" />
-                  <span>خطة مراجعة علاجية مقترحة ({wrongItems.length} نقطة تحتاج تثبيتاً)</span>
-                </p>
-                {linkedSources.length > 0 && (
-                  <p className="text-slate-700 dark:text-slate-200">
-                    ننصح بمراجعة المذكرات المرتبطة بالامتحان:{' '}
-                    <span className="font-bold">{linkedSources.map((s) => s.title).join(' · ')}</span>
+      {/* Dedicated Fullscreen Result & Mistakes Page (Zero Surrounding Clutter) */}
+      {lastAttempt && resultOverlayOpen && (() => {
+        const targetExam =
+          lastAttemptSourceExam ||
+          ctx.exams.find((x) => x.id === lastAttempt.examId) ||
+          null;
+        const targetQs =
+          lastAttemptQuestions.length > 0
+            ? lastAttemptQuestions
+            : targetExam?.questions || [];
+        const isRephrasingThis = Boolean(targetExam && rephrasingExamId === targetExam.id);
+        const revealAllowed = canRevealAnswersForAttempt(lastAttempt);
+
+        const wrongRows = lastAttempt.breakdown.filter((b) => !b.isCorrect);
+        const correctRows = lastAttempt.breakdown.filter((b) => b.isCorrect);
+        const retryItems = wrongRows
+          .map((b) => {
+            const origQ =
+              targetQs.find((q) => q.id === b.questionId) ||
+              targetExam?.questions.find((q) => q.id === b.questionId);
+            const fallbackMis = ctx.mistakes.find(
+              (m) => m.prompt.trim() === b.prompt.trim()
+            );
+            const opts = origQ?.options || fallbackMis?.options || [];
+            return {
+              id: b.questionId,
+              prompt: b.prompt,
+              options: opts,
+              correctIndex:
+                origQ?.correctIndex ?? fallbackMis?.correctIndex ?? Math.max(0, b.correctIndex),
+              correctAnswer: b.correctAnswer,
+              explanation: b.explanation || origQ?.explanation || fallbackMis?.explanation,
+              focusTip: b.focusTip || origQ?.focusTip || fallbackMis?.focusTip,
+              courseName: lastAttempt.courseName,
+              questionType: b.questionType,
+            };
+          })
+          .filter((x) => x.options.length >= 2);
+
+        const activeRows =
+          resultReviewTab === 'mistakes'
+            ? wrongRows
+            : resultReviewTab === 'correct'
+            ? correctRows
+            : lastAttempt.breakdown;
+
+        const usedMins = Math.floor((lastAttempt.durationUsedSeconds || 0) / 60);
+        const usedSecs = (lastAttempt.durationUsedSeconds || 0) % 60;
+
+        return (
+          <div
+            dir="rtl"
+            className="fixed inset-0 z-[80] bg-slate-50 dark:bg-[#071120] overflow-y-auto flex flex-col"
+          >
+            {/* Clean Top Bar */}
+            <header className="sticky top-0 z-20 bg-[#0A192F] text-white border-b border-[#C89B3C]/50 shadow-md">
+              <div className="max-w-4xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0 flex-1">
+                  <p className="text-[11px] font-bold text-[#D4AF37]">
+                    {resultReviewTab === 'mistakes' && wrongRows.length > 0
+                      ? 'صفحة الأخطاء فقط'
+                      : 'نتيجة الامتحان'}
+                    {' · '}
+                    {lastAttempt.courseName}
+                  </p>
+                  <h3 className="text-sm sm:text-base font-display font-bold truncate">
+                    {lastAttempt.examTitle}
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setResultOverlayOpen(false)}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-white/25 bg-white/5 hover:bg-white/15 px-3.5 py-2 text-xs font-bold text-white shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  <span>العودة للامتحانات</span>
+                </button>
+              </div>
+            </header>
+
+            <main className="flex-1 max-w-4xl w-full mx-auto px-4 py-6 space-y-5">
+              {/* Calm Score Summary */}
+              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1B30] p-5 space-y-4">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-center">
+                  <div className="rounded-xl bg-[#0A192F] text-white p-3">
+                    <p className="text-[11px] text-slate-300">النتيجة</p>
+                    <p className="text-2xl font-display font-bold text-[#D4AF37] tabular-nums">
+                      {lastAttempt.scorePct}%
+                    </p>
+                  </div>
+                  <div className="rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/70 p-3">
+                    <p className="text-[11px] text-emerald-700 dark:text-emerald-300">إجابات صحيحة</p>
+                    <p className="text-2xl font-bold text-emerald-700 dark:text-emerald-300 tabular-nums">
+                      {lastAttempt.correctCount}
+                    </p>
+                  </div>
+                  <div className="rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800/70 p-3">
+                    <p className="text-[11px] text-rose-700 dark:text-rose-300">الأخطاء</p>
+                    <p className="text-2xl font-bold text-rose-700 dark:text-rose-300 tabular-nums">
+                      {lastAttempt.wrongCount}
+                    </p>
+                  </div>
+                  <div className="rounded-xl bg-slate-100 dark:bg-slate-800/60 p-3">
+                    <p className="text-[11px] text-slate-600 dark:text-slate-300">الوقت</p>
+                    <p className="text-xl font-mono font-bold text-slate-900 dark:text-white tabular-nums mt-0.5">
+                      {String(usedMins).padStart(2, '0')}:{String(usedSecs).padStart(2, '0')}
+                    </p>
+                  </div>
+                </div>
+
+                {lastAttempt.speedBonusPoints && lastAttempt.speedBonusPoints > 0 && (
+                  <p className="text-xs font-bold text-[#9A721C] dark:text-[#D4AF37] flex items-center gap-1.5 tabular-nums">
+                    <Zap className="w-4 h-4 shrink-0" />
+                    <span>
+                      مكافأة التفوق والسرعة: +{lastAttempt.speedBonusPoints} نقطة إضافية في لوحة الشرف!
+                    </span>
                   </p>
                 )}
-                {wrongItems.length > 0 && (
-                  <ul className="space-y-1 text-[11px] text-slate-700 dark:text-slate-300">
-                    {wrongItems.slice(0, 4).map((w) => (
-                      <li key={w.questionId}>• {w.prompt}</li>
-                    ))}
-                  </ul>
-                )}
-                <div className="flex flex-wrap gap-2 pt-1">
+
+                {/* Primary Actions */}
+                <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-slate-100 dark:border-slate-800">
+                  {retryItems.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setResultOverlayOpen(false);
+                        startMistakesDrillExam(
+                          retryItems,
+                          `إعادة حل أخطاء: ${lastAttempt.examTitle}`,
+                          lastAttempt.courseName || 'مراجعة الأخطاء'
+                        );
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-[#C89B3C] text-[#0A192F] hover:opacity-95 px-4 py-2.5 text-xs font-bold"
+                    >
+                      <RefreshCw className="w-4 h-4" />
+                      <span>إعادة حل الأخطاء فقط ({retryItems.length})</span>
+                    </button>
+                  )}
+                  {targetExam && targetQs.length > 0 && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={Boolean(rephrasingExamId)}
+                        onClick={() => void handleRetakeRephrasedExam(targetExam, targetQs)}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-[#0A192F] text-[#D4AF37] hover:opacity-95 px-4 py-2.5 text-xs font-bold disabled:opacity-60"
+                      >
+                        <RefreshCw className={`w-4 h-4 ${isRephrasingThis ? 'animate-spin' : ''}`} />
+                        <span>
+                          {isRephrasingThis
+                            ? 'جاري إعادة صياغة الأسئلة...'
+                            : 'إعادة الامتحان بصياغات مختلفة'}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => startExamRunner(targetExam)}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 dark:border-slate-700 px-3.5 py-2.5 text-xs font-bold text-slate-700 dark:text-slate-200 hover:border-[#C89B3C]"
+                      >
+                        <span>إعادة بنفس الأسئلة</span>
+                      </button>
+                    </>
+                  )}
                   <button
                     type="button"
-                    onClick={() => ctx.navigateHubSection('libraries')}
-                    className="rounded-lg border border-amber-400 bg-white dark:bg-slate-900 px-3 py-1.5 text-[11px] font-bold text-amber-900 dark:text-amber-200"
+                    onClick={() => {
+                      const certCode = `CERT_${lastAttempt.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80)}`;
+                      const issuedDate = lastAttempt.createdAt.slice(0, 10);
+                      if (ctx.isOwner || ctx.memberRole !== 'member') {
+                        void saveVerifiedCertificate({
+                          certCode,
+                          studentName: ctx.currentUserName,
+                          category: 'diploma',
+                          title: lastAttempt.examTitle,
+                          departmentOrGrade: lastAttempt.departmentName || 'الدبلومة التربوية',
+                          scoreSummary: `${lastAttempt.correctCount} / ${lastAttempt.totalQuestions} (${lastAttempt.scorePct}%)`,
+                          issuedDate,
+                          issuedBy: 'إدارة الدبلومة التربوية',
+                          createdAt: new Date().toISOString(),
+                        }).catch(() => {});
+                      }
+                      setPrintPayload({
+                        kind: 'certificate',
+                        certCode,
+                        studentName: ctx.currentUserName,
+                        departmentName: lastAttempt.departmentName || 'الدبلومة التربوية',
+                        examTitle: lastAttempt.examTitle,
+                        scorePct: lastAttempt.scorePct,
+                        correctCount: lastAttempt.correctCount,
+                        totalQuestions: lastAttempt.totalQuestions,
+                        issuedDate,
+                      });
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[#C89B3C]/60 px-3.5 py-2.5 text-xs font-bold text-[#9A721C] dark:text-[#D4AF37]"
                   >
-                    مراجعة الملفات في المكتبة
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab('student_self')}
-                    className="rounded-lg bg-[#0A192F] text-white px-3 py-1.5 text-[11px] font-bold"
-                  >
-                    فتح بنك الأخطاء والتدريب العلاجي
+                    <Award className="w-4 h-4" />
+                    <span>طباعة الشهادة</span>
                   </button>
                 </div>
               </div>
-            );
-          })()}
 
-          {canRevealAnswersForAttempt(lastAttempt) ? (
-            <div className="space-y-2">
-              {lastAttempt.breakdown.map((b, i) => (
-                <div
-                  key={b.questionId}
-                  className={`rounded-xl border p-3 text-xs space-y-1 ${
-                    b.isCorrect
-                      ? 'border-emerald-200 dark:border-emerald-800'
-                      : 'border-rose-200 dark:border-rose-800'
+              {/* Clean Separated Tabs: Mistakes ONLY by Default */}
+              <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 dark:border-slate-800 pb-2">
+                <button
+                  type="button"
+                  onClick={() => setResultReviewTab('mistakes')}
+                  className={`rounded-xl px-4 py-2 text-xs font-bold transition-colors tabular-nums ${
+                    resultReviewTab === 'mistakes'
+                      ? 'bg-rose-600 text-white'
+                      : 'bg-white dark:bg-[#0D1B30] border border-slate-200 dark:border-slate-800 text-rose-700 dark:text-rose-300'
                   }`}
                 >
-                  <p className="font-bold">
-                    {i + 1}. {b.prompt}
-                  </p>
-                  <p>
-                    إجابتك: <span className="font-semibold">{b.chosenAnswer}</span> · الإجابة المرجعية:{' '}
-                    <span className="font-bold text-emerald-700 dark:text-emerald-300">
-                      {b.correctAnswer}
-                    </span>
-                  </p>
-                  {b.advisoryNote && (
-                    <p className="text-amber-700 dark:text-amber-300 font-semibold">
-                      {b.advisoryNote}
-                    </p>
-                  )}
+                  الأخطاء فقط ({wrongRows.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setResultReviewTab('correct')}
+                  className={`rounded-xl px-4 py-2 text-xs font-bold transition-colors tabular-nums ${
+                    resultReviewTab === 'correct'
+                      ? 'bg-emerald-600 text-white'
+                      : 'bg-white dark:bg-[#0D1B30] border border-slate-200 dark:border-slate-800 text-emerald-700 dark:text-emerald-300'
+                  }`}
+                >
+                  الإجابات الصحيحة ({correctRows.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setResultReviewTab('all')}
+                  className={`rounded-xl px-4 py-2 text-xs font-bold transition-colors tabular-nums ${
+                    resultReviewTab === 'all'
+                      ? 'bg-[#0A192F] text-[#D4AF37]'
+                      : 'bg-white dark:bg-[#0D1B30] border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  مراجعة الكل ({lastAttempt.breakdown.length})
+                </button>
+              </div>
+
+              {/* Focused Review Cards */}
+              {!revealAllowed ? (
+                <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1B30] p-8 text-center text-xs font-semibold text-slate-500">
+                  سياسة هذا الامتحان تخفي الإجابات النموذجية حتى إغلاق نافذة الامتحان للجميع.
                 </div>
-              ))}
-            </div>
-          ) : (
-            <p className="text-xs font-semibold text-slate-500">
-              سياسة هذا الامتحان تخفي الإجابات النموذجية حتى إغلاق نافذة الامتحان للجميع.
-            </p>
-          )}
-        </div>
-      )}
+              ) : resultReviewTab === 'mistakes' && wrongRows.length === 0 ? (
+                <div className="rounded-2xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/25 p-8 text-center space-y-2">
+                  <CheckCircle2 className="w-10 h-10 text-emerald-600 mx-auto" />
+                  <p className="text-base font-display font-bold text-emerald-800 dark:text-emerald-200">
+                    ممتاز! مفيش أي أخطاء في الامتحان ده
+                  </p>
+                  <p className="text-xs text-slate-600 dark:text-slate-300">
+                    تقدر تختبر نفسك تاني بصياغات أسئلة جديدة ومختلفة من زرار «إعادة الامتحان بصياغات مختلفة» فوق.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {activeRows.map((b, i) => (
+                    <div
+                      key={`${b.questionId}_${i}`}
+                      className={`rounded-2xl border bg-white dark:bg-[#0D1B30] p-4 sm:p-5 space-y-2.5 ${
+                        b.isCorrect
+                          ? 'border-emerald-200 dark:border-emerald-800/80'
+                          : 'border-rose-300 dark:border-rose-800/90'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <span
+                          className={`text-[11px] font-bold ${
+                            b.isCorrect
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : 'text-rose-700 dark:text-rose-400'
+                          }`}
+                        >
+                          {b.isCorrect ? '✓ إجابة صحيحة' : `✗ خطأ رقم ${i + 1}`}
+                        </span>
+                        <span className="text-[11px] text-slate-400 tabular-nums">
+                          {QUESTION_TYPE_LABELS[b.questionType || 'mcq']}
+                        </span>
+                      </div>
+
+                      <p className="text-sm sm:text-base font-bold text-slate-900 dark:text-white leading-relaxed">
+                        {b.prompt}
+                      </p>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs pt-1">
+                        <div
+                          className={`rounded-xl px-3.5 py-2.5 border ${
+                            b.isCorrect
+                              ? 'border-emerald-200 bg-emerald-50/70 dark:bg-emerald-950/25 text-emerald-800 dark:text-emerald-200'
+                              : 'border-rose-200 bg-rose-50/70 dark:bg-rose-950/25 text-rose-800 dark:text-rose-200'
+                          }`}
+                        >
+                          <p className="text-[10px] font-bold opacity-80 mb-0.5">إجابتك</p>
+                          <p className="font-bold">{b.chosenAnswer}</p>
+                        </div>
+
+                        {!b.isCorrect && (
+                          <div className="rounded-xl px-3.5 py-2.5 border border-emerald-200 bg-emerald-50/70 dark:bg-emerald-950/25 text-emerald-800 dark:text-emerald-200">
+                            <p className="text-[10px] font-bold opacity-80 mb-0.5">الإجابة الصحيحة</p>
+                            <p className="font-bold">{b.correctAnswer}</p>
+                          </div>
+                        )}
+                      </div>
+
+                      {(b.explanation || b.focusTip || b.advisoryNote) && (
+                        <div className="rounded-xl bg-slate-50 dark:bg-slate-900/70 px-3.5 py-2.5 text-xs text-slate-700 dark:text-slate-300 space-y-1">
+                          {b.explanation && <p>{b.explanation}</p>}
+                          {b.focusTip && b.focusTip !== b.explanation && (
+                            <p className="font-semibold text-[#9A721C] dark:text-[#D4AF37]">
+                              ملاحظة تثبيت: {b.focusTip}
+                            </p>
+                          )}
+                          {b.advisoryNote && (
+                            <p className="text-amber-700 dark:text-amber-300 font-semibold">
+                              {b.advisoryNote}
+                            </p>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </main>
+          </div>
+        );
+      })()}
 
       {/* TAB 1: Official Exams — Organized Per Subject + Direct Library Pull Box */}
       {activeTab === 'official' && (
@@ -1919,7 +2569,7 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
 
               {pullFilteredLibrarySources.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 bg-white/70 dark:bg-slate-900/50 p-5 text-center text-xs text-slate-500">
-                  لا توجد ملفات مؤكدة للامتحانات في هذا القسم حالياً — أضف ملفاً داخل المكتبة أو فعّل صلاحيته للامتحانات.
+                  لا يوجد منهج أو خطة دراسية أو ملفات مؤكدة للامتحانات خاصة بهذا المقرر أو القسم حالياً — أضف ملفاً داخل المكتبة أو فعّل صلاحيته للامتحانات.
                 </div>
               ) : (
                 <div className="space-y-3">
@@ -2002,7 +2652,7 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {visibleOfficialExams.length === 0 ? (
               <div className="md:col-span-2 rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 p-10 text-center text-xs text-slate-500">
-                لا توجد امتحانات منشورة مطابقة لهذه المادة أو الفلتر حالياً.
+                لا يوجد منهج أو امتحانات منشورة خاصة بهذا المقرر أو الفلتر حالياً.
               </div>
             ) : (
               visibleOfficialExams.map((ex) => {
@@ -2077,13 +2727,34 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
                         );
                       }
                       return (
-                        <button
-                          type="button"
-                          onClick={() => startExamRunner(ex)}
-                          className="rounded-xl bg-[#0A192F] text-white px-4 py-2 text-xs font-bold"
-                        >
-                          بدء الحل بالتايمر
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => startExamRunner(ex)}
+                            className="rounded-xl bg-[#0A192F] text-white px-4 py-2 text-xs font-bold"
+                          >
+                            بدء الحل بالتايمر
+                          </button>
+                          {myAtts.length > 0 && (
+                            <button
+                              type="button"
+                              disabled={Boolean(rephrasingExamId)}
+                              onClick={() => void handleRetakeRephrasedExam(ex)}
+                              className="inline-flex items-center gap-1.5 rounded-xl border border-[#C89B3C] bg-amber-50/70 dark:bg-amber-950/20 text-[#9A721C] dark:text-[#D4AF37] px-3 py-2 text-xs font-bold disabled:opacity-60"
+                            >
+                              <RefreshCw
+                                className={`w-3.5 h-3.5 ${
+                                  rephrasingExamId === ex.id ? 'animate-spin' : ''
+                                }`}
+                              />
+                              <span>
+                                {rephrasingExamId === ex.id
+                                  ? 'جاري إعادة الصياغة...'
+                                  : 'إعادة بصياغة جديدة'}
+                              </span>
+                            </button>
+                          )}
+                        </>
                       );
                     })()}
                     <button
@@ -2253,10 +2924,10 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
           <div className="space-y-2.5">
             {visibleBankQuestions.length === 0 ? (
               <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 p-10 text-center text-xs text-slate-500">
-                لا توجد أسئلة مطابقة في بنك الأسئلة التربوي.
+                لا يوجد منهج أو أسئلة مطابقة لهذا المقرر أو الفلتر في بنك الأسئلة التربوي حالياً.
               </div>
             ) : (
-              visibleBankQuestions.map((q) => {
+              visibleBankQuestions.slice(0, bankVisibleLimit).map((q) => {
                 const selected = selectedBankIds.includes(q.id);
                 return (
                   <div
@@ -2331,6 +3002,17 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
                 );
               })
             )}
+            {visibleBankQuestions.length > bankVisibleLimit && (
+              <div className="pt-2 flex justify-center">
+                <button
+                  type="button"
+                  onClick={() => setBankVisibleLimit((n) => n + 100)}
+                  className="rounded-xl border border-[#C89B3C]/60 bg-white dark:bg-[#0D1B30] px-5 py-2.5 text-xs font-bold text-[#9A721C] dark:text-[#D4AF37] hover:bg-amber-50 dark:hover:bg-slate-900 tabular-nums"
+                >
+                  عرض 100 سؤال إضافي (المعروض {bankVisibleLimit} من أصل {visibleBankQuestions.length})
+                </button>
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -2363,6 +3045,7 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
                   onChange={(e) => {
                     setSelfCourseId(e.target.value);
                     setSelfFolderFilter('all');
+                    setSelectedSelfSourceIds([]);
                   }}
                   className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-semibold"
                 >
@@ -2377,7 +3060,10 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
                 <label className="block text-xs font-semibold mb-1">2. القسم داخل المكتبة</label>
                 <select
                   value={selfFolderFilter}
-                  onChange={(e) => setSelfFolderFilter(e.target.value)}
+                  onChange={(e) => {
+                    setSelfFolderFilter(e.target.value);
+                    setSelectedSelfSourceIds([]);
+                  }}
                   className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-semibold"
                 >
                   <option value="all">كل أقسام المادة</option>
@@ -2390,7 +3076,11 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
               </div>
             </div>
 
-            {selfCourseApprovedSources.length > 0 && (
+            {selfCourseApprovedSources.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-amber-300/80 dark:border-amber-800/60 bg-amber-50/40 dark:bg-amber-950/15 p-3 text-center text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                لا يوجد منهج أو خطة دراسية أو ملفات معتمدة خاصة بهذا المقرر حالياً — يمكنك رفع ملفك مباشرة أدناه أو اختيار مقرر آخر.
+              </div>
+            ) : (
               <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3 space-y-2">
                 <p className="text-[11px] font-bold text-[#0A192F] dark:text-[#D4AF37] flex items-center gap-1.5">
                   <FileText className="w-3.5 h-3.5" />
@@ -2473,17 +3163,33 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
               </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs font-semibold mb-1">عدد الأسئلة</label>
-                <input
-                  type="number"
-                  min={1}
-                  max={50}
-                  value={selfCount}
-                  onChange={(e) => setSelfCount(Math.min(50, Math.max(1, Number(e.target.value) || 5)))}
-                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-mono"
-                />
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="space-y-1.5">
+                <label className="block text-xs font-semibold">عدد الأسئلة (حتى 150 سؤالاً)</label>
+                <div className="flex flex-wrap gap-1">
+                  {[15, 30, 50, 100, 150].map((n) => (
+                    <button
+                      key={n}
+                      type="button"
+                      onClick={() => setSelfCount(n)}
+                      className={`px-2 py-1 rounded-lg text-[11px] font-bold border tabular-nums ${
+                        selfCount === n
+                          ? 'bg-[#0A192F] text-[#D4AF37] border-[#0A192F]'
+                          : 'border-slate-300 dark:border-slate-700'
+                      }`}
+                    >
+                      {n}
+                    </button>
+                  ))}
+                  <input
+                    type="number"
+                    min={1}
+                    max={150}
+                    value={selfCount}
+                    onChange={(e) => setSelfCount(Math.min(150, Math.max(1, Number(e.target.value) || 15)))}
+                    className="w-16 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 text-xs font-mono text-center"
+                  />
+                </div>
               </div>
               <div>
                 <label className="block text-xs font-semibold mb-1">مستوى الصعوبة</label>
@@ -2584,52 +3290,93 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
             </div>
 
             <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1B30] p-5 space-y-3">
-              <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                بنك الأخطاء المستمرة للمراجعة (
-                {ctx.mistakes.filter((m) => m.status === 'active_reminder').length})
-              </h3>
-              {ctx.mistakes.filter((m) => m.status === 'active_reminder').length === 0 ? (
-                <p className="text-xs text-slate-500">لا توجد أخطاء نشطة حالياً — عمل رائع!</p>
-              ) : (
-                <div className="space-y-2.5">
-                  {ctx.mistakes
-                    .filter((m) => m.status === 'active_reminder')
-                    .slice(0, 10)
-                    .map((m: DiplomaMistake) => (
-                      <div
-                        key={m.id}
-                        className="rounded-xl border border-slate-200 dark:border-slate-800 p-3 space-y-1.5 text-xs"
-                      >
-                        <p className="font-bold text-slate-900 dark:text-white">{m.prompt}</p>
-                        <p className="text-emerald-700 dark:text-emerald-300 font-semibold">
-                          الصواب: {m.correctAnswer}
+              {(() => {
+                const activeMistakes = ctx.mistakes.filter((m) => m.status === 'active_reminder');
+                return (
+                  <>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-sm font-bold text-slate-900 dark:text-white tabular-nums">
+                          بنك الأخطاء المستمرة للمراجعة ({activeMistakes.length})
+                        </h3>
+                        <p className="text-[11px] text-slate-500">
+                          أي سؤال تغلط فيه يتكرر هنا تلقائياً ولا يُزال إلا بعد حله صح مرتين متتاليتين.
                         </p>
+                      </div>
+                      {activeMistakes.length > 0 && (
                         <button
                           type="button"
-                          disabled={reinforcingId === m.id}
-                          onClick={async () => {
-                            setReinforcingId(m.id);
-                            try {
-                              const txt = await reinforceDiplomaMistakeWithAi(m);
-                              setReinforceMap((prev) => ({ ...prev, [m.id]: txt }));
-                            } finally {
-                              setReinforcingId(null);
-                            }
-                          }}
-                          className="inline-flex items-center gap-1 text-[11px] font-bold text-[#9A721C] dark:text-[#D4AF37]"
+                          onClick={() =>
+                            startMistakesDrillExam(
+                              activeMistakes.map((m) => ({
+                                id: m.id,
+                                prompt: m.prompt,
+                                options: m.options,
+                                correctIndex: m.correctIndex,
+                                correctAnswer: m.correctAnswer,
+                                explanation: m.explanation,
+                                focusTip: m.focusTip,
+                                courseName: m.courseName,
+                              })),
+                              `اختبار مراجعة أخطائي (${activeMistakes.length} سؤالاً)`,
+                              activeMistakes[0]?.courseName || 'مراجعة الأخطاء'
+                            )
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-[#C89B3C] text-[#0A192F] px-3.5 py-2 text-xs font-bold shrink-0 hover:opacity-95"
                         >
-                          <RefreshCw className="w-3 h-3" />
-                          <span>{reinforcingId === m.id ? 'جاري الشرح...' : 'شرح تثبيت المعلومة'}</span>
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          <span>ابدأ اختبار أخطائي الآن ({activeMistakes.length})</span>
                         </button>
-                        {reinforceMap[m.id] && (
-                          <p className="rounded-lg bg-amber-50/60 dark:bg-amber-950/20 p-2 text-[11px] whitespace-pre-wrap">
-                            {reinforceMap[m.id]}
-                          </p>
-                        )}
+                      )}
+                    </div>
+                    {activeMistakes.length === 0 ? (
+                      <p className="text-xs text-slate-500">لا توجد أخطاء نشطة حالياً — عمل رائع!</p>
+                    ) : (
+                      <div className="space-y-2.5 max-h-96 overflow-y-auto pr-0.5">
+                        {activeMistakes.slice(0, 40).map((m: DiplomaMistake) => (
+                          <div
+                            key={m.id}
+                            className="rounded-xl border border-slate-200 dark:border-slate-800 p-3 space-y-1.5 text-xs"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-bold text-slate-500">
+                              <span>{m.courseName}</span>
+                              <span className="tabular-nums text-amber-700 dark:text-amber-300">
+                                تكرر الخطأ: {m.wrongCount || 1}× · الإتقان: {m.consecutiveCorrect || 0}/2
+                              </span>
+                            </div>
+                            <p className="font-bold text-slate-900 dark:text-white">{m.prompt}</p>
+                            <p className="text-emerald-700 dark:text-emerald-300 font-semibold">
+                              الصواب: {m.correctAnswer}
+                            </p>
+                            <button
+                              type="button"
+                              disabled={reinforcingId === m.id}
+                              onClick={async () => {
+                                setReinforcingId(m.id);
+                                try {
+                                  const txt = await reinforceDiplomaMistakeWithAi(m);
+                                  setReinforceMap((prev) => ({ ...prev, [m.id]: txt }));
+                                } finally {
+                                  setReinforcingId(null);
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 text-[11px] font-bold text-[#9A721C] dark:text-[#D4AF37]"
+                            >
+                              <RefreshCw className="w-3 h-3" />
+                              <span>{reinforcingId === m.id ? 'جاري الشرح...' : 'شرح تثبيت المعلومة'}</span>
+                            </button>
+                            {reinforceMap[m.id] && (
+                              <p className="rounded-lg bg-amber-50/60 dark:bg-amber-950/20 p-2 text-[11px] whitespace-pre-wrap">
+                                {reinforceMap[m.id]}
+                              </p>
+                            )}
+                          </div>
+                        ))}
                       </div>
-                    ))}
-                </div>
-              )}
+                    )}
+                  </>
+                );
+              })()}
             </div>
           </div>
         </div>
@@ -2820,7 +3567,7 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
             <h3 className="text-base font-bold text-slate-900 dark:text-white">
               إعداد ونشر امتحان رسمي ({selectedBankIds.length} سؤال محدد من البنك)
             </h3>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
                 <label className="block text-xs font-semibold mb-1">عنوان الامتحان</label>
                 <input
@@ -2831,17 +3578,52 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
                 />
               </div>
               <div>
-                <label className="block text-xs font-semibold mb-1">المقرر</label>
+                <label className="block text-xs font-semibold mb-1">التخصص / القسم</label>
+                <select
+                  value={exDeptId}
+                  onChange={(e) => {
+                    const nextDeptId = e.target.value;
+                    setExDeptId(nextDeptId);
+                    if (nextDeptId) {
+                      const allowed = accessibleCourses.filter((c) =>
+                        doesDiplomaCourseMatchDepartment(c, nextDeptId, ctx.departments)
+                      );
+                      if (!allowed.some((c) => c.id === exCourseId)) {
+                        setExCourseId('');
+                      }
+                    }
+                    setExSourceFolderFilter('all');
+                    setSelectedSourceIds([]);
+                    setSelectedBankIds([]);
+                  }}
+                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs"
+                >
+                  <option value="">اختر التخصص (أو حسب المقرر)</option>
+                  {ctx.departments.filter((d) => !d.isShared && !d.archived).map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold mb-1">المقرر / المنهج</label>
                 <select
                   value={exCourseId}
                   onChange={(e) => {
                     setExCourseId(e.target.value);
                     setExSourceFolderFilter('all');
+                    setSelectedSourceIds([]);
+                    setSelectedBankIds([]);
                   }}
                   className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs"
                 >
-                  <option value="">عام</option>
-                  {accessibleCourses.map((c) => (
+                  <option value="">
+                    {exDeptId && builderFilteredCourses.length === 0
+                      ? 'لا يوجد منهج أو خطة دراسية لهذا التخصص'
+                      : 'اختر المقرر الدراسي...'}
+                  </option>
+                  {builderFilteredCourses.map((c) => (
                     <option key={c.id} value={c.id}>
                       {c.name}
                     </option>
@@ -2849,6 +3631,12 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
                 </select>
               </div>
             </div>
+
+            {exDeptId && builderFilteredCourses.length === 0 && (
+              <div className="rounded-xl border border-amber-300 dark:border-amber-800/70 bg-amber-50/70 dark:bg-amber-950/25 px-3.5 py-2.5 text-xs font-semibold text-amber-900 dark:text-amber-200">
+                لا يوجد منهج أو خطة دراسية خاصة بهذا التخصص / القسم حالياً — يمكنك إضافة مقرر وربطه بهذا القسم أو اختيار تخصص آخر.
+              </div>
+            )}
 
             <div className="grid grid-cols-3 gap-3">
               <div>
@@ -2884,7 +3672,7 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 gap-3">
               <div>
                 <label className="block text-xs font-semibold mb-1">سياسة إظهار الإجابات</label>
                 <select
@@ -2895,24 +3683,6 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
                   <option value="immediate">فوراً بعد التسليم</option>
                   <option value="after_close">بعد إغلاق الامتحان للجميع</option>
                   <option value="never">عدم إظهار الإجابات للطلاب</option>
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs font-semibold mb-1">التخصص (اختياري)</label>
-                <select
-                  value={exDeptId}
-                  onChange={(e) => {
-                    setExDeptId(e.target.value);
-                    setExSourceFolderFilter('all');
-                  }}
-                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs"
-                >
-                  <option value="">حسب المقرر / جميع المسموح لهم</option>
-                  {ctx.departments.filter((d) => !d.isShared).map((d) => (
-                    <option key={d.id} value={d.id}>
-                      {d.name}
-                    </option>
-                  ))}
                 </select>
               </div>
             </div>
@@ -3104,8 +3874,12 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
               </div>
 
               {accessibleBuilderSources.length === 0 ? (
-                <p className="text-[11px] text-slate-500">
-                  لا توجد ملفات مؤكدة في مكتبة هذا المقرر بعد — يمكنك رفع ملف مباشرة أو لصق النص وبنك الأسئلة أدناه لتوليد/استخراج الأسئلة فوراً.
+                <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                  {builderStrictCourseFilter && !exCourseId && !exDeptId
+                    ? 'اختر التخصص / القسم أو المقرر أولاً لعرض الملفات والمصادر الخاصة به فقط دون عرض باقي المناهج.'
+                    : exDeptId && builderFilteredCourses.length === 0
+                    ? 'لا يوجد منهج أو خطة دراسية أو ملفات خاصة بهذا التخصص / القسم حالياً.'
+                    : 'لا يوجد منهج أو ملفات معتمدة خاصة بهذا المقرر حالياً — يمكنك رفع ملف مباشرة أو لصق النص وبنك الأسئلة أدناه.'}
                 </p>
               ) : (
                 <div className="max-h-36 overflow-y-auto space-y-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-2.5">
@@ -3188,15 +3962,33 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 items-end">
                 <div>
-                  <label className="block text-[10px] font-bold mb-1">عدد الأسئلة المولّدة</label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={60}
-                    value={genFromFilesCount}
-                    onChange={(e) => setGenFromFilesCount(Math.min(60, Math.max(1, Number(e.target.value) || 10)))}
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-mono"
-                  />
+                  <label className="block text-[10px] font-bold mb-1">عدد الأسئلة المولّدة (حتى 150)</label>
+                  <div className="flex flex-wrap gap-1 items-center">
+                    {[20, 40, 60, 100, 150].map((n) => (
+                      <button
+                        key={n}
+                        type="button"
+                        onClick={() => setGenFromFilesCount(n)}
+                        className={`px-1.5 py-1 rounded-md text-[10px] font-bold border tabular-nums ${
+                          genFromFilesCount === n
+                            ? 'bg-[#0A192F] text-[#D4AF37] border-[#0A192F]'
+                            : 'border-slate-300 dark:border-slate-700'
+                        }`}
+                      >
+                        {n}
+                      </button>
+                    ))}
+                    <input
+                      type="number"
+                      min={1}
+                      max={150}
+                      value={genFromFilesCount}
+                      onChange={(e) =>
+                        setGenFromFilesCount(Math.min(150, Math.max(1, Number(e.target.value) || 20)))
+                      }
+                      className="w-16 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 text-xs font-mono text-center"
+                    />
+                  </div>
                 </div>
                 <div>
                   <label className="block text-[10px] font-bold mb-1">نمط التوليد</label>
@@ -3280,8 +4072,12 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
                 )}
               </div>
               {builderScopedBankQuestions.length === 0 ? (
-                <p className="text-[11px] text-slate-500">
-                  لا توجد أسئلة مطابقة لهذا المقرر بعد. ولّد أسئلة من الملفات أعلاه أو أضف سؤالاً لبنك الأسئلة.
+                <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                  {builderStrictCourseFilter && !exCourseId && !exDeptId
+                    ? 'اختر التخصص / القسم أو المقرر أولاً لعرض أسئلة البنك الخاصة به فقط دون خلط باقي المناهج.'
+                    : exDeptId && builderFilteredCourses.length === 0
+                    ? 'لا يوجد منهج أو خطة دراسية أو أسئلة خاصة بهذا التخصص / القسم حالياً.'
+                    : 'لا توجد أسئلة مطابقة لهذا المقرر في بنك الأسئلة حالياً. ولّد أسئلة من الملفات أعلاه أو أضف سؤالاً لبنك الأسئلة.'}
                 </p>
               ) : (
                 builderScopedBankQuestions.map((q) => (
@@ -3667,6 +4463,16 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
           </form>
         </div>
       )}
+
+      <DiplomaBatchExamFactoryModal
+        open={batchFactoryOpen}
+        onClose={() => setBatchFactoryOpen(false)}
+        ctx={ctx}
+        accessibleCourses={accessibleCourses}
+        canManageExams={canManageExams}
+        canApproveContent={canApproveContent}
+        defaultCourseId={exCourseId || selfCourseId || accessibleCourses[0]?.id}
+      />
     </div>
   );
 };
