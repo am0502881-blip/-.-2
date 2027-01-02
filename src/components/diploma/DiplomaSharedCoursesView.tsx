@@ -21,6 +21,16 @@ import {
 } from '../../services/platformService';
 import { canAccessCourse, hasDiplomaPerm, type DiplomaSharedContext } from './diplomaTypes';
 import { LearningTechBundleBanner } from './LearningTechBundleBanner';
+import { TeachingSkillsBundleBanner } from './TeachingSkillsBundleBanner';
+import { ActionResearchBundleBanner } from './ActionResearchBundleBanner';
+import { InclusiveDesignBundleBanner } from './InclusiveDesignBundleBanner';
+import { EduResearchActionBundleBanner } from './EduResearchActionBundleBanner';
+import { EduThoughtAppsBundleBanner } from './EduThoughtAppsBundleBanner';
+import { SubjectKnowledgeBundleBanner } from './SubjectKnowledgeBundleBanner';
+import { TeachingSubjectKnowledge1BundleBanner } from './TeachingSubjectKnowledge1BundleBanner';
+import { SocialPsychologyBundleBanner } from './SocialPsychologyBundleBanner';
+import { ActionResearchCurrBundleBanner } from './ActionResearchCurrBundleBanner';
+import { AssessmentLearning1BundleBanner } from './AssessmentLearning1BundleBanner';
 
 interface DiplomaSharedCoursesViewProps {
   ctx: DiplomaSharedContext;
@@ -233,7 +243,19 @@ export const DiplomaSharedCoursesView: React.FC<DiplomaSharedCoursesViewProps> =
         </div>
       </div>
 
-      <LearningTechBundleBanner ctx={ctx} compact />
+      <div className="space-y-2">
+        <LearningTechBundleBanner ctx={ctx} compact />
+        <TeachingSkillsBundleBanner ctx={ctx} compact />
+        <ActionResearchBundleBanner ctx={ctx} compact />
+        <InclusiveDesignBundleBanner ctx={ctx} compact />
+        <EduResearchActionBundleBanner ctx={ctx} compact />
+        <EduThoughtAppsBundleBanner ctx={ctx} compact />
+        <SubjectKnowledgeBundleBanner ctx={ctx} compact />
+        <TeachingSubjectKnowledge1BundleBanner ctx={ctx} compact />
+        <SocialPsychologyBundleBanner ctx={ctx} compact />
+        <ActionResearchCurrBundleBanner ctx={ctx} compact />
+        <AssessmentLearning1BundleBanner ctx={ctx} compact />
+      </div>
 
       {/* Courses Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">

@@ -8,6 +8,7 @@ import {
   Flame,
   GraduationCap,
   Layers,
+  Link2,
   Megaphone,
   Search,
   Sparkles,
@@ -33,6 +34,17 @@ import {
   type DiplomaSharedContext,
 } from './diplomaTypes';
 import { LearningTechBundleBanner } from './LearningTechBundleBanner';
+import { TeachingSkillsBundleBanner } from './TeachingSkillsBundleBanner';
+import { ActionResearchBundleBanner } from './ActionResearchBundleBanner';
+import { InclusiveDesignBundleBanner } from './InclusiveDesignBundleBanner';
+import { EduResearchActionBundleBanner } from './EduResearchActionBundleBanner';
+import { EduThoughtAppsBundleBanner } from './EduThoughtAppsBundleBanner';
+import { SubjectKnowledgeBundleBanner } from './SubjectKnowledgeBundleBanner';
+import { TeachingSubjectKnowledge1BundleBanner } from './TeachingSubjectKnowledge1BundleBanner';
+import { SocialPsychologyBundleBanner } from './SocialPsychologyBundleBanner';
+import { ActionResearchCurrBundleBanner } from './ActionResearchCurrBundleBanner';
+import { AssessmentLearning1BundleBanner } from './AssessmentLearning1BundleBanner';
+import { PublicDiplomaLinkManagerModal } from './PublicDiplomaLinkManagerModal';
 
 interface DiplomaHomeDashboardProps {
   ctx: DiplomaSharedContext;
@@ -41,6 +53,7 @@ interface DiplomaHomeDashboardProps {
 export const DiplomaHomeDashboard: React.FC<DiplomaHomeDashboardProps> = ({ ctx }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const [publicLinkOpen, setPublicLinkOpen] = useState(false);
   const [diplomaPosters, setDiplomaPosters] = useState<PublishedPosterDeck[]>([]);
 
   useEffect(() => {
@@ -263,6 +276,16 @@ export const DiplomaHomeDashboard: React.FC<DiplomaHomeDashboardProps> = ({ ctx 
                 ({unreadCount})
               </span>
             </button>
+            {(ctx.isOwner || hasDiplomaPerm(ctx, 'exams')) && (
+              <button
+                type="button"
+                onClick={() => setPublicLinkOpen(true)}
+                className="inline-flex items-center gap-2 rounded-xl border border-[#C89B3C] bg-amber-50/80 dark:bg-amber-950/30 text-[#8A661B] dark:text-[#F5DC8B] px-4 py-2.5 text-xs font-extrabold hover:bg-amber-100 dark:hover:bg-amber-950/50 transition-colors whitespace-nowrap shrink-0"
+              >
+                <Link2 className="w-4 h-4 text-[#C89B3C]" />
+                <span>رابط الامتحانات العام</span>
+              </button>
+            )}
             {canSeeCourses && (
               <button
                 type="button"
@@ -425,8 +448,22 @@ export const DiplomaHomeDashboard: React.FC<DiplomaHomeDashboardProps> = ({ ctx 
         </div>
       </div>
 
-      {/* تطبيقات تكنولوجيا التعلم — 801 سؤال · 26 امتحان جاهز */}
-      {canSeeExams && <LearningTechBundleBanner ctx={ctx} />}
+      {/* تطبيقات تكنولوجيا التعلم + المهارات الأساسية + أصول البحث الإجرائي + تصميم التعليم الشامل + البحث التربوي وبحوث الفعل */}
+      {canSeeExams && (
+        <div className="space-y-2.5">
+          <LearningTechBundleBanner ctx={ctx} />
+          <TeachingSkillsBundleBanner ctx={ctx} />
+          <ActionResearchBundleBanner ctx={ctx} />
+          <InclusiveDesignBundleBanner ctx={ctx} />
+          <EduResearchActionBundleBanner ctx={ctx} />
+          <EduThoughtAppsBundleBanner ctx={ctx} />
+          <SubjectKnowledgeBundleBanner ctx={ctx} />
+          <TeachingSubjectKnowledge1BundleBanner ctx={ctx} />
+          <SocialPsychologyBundleBanner ctx={ctx} />
+          <ActionResearchCurrBundleBanner ctx={ctx} />
+          <AssessmentLearning1BundleBanner ctx={ctx} />
+        </div>
+      )}
 
       {/* Notification Center Drawer */}
       {notificationsOpen && (
@@ -895,6 +932,12 @@ export const DiplomaHomeDashboard: React.FC<DiplomaHomeDashboardProps> = ({ ctx 
           </div>
         </div>
       )}
+
+      <PublicDiplomaLinkManagerModal
+        open={publicLinkOpen}
+        onClose={() => setPublicLinkOpen(false)}
+        ctx={ctx}
+      />
     </div>
   );
 };

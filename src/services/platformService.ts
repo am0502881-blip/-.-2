@@ -8563,6 +8563,117 @@ export async function rephraseDiplomaExamWithAi(params: {
   return data.questions;
 }
 
+export interface ExtractedPaperQuestion {
+  id: string;
+  label: string;
+  questionType: 'mcq' | 'true_false' | 'fill_blank' | 'short_answer' | 'essay' | 'matching' | 'ordering';
+  prompt: string;
+  options: string[];
+  pageNumber?: number;
+  needsReview?: boolean;
+  reviewNote?: string;
+}
+
+export interface SolvedPaperQuestion {
+  id: string;
+  label: string;
+  questionType: 'mcq' | 'true_false' | 'fill_blank' | 'short_answer' | 'essay' | 'matching' | 'ordering';
+  prompt: string;
+  options: string[];
+  answer: string;
+  correctIndex: number;
+  sourceType: 'bank' | 'notes' | 'outside_notes';
+  sourceTitle: string;
+  matchedBankId: string;
+  evidenceQuote: string;
+  explanation: string;
+  confidence: 'high' | 'medium' | 'low';
+}
+
+export async function extractExamPaperFromImages(params: {
+  scope: 'diploma' | 'general';
+  stage?: string;
+  grade?: string;
+  subject?: string;
+  courseName?: string;
+  images: Array<{ base64: string; mimeType: string }>;
+}): Promise<{ detectedTitle: string; questions: ExtractedPaperQuestion[]; pagesCount: number }> {
+  const headers = await getAuthHeader();
+  const resp = await fetch('/api/paper-solver/extract', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify(params),
+  });
+  const data = await safeParseJsonResponse<{
+    error?: string;
+    detectedTitle?: string;
+    questions?: ExtractedPaperQuestion[];
+    pagesCount?: number;
+  }>(resp);
+  if (!resp.ok) {
+    throw new Error(data.error || 'تعذر قراءة الأسئلة من صور ورقة الامتحان.');
+  }
+  return {
+    detectedTitle: data.detectedTitle || '',
+    questions: Array.isArray(data.questions) ? data.questions : [],
+    pagesCount: Number(data.pagesCount || params.images.length),
+  };
+}
+
+export async function solveExamPaperWithNotes(params: {
+  scope: 'diploma' | 'general';
+  subjectLabel: string;
+  missingPolicy: 'warn_only' | 'solve_with_badge';
+  essayStyle: 'concise_points' | 'full_model';
+  questions: Array<{
+    id: string;
+    label: string;
+    questionType: string;
+    prompt: string;
+    options: string[];
+    bankCandidates: Array<{
+      id: string;
+      prompt: string;
+      correctAnswer: string;
+      explanation: string;
+      sourceLabel: string;
+      score: number;
+    }>;
+    noteExcerpts: Array<{
+      sourceTitle: string;
+      snippet: string;
+    }>;
+  }>;
+}): Promise<{
+  results: SolvedPaperQuestion[];
+  summary: { total: number; fromBank: number; fromNotes: number; outsideNotes: number };
+}> {
+  const headers = await getAuthHeader();
+  const resp = await fetch('/api/paper-solver/solve', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify(params),
+  });
+  const data = await safeParseJsonResponse<{
+    error?: string;
+    results?: SolvedPaperQuestion[];
+    summary?: { total: number; fromBank: number; fromNotes: number; outsideNotes: number };
+  }>(resp);
+  if (!resp.ok) {
+    throw new Error(data.error || 'تعذر حل ورقة الامتحان من المذكرة.');
+  }
+  const results = Array.isArray(data.results) ? data.results : [];
+  return {
+    results,
+    summary: data.summary || {
+      total: results.length,
+      fromBank: results.filter((r) => r.sourceType === 'bank').length,
+      fromNotes: results.filter((r) => r.sourceType === 'notes').length,
+      outsideNotes: results.filter((r) => r.sourceType === 'outside_notes').length,
+    },
+  };
+}
+
 export async function exportDiplomaStudyDocx(payload: {
   kind: 'source' | 'exam';
   title: string;

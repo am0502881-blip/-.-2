@@ -71,6 +71,11 @@ import {
   setLastSyncTimestamp,
 } from './lib/offlineSync';
 import { isDiplomaAdminExpired } from './components/diploma/diplomaTypes';
+const PublicDiplomaExamsPortal = lazy(() =>
+  import('./components/diploma/PublicDiplomaExamsPortal').then((m) => ({
+    default: m.PublicDiplomaExamsPortal,
+  }))
+);
 import type {
   Announcement,
   AssistantTeacher,
@@ -3005,6 +3010,31 @@ export default function App() {
     [notify]
   );
 
+  const isPublicDiplomaExamsPortalMode =
+    typeof window !== 'undefined' &&
+    (() => {
+      const p = new URLSearchParams(window.location.search);
+      const val = p.get('diploma-exams') || p.get('diploma_exams');
+      return val === '1' || val === 'true' || p.get('mode') === 'diploma-exams';
+    })();
+
+  if (isPublicDiplomaExamsPortalMode) {
+    return (
+      <Suspense
+        fallback={
+          <div
+            dir="rtl"
+            className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-[#071120] text-sm font-bold text-[#0A192F] dark:text-[#D4AF37]"
+          >
+            جاري فتح بوابة امتحانات التربوي...
+          </div>
+        }
+      >
+        <PublicDiplomaExamsPortal />
+      </Suspense>
+    );
+  }
+
   if (!authReady || showcaseLoading) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-[#071120]">
@@ -4252,7 +4282,9 @@ export default function App() {
                   incomingDraft={incomingExamDraft}
                   onClearIncomingDraft={() => setIncomingExamDraft(null)}
                   initialTab={
-                    sectionSubAction === 'studio'
+                    sectionSubAction === 'paper_solver'
+                      ? 'paper_solver'
+                      : sectionSubAction === 'studio'
                       ? 'studio'
                       : sectionSubAction === 'exams' ||
                         sectionSubAction === 'published' ||

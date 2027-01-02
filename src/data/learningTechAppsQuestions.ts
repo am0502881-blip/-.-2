@@ -5,6 +5,8 @@ import type {
   DiplomaMcqQuestion,
 } from '../types';
 
+import { LEARNING_TECH_EXTENDED_QUESTIONS } from './learningTechExtendedQuestions';
+
 export const LEARNING_TECH_COURSE_ID = 'course_learning_tech_apps';
 export const LEARNING_TECH_COURSE_NAME = 'تطبيقات تكنولوجيا التعلم';
 
@@ -22,7 +24,8 @@ export interface LearningTechSeedQuestion {
   number: number;
   topic: LearningTechTopicKey;
   topicLabel: string;
-  type: 'true_false' | 'mcq';
+  type: 'true_false' | 'mcq' | 'fill_blank' | 'short_answer';
+  subCategory?: 'fill_blank' | 'why' | 'results';
   prompt: string;
   options: string[];
   correctIndex: number;
@@ -79,8 +82,8 @@ function mkMcq(
   };
 }
 
-// بنك الأسئلة الكامل لمادة «تطبيقات تكنولوجيا التعلم» (الصفحات 1 إلى 52 — بدون تكرار)
-export const LEARNING_TECH_APPS_QUESTIONS: LearningTechSeedQuestion[] = [
+// بنك الأسئلة الأساسي لمادة «تطبيقات تكنولوجيا التعلم» (الصفحات 1 إلى 52 — 820 سؤالاً)
+const LEARNING_TECH_BASE_QUESTIONS: LearningTechSeedQuestion[] = [
   mkTf("lta_p1_q1_tf", 1, 1, "ar", "الواقع المعزز والافتراضي", "يعد الواقع المعزز أحد التوجهات العالمية لتطبيقات التكنولوجيا الحديثة في العام 2023.", 0),
   mkTf("lta_p1_q2_tf", 1, 2, "ar", "الواقع المعزز والافتراضي", "يعد الواقع المعزز أحد القنوات الواعدة التي تخدم الأغراض التربوية.", 0),
   mkTf("lta_p1_q3_tf", 1, 3, "ar", "الواقع المعزز والافتراضي", "يعرف الواقع المعزز بأنه تكنولوجيا ثلاثية الأبعاد تدمج بين الواقع الحقيقي والواقع الافتراضي أي بين الكائن الحقيقي والكائن الافتراضي ويتم التفاعل معها في الوقت الحقيقي أثناء قيام الفرد بالمهمة الحقيقية.", 0),
@@ -876,12 +879,38 @@ export const LEARNING_TECH_APPS_QUESTIONS: LearningTechSeedQuestion[] = [
   mkMcq("lta_p51_q56_mcq", 51, 56, "platforms", "المنصات التعليمية ونظام الموودل", "من مميزات نظام الموودل أنه ............", ["لا يدعم اللغة العربية", "يتوافق مع كثير من البرامج التطبيقية", "إجراءات الأمان به قوية", "جميع ما سبق"], 1),
   mkMcq("lta_p52_q57_mcq", 52, 57, "platforms", "المنصات التعليمية ونظام الموودل", "من مميزات نظام الموودل أنه ............", ["لا يدعم اللغة العربية", "لا يتوافق مع كثير من البرامج التطبيقية", "إجراءات الأمان به ليست قوية بالقدر الكافي", "يسمح للمعلم بتتبع مسارات الطلاب ومراقبتهم"], 3),
   mkMcq("lta_p52_q58_mcq", 52, 58, "platforms", "المنصات التعليمية ونظام الموودل", "من عيوب نظام الموودل أنه ............", ["لا يدعم اللغة العربية", "لا يتوافق مع كثير من البرامج التطبيقية", "إجراءات الأمان به ليست قوية بالقدر الكافي", "إجراءات الأمان به قوية"], 2),
-  mkMcq("lta_p52_q59_mcq", 52, 59, "platforms", "المنصات التعليمية ونظام الموودل", "من مميزات نظام الموودل جميع ما يلي ما عدا:", ["إمكانية حفظ سجلات كاملة لجلسات الدردشة السابقة", "يوفر الفرصة أمام المعلم لعمل نسخ احتياطي لمحتويات المقرر", "غير قابل للتعطيل أو التوقف", "جميع ما سبق"], 2),
-  mkMcq("lta_p52_q60_mcq", 52, 60, "edtech", "أساسيات تكنولوجيا التعليم والوسائل والتقويم", "من الشروط الأساسية لأنظمة التعلم الإلكتروني جميع ما يلي ما عدا:", ["التواصل", "التوصيل", "يسمح للمعلم بتتبع مسارات الطلاب ومراقبتهم", "الدعم"], 2),
+  mkMcq("lta_p52_q59_mcq", 52, 59, "platforms", "المنصات التعليمية ونظام الموودل", "من مميزات نظام الموودل أنه:", ["إمكانية حفظ سجلات كاملة لجلسات الدردشة السابقة", "يوفر الفرصة أمام المعلم لعمل نسخ احتياطي لمحتويات المقرر", "يسمح للمعلم بتتبع مسارات الطلاب ومراقبتهم", "جميع ما سبق"], 3),
+  mkMcq("lta_p52_q60_mcq", 52, 60, "edtech", "أساسيات تكنولوجيا التعليم والوسائل والتقويم", "من الشروط الأساسية لأنظمة التعلم الإلكتروني جميع ما يلي ما عدا:", ["التواصل", "التوصيل", "الترابط", "الدعم"], 2),
   mkMcq("lta_p52_q61_mcq", 52, 61, "edtech", "أساسيات تكنولوجيا التعليم والوسائل والتقويم", "أداة البحث بالعبارة كما هي تمامًا Phrase search عبر الإنترنت هي:", ["Or", "and", "\" \"", "( )"], 2),
   mkMcq("lta_p52_q62_mcq", 52, 62, "edtech", "أساسيات تكنولوجيا التعليم والوسائل والتقويم", "يمكن للمعلم حفظ عناوين المواقع المفضلة التي يقوم بزيارتها عبر الإنترنت من خلال:", ["أداة Refresh", "أداة Forward", "أداة History", "أداة Favorites"], 3),
   mkMcq("lta_p52_q63_mcq", 52, 63, "edtech", "أساسيات تكنولوجيا التعليم والوسائل والتقويم", "من مجالات تكنولوجيا التعليم الفرعية جميع ما يلي ما عدا:", ["تصميم التعليم", "تطوير التعليم", "تطبيق التعليم", "إدارة التعليم"], 2),
   mkMcq("lta_p19_q12_mcq", 19, 12, "ar", "الواقع المعزز والافتراضي", "الواقع التعليمي الذي يجمع بين الواقع الحقيقي والواقع الخيالي يمكن عرضه من خلال ............", ["الكتاب المدرسي", "الفيديو", "الهاتف الذكي", "جهاز التابلت"], 2),
+  // إضافات موثّقة مباشرة من صور المذكرة الأساسية (ص 42 و ص 49)
+  mkMcq("lta_ref_p42_q2_mcq", 42, 2, "edtech", "أساسيات تكنولوجيا التعليم والوسائل والتقويم", "تهدف تكنولوجيا التعلم إلى تحقيق:", ["التعلم النظري", "التعلم التجريبي", "علم تجريبي", "علم نظري تطبيقي"], 3),
+  mkMcq("lta_ref_p42_q3_mcq", 42, 3, "edtech", "أساسيات تكنولوجيا التعليم والوسائل والتقويم", "من مجالات تكنولوجيا التعلم الفرعية:", ["تصميم التعلم", "تطبيق التعلم", "تنظير التعلم", "تفسير التعلم"], 0),
+  mkMcq("lta_ref_p42_q4_mcq", 42, 4, "edtech", "أساسيات تكنولوجيا التعليم والوسائل والتقويم", "عدد مجالات تكنولوجيا التعلم الفرعية هو:", ["ثلاث مجالات", "أربعة مجالات", "خمسة مجالات", "ستة مجالات"], 2),
+  mkMcq("lta_ref_p42_q5_mcq", 42, 5, "edtech", "أساسيات تكنولوجيا التعليم والوسائل والتقويم", "من المجالات الفرعية لتكنولوجيا التعلم جميع ما يلي ما عدا:", ["تصميم التعلم", "تطوير التعلم", "تنفيذ التعلم", "تقويم مصادر التعلم"], 2),
+  mkMcq("lta_ref_p42_q6_mcq", 42, 6, "edtech", "أساسيات تكنولوجيا التعليم والوسائل والتقويم", "يسهم التعلم النشط في تحقيق:", ["قوة التعلم", "متعة التعلم", "عمق التعلم", "A و B معًا (قوة ومتعة التعلم)"], 3),
+  mkMcq("lta_ref_p42_q7_mcq", 42, 7, "edtech", "أساسيات تكنولوجيا التعليم والوسائل والتقويم", "من شروط إنتاج الوسيلة التعليمية الجيدة:", ["البساطة", "التنوع", "التكامل", "التجريد"], 0),
+  mkMcq("lta_ref_p42_q8_mcq", 42, 8, "edtech", "أساسيات تكنولوجيا التعليم والوسائل والتقويم", "الأخطاء في الوسيلة التعليمية قد تكون أخطاء:", ["علمية", "لغوية", "فنية", "جميع ما سبق"], 3),
+  mkMcq("lta_ref_p42_q9_mcq", 42, 9, "edtech", "أساسيات تكنولوجيا التعليم والوسائل والتقويم", "تتضمن قواعد استخدام الوسيلة التعليمية:", ["قبل الاستخدام", "أثناء الاستخدام", "بعد الاستخدام", "جميع ما سبق"], 3),
+  mkMcq("lta_ref_p42_q10_mcq", 42, 10, "edtech", "أساسيات تكنولوجيا التعليم والوسائل والتقويم", "من أهمية توظيف المعلم لتكنولوجيا التعليم:", ["تحقيق التفاعل", "مواكبة التطور", "تنمية الذكاءات", "جميع ما سبق"], 3),
+  mkMcq("lta_ref_p42_q11_mcq", 42, 11, "edtech", "أساسيات تكنولوجيا التعليم والوسائل والتقويم", "إنتاج الوسيلة التعليمية بخامات بيئية يجعلها:", ["غير مكلفة", "تخاطب لغة الطلاب", "تنمي الذكاءات", "A و B معًا"], 3),
+  mkMcq("lta_ref_p49_q26_mcq", 49, 26, "edtech", "أساسيات تكنولوجيا التعليم والوسائل والتقويم", "من أهم ما يميز التعلم بمساعدة الكمبيوتر أنه يرتكز حول:", ["المعلم", "المحتوى", "المتعلم", "تحكم المتعلم في معدل العرض"], 2),
+  mkMcq("lta_ref_p49_q27_mcq", 49, 27, "edtech", "أساسيات تكنولوجيا التعليم والوسائل والتقويم", "يعتبر هذا المدخل من أقل مداخل الكمبيوتر حاجة إلى مهارة:", ["التعلم المدار بالكمبيوتر", "التعلم المعزز بالكمبيوتر", "التعلم القائم على الكمبيوتر", "التعلم المعتمد على الكمبيوتر"], 1),
+  mkMcq("lta_ref_p49_q28_mcq", 49, 28, "edtech", "أساسيات تكنولوجيا التعليم والوسائل والتقويم", "يكون الدور الأساسي في مدخل التعلم المعزز بالكمبيوتر لـ:", ["الحاسب الآلي", "المتعلم", "المعلم", "(أ – ج) معًا"], 2),
+  mkMcq("lta_ref_p49_q29_mcq", 49, 29, "edtech", "أساسيات تكنولوجيا التعليم والوسائل والتقويم", "يكون الدور الأساسي في مدخل التعلم القائم على الكمبيوتر لـ:", ["الحاسب الآلي", "المتعلم", "المعلم", "(أ – ج) معًا"], 0),
+  mkMcq("lta_ref_p49_q30_mcq", 49, 30, "edtech", "أساسيات تكنولوجيا التعليم والوسائل والتقويم", "يكون الدور الأساسي في مدخل التعلم المدار بالحاسوب لـ:", ["المعلم", "المتعلم", "الحاسب الآلي", "(أ – ج) معًا"], 2),
+  mkMcq("lta_ref_p49_q31_mcq", 49, 31, "edtech", "أساسيات تكنولوجيا التعليم والوسائل والتقويم", "من مجالات استخدام الصوت في الكمبيوتر جميع ما يلي ما عدا:", ["استخدام الصوت في الرجْع", "استخدام الرسوم الثابتة المتسلسلة", "استخدام التعليقات الصوتية", "الدلالة على خطأ وقع فيه المتعلم"], 1),
+  mkMcq("lta_ref_p49_q32_mcq", 49, 32, "edtech", "أساسيات تكنولوجيا التعليم والوسائل والتقويم", "من الأهمية التعليمية لبرامج الحاسب الآلي متعددة الوسائط:", ["استثارة الدافعية للتعلم وجذب الانتباه", "تنمية المهارات فوق المعرفية", "ترميز المثيرات", "جميع ما سبق"], 3),
+  mkMcq("lta_ref_p49_q33_mcq", 49, 33, "edtech", "أساسيات تكنولوجيا التعليم والوسائل والتقويم", "من أهم الخدمات التي يقدمها الإنترنت:", ["خدمة البحث", "خدمة المراسلة الإلكترونية", "خدمات التجارة الإلكترونية", "جميع ما سبق"], 3),
+  mkMcq("lta_ref_p49_q34_mcq", 49, 34, "edtech", "أساسيات تكنولوجيا التعليم والوسائل والتقويم", "من أهم مجالات التعلم عن بعد جميع ما يلي ما عدا:", ["التعليم الأساسي", "التعليم الجامعي", "تدريب المعلمين أثناء الخدمة", "برامج التدريب العامة"], 0),
+];
+
+// الدمج النهائي لجميع الأسئلة (صح/خطأ + اختر + أكمل + بم تفسر + ما النتائج) بدون تكرار
+export const LEARNING_TECH_APPS_QUESTIONS: LearningTechSeedQuestion[] = [
+  ...LEARNING_TECH_BASE_QUESTIONS,
+  ...LEARNING_TECH_EXTENDED_QUESTIONS,
 ];
 
 export const LEARNING_TECH_TF_COUNT = LEARNING_TECH_APPS_QUESTIONS.filter(
@@ -892,9 +921,40 @@ export const LEARNING_TECH_MCQ_COUNT = LEARNING_TECH_APPS_QUESTIONS.filter(
   (q) => q.type === 'mcq'
 ).length;
 
+export const LEARNING_TECH_FILL_BLANK_COUNT = LEARNING_TECH_APPS_QUESTIONS.filter(
+  (q) => q.type === 'fill_blank'
+).length;
+
+export const LEARNING_TECH_WHY_COUNT = LEARNING_TECH_APPS_QUESTIONS.filter(
+  (q) => q.subCategory === 'why'
+).length;
+
+export const LEARNING_TECH_RESULTS_COUNT = LEARNING_TECH_APPS_QUESTIONS.filter(
+  (q) => q.subCategory === 'results'
+).length;
+
+export const LEARNING_TECH_ORDERED_QUESTIONS: LearningTechSeedQuestion[] = [
+  ...LEARNING_TECH_APPS_QUESTIONS,
+].sort((a, b) => {
+  if (a.page !== b.page) return a.page - b.page;
+  const rank = (q: LearningTechSeedQuestion) => {
+    if (q.type === 'true_false') return 1;
+    if (q.type === 'mcq') return 2;
+    if (q.type === 'fill_blank') return 3;
+    if (q.subCategory === 'why') return 4;
+    if (q.subCategory === 'results') return 5;
+    return 6;
+  };
+  const ra = rank(a);
+  const rb = rank(b);
+  if (ra !== rb) return ra - rb;
+  return a.number - b.number;
+});
+
 function toMcqQuestion(q: LearningTechSeedQuestion): DiplomaMcqQuestion {
   return {
     id: q.id,
+    questionType: q.type,
     prompt: q.prompt,
     options: q.options,
     correctIndex: q.correctIndex,
@@ -902,7 +962,11 @@ function toMcqQuestion(q: LearningTechSeedQuestion): DiplomaMcqQuestion {
     explanation:
       q.explanation ||
       `الإجابة الصحيحة هي: ${q.correctAnswer} — (${q.topicLabel}، ص ${q.page}، س ${q.number}).`,
-    focusTip: `${q.topicLabel}: ${q.correctAnswer}`,
+    focusTip: `${q.topicLabel} (ص ${q.page}): ${q.correctAnswer}`,
+    rubric:
+      q.type === 'short_answer' || q.type === 'fill_blank'
+        ? `الإجابة النموذجية: ${q.correctAnswer}`
+        : undefined,
     marks: 1,
   };
 }
@@ -961,7 +1025,7 @@ export function buildLearningTechDiplomaBundle(
     id: LEARNING_TECH_COURSE_ID,
     name: LEARNING_TECH_COURSE_NAME,
     description:
-      `بنك أسئلة وامتحانات شاملة (${LEARNING_TECH_APPS_QUESTIONS.length} سؤالاً فريداً: ${LEARNING_TECH_TF_COUNT} صح وخطأ + ${LEARNING_TECH_MCQ_COUNT} اختر من متعدد) تغطي الصفحات 1–52.`,
+      `بنك أسئلة وامتحانات شاملة (${LEARNING_TECH_APPS_QUESTIONS.length} سؤالاً فريداً: ${LEARNING_TECH_TF_COUNT} صح وخطأ + ${LEARNING_TECH_MCQ_COUNT} اختر + ${LEARNING_TECH_FILL_BLANK_COUNT} أكمل + ${LEARNING_TECH_WHY_COUNT} بم تفسر + ${LEARNING_TECH_RESULTS_COUNT} ما النتائج) تغطي الصفحات 1–52 بالترتيب الكامل.`,
     icon: '💻',
     accentColor: '#C89B3C',
     courseType: 'shared_core',
@@ -984,7 +1048,7 @@ export function buildLearningTechDiplomaBundle(
     updatedAt: now,
   };
 
-  const bankQuestions: DiplomaBankQuestion[] = LEARNING_TECH_APPS_QUESTIONS.map((q) => ({
+  const bankQuestions: DiplomaBankQuestion[] = LEARNING_TECH_ORDERED_QUESTIONS.map((q) => ({
     id: `dbkq_${q.id}`,
     trackId: params.trackId,
     departmentId: params.departmentId,
@@ -995,10 +1059,14 @@ export function buildLearningTechDiplomaBundle(
     options: q.options,
     correctIndex: q.correctIndex,
     correctAnswer: q.correctAnswer,
+    rubric:
+      q.type === 'short_answer' || q.type === 'fill_blank'
+        ? `الإجابة النموذجية: ${q.correctAnswer}`
+        : undefined,
     explanation:
       q.explanation ||
       `الإجابة الصحيحة: ${q.correctAnswer} — (${q.topicLabel}، ص ${q.page}، س ${q.number}).`,
-    focusTip: `${q.topicLabel}: ${q.correctAnswer}`,
+    focusTip: `${q.topicLabel} (ص ${q.page}): ${q.correctAnswer}`,
     difficulty: 'medium',
     marks: 1,
     approvalStatus: params.isOwner || params.publishOfficially ? 'approved' : 'pending_review',
@@ -1137,6 +1205,60 @@ export function buildLearningTechDiplomaBundle(
       )
     );
   }
+
+  // 4) Dedicated Fill-in-the-blank, Why (بم تفسر), and Results (ما النتائج) ordered exams (P.1 -> P.52)
+  const fillBlankQs = LEARNING_TECH_ORDERED_QUESTIONS.filter((q) => q.type === 'fill_blank');
+  const whyQs = LEARNING_TECH_ORDERED_QUESTIONS.filter((q) => q.subCategory === 'why');
+  const resultsQs = LEARNING_TECH_ORDERED_QUESTIONS.filter((q) => q.subCategory === 'results');
+
+  if (fillBlankQs.length > 0) {
+    const ex = makeExam(
+      'dexm_lta_v2_fill_blank_1',
+      `تطبيقات تكنولوجيا التعلم — أسئلة أكمل الفراغ كاملة مرتبة (${fillBlankQs.length} سؤال · ص 1 ← ص 52)`,
+      fillBlankQs,
+      Math.max(40, Math.round(fillBlankQs.length * 0.9)),
+      'mixed'
+    );
+    ex.shuffleQuestions = false;
+    ex.shuffleOptions = false;
+    exams.push(ex);
+  }
+  if (whyQs.length > 0) {
+    const ex = makeExam(
+      'dexm_lta_v2_why_1',
+      `تطبيقات تكنولوجيا التعلم — أسئلة بم تفسر / علل كاملة مرتبة (${whyQs.length} سؤال · ص 1 ← ص 52)`,
+      whyQs,
+      Math.max(45, Math.round(whyQs.length * 1.2)),
+      'mixed'
+    );
+    ex.shuffleQuestions = false;
+    ex.shuffleOptions = false;
+    exams.push(ex);
+  }
+  if (resultsQs.length > 0) {
+    const ex = makeExam(
+      'dexm_lta_v2_results_1',
+      `تطبيقات تكنولوجيا التعلم — أسئلة ما النتائج المترتبة على كاملة مرتبة (${resultsQs.length} سؤال · ص 1 ← ص 52)`,
+      resultsQs,
+      Math.max(45, Math.round(resultsQs.length * 1.2)),
+      'mixed'
+    );
+    ex.shuffleQuestions = false;
+    ex.shuffleOptions = false;
+    exams.push(ex);
+  }
+
+  // 5) MEGA Full Booklet Ordered Exam — ALL 1,030 unique questions from P.1 -> P.52 with NO duplicates & NO shuffling!
+  const fullOrderedExam = makeExam(
+    'dexm_lta_v2_full_ordered_all',
+    `امتحان المنهج الكامل المرتب — تطبيقات تكنولوجيا التعلم (${LEARNING_TECH_ORDERED_QUESTIONS.length} سؤال بدون تكرار · ص 1 ← ص 52)`,
+    LEARNING_TECH_ORDERED_QUESTIONS,
+    300,
+    'mixed'
+  );
+  fullOrderedExam.shuffleQuestions = false;
+  fullOrderedExam.shuffleOptions = false;
+  exams.unshift(fullOrderedExam);
 
   return { course, bankQuestions, exams };
 }

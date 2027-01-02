@@ -170,21 +170,28 @@ export const LearningTechBundleBanner: React.FC<LearningTechBundleBannerProps> =
           )}
           <span>
             تطبيقات تكنولوجيا التعلم — {LEARNING_TECH_APPS_QUESTIONS.length} سؤالاً فريداً ·{' '}
-            {LEARNING_TECH_EXAM_COUNT} امتحاناً جاهزاً للحل
+            {LEARNING_TECH_EXAM_COUNT} امتحاناً (منها امتحان المنهج الكامل المرتب)
           </span>
         </p>
         <p className="text-[11px] text-slate-300 leading-relaxed tabular-nums">
           {importing ? (
             <span className="text-[#D4AF37] font-semibold">{statusText}</span>
           ) : fullySavedInCloud ? (
-            `محفوظ ومنشور بالكامل في قاعدة البيانات لكل طلاب التربوي (${LEARNING_TECH_TF_COUNT} صح وخطأ + ${LEARNING_TECH_MCQ_COUNT} اختر من الصفحات 1–52).`
+            `محفوظ ومنشور بالكامل لكل طلاب التربوي (صح/خطأ + اختر + أكمل + بم تفسر + ما النتائج — ص 1–52 بدون تكرار).`
           ) : (
-            `متاح الآن للمعاينة والحل الفوري هنا، لكنه غير محفوظ بعد في قاعدة البيانات لباقي الطلاب (${persistedExamsCount}/${LEARNING_TECH_EXAM_COUNT} امتحان · ${persistedQsCount}/${LEARNING_TECH_APPS_QUESTIONS.length} سؤال محفوظ).`
+            `متاح الآن للمعاينة والحل الفوري هنا (${persistedExamsCount}/${LEARNING_TECH_EXAM_COUNT} امتحان · ${persistedQsCount}/${LEARNING_TECH_APPS_QUESTIONS.length} سؤال محفوظ في السحابة لباقي الطلاب).`
           )}
         </p>
       </div>
 
       <div className="flex flex-wrap items-center gap-2 shrink-0">
+        <button
+          type="button"
+          onClick={() => ctx.navigateHubSection('booklet_infographic')}
+          className="inline-flex items-center gap-1.5 rounded-xl border border-white/25 bg-white/5 hover:bg-white/10 text-white px-3.5 py-2 text-xs font-bold whitespace-nowrap transition-colors"
+        >
+          <span>لوحات الإنفوجرافيك بخط اليد</span>
+        </button>
         {showOpenExamsButton && (
           <button
             type="button"

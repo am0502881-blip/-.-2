@@ -180,6 +180,7 @@ export const SIDEBAR_ITEMS: SidebarItemDef[] = [
         badgeKey: 'attemptsPending',
       },
       { id: 'gr_camera', label: 'تصحيح ورقة بالكاميرا', targetSection: 'results', subAction: 'camera_grader' },
+      { id: 'ex_paper_solver', label: 'حل ورقة من المذكرة (كل المراحل)', targetSection: 'exams', subAction: 'paper_solver' },
       {
         id: 'hw_photos',
         label: 'الواجبات المصورة والتصحيح',
@@ -285,6 +286,8 @@ export const SIDEBAR_ITEMS: SidebarItemDef[] = [
       { id: 'dip_overview', label: 'التأهيل والملخص الشخصي', targetSection: 'teacher_diploma', subAction: 'overview' },
       { id: 'dip_sources', label: 'كتبي وأهم نقط التركيز', targetSection: 'teacher_diploma', subAction: 'sources' },
       { id: 'dip_bubble', label: 'امتحانات البابل شيت (تايمر)', targetSection: 'teacher_diploma', subAction: 'bubble_exam' },
+      { id: 'dip_booklet_infographic', label: 'الإنفوجرافيك بخط اليد والمذكرة', targetSection: 'teacher_diploma', subAction: 'booklet_infographic' },
+      { id: 'dip_paper_solver', label: 'حل ورقة امتحان من المذكرة', targetSection: 'teacher_diploma', subAction: 'paper_solver' },
       {
         id: 'dip_mistakes',
         label: 'أخطائي والتذكير المستمر',

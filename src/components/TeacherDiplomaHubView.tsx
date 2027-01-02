@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   BookOpen,
+  BookOpenCheck,
+  Camera,
   ClipboardList,
   Eye,
   FileSpreadsheet,
@@ -71,6 +73,7 @@ import { DiplomaSharedCoursesView } from './diploma/DiplomaSharedCoursesView';
 import { DiplomaCourseWorkspaceView } from './diploma/DiplomaCourseWorkspaceView';
 import { DiplomaLibrariesView } from './diploma/DiplomaLibrariesView';
 import { DiplomaExamsEngineView } from './diploma/DiplomaExamsEngineView';
+import { LearningTechBookletAndInfographicView } from './diploma/LearningTechBookletAndInfographicView';
 import { DiplomaTasksCenterView } from './diploma/DiplomaTasksCenterView';
 import { DiplomaCommunityView } from './diploma/DiplomaCommunityView';
 import { DiplomaCompetitionsView } from './diploma/DiplomaCompetitionsView';
@@ -79,6 +82,7 @@ import { ProtectedVideoPlayer, VideoStudioView } from './VideoStudioView';
 import { LiveWhiteboardViewer, SmartWhiteboardView } from './SmartWhiteboardView';
 import { PlatformUserGuideView } from './PlatformUserGuideView';
 import { PosterStudioView } from './PosterStudioView';
+import { ExamPaperSolverView } from './ExamPaperSolverView';
 import type { PosterLaunchPrefill } from '../types/poster';
 import { DEFAULT_PLATFORM_SETTINGS } from '../services/platformService';
 import {
@@ -88,6 +92,76 @@ import {
   LEARNING_TECH_COURSE_NAME,
   LEARNING_TECH_EXAM_COUNT,
 } from '../data/learningTechAppsQuestions';
+import {
+  buildTeachingSkillsDiplomaBundle,
+  TEACHING_SKILLS_COURSE_ID,
+  TEACHING_SKILLS_COURSE_NAME,
+  TEACHING_SKILLS_EXAM_COUNT,
+  TEACHING_SKILLS_QUESTIONS,
+} from '../data/teachingSkillsQuestions';
+import {
+  ACTION_RESEARCH_COURSE_ID,
+  ACTION_RESEARCH_COURSE_NAME,
+  ACTION_RESEARCH_EXAM_COUNT,
+  ACTION_RESEARCH_QUESTIONS,
+  buildActionResearchDiplomaBundle,
+} from '../data/actionResearchQuestions';
+import {
+  buildInclusiveDesignDiplomaBundle,
+  INCLUSIVE_DESIGN_COURSE_ID,
+  INCLUSIVE_DESIGN_COURSE_NAME,
+  INCLUSIVE_DESIGN_EXAM_COUNT,
+  INCLUSIVE_DESIGN_QUESTIONS,
+} from '../data/inclusiveDesignQuestions';
+import {
+  buildEduResearchActionDiplomaBundle,
+  EDU_RESEARCH_ACTION_COURSE_ID,
+  EDU_RESEARCH_ACTION_COURSE_NAME,
+  EDU_RESEARCH_ACTION_EXAM_COUNT,
+  EDU_RESEARCH_ACTION_QUESTIONS,
+} from '../data/eduResearchActionQuestions';
+import {
+  buildEduThoughtAppsDiplomaBundle,
+  EDU_THOUGHT_APPS_COURSE_ID,
+  EDU_THOUGHT_APPS_COURSE_NAME,
+  EDU_THOUGHT_APPS_EXAM_COUNT,
+  EDU_THOUGHT_APPS_QUESTIONS,
+} from '../data/eduThoughtAppsQuestions';
+import {
+  buildSubjectKnowledgeDiplomaBundle,
+  SUBJECT_KNOWLEDGE_COURSE_ID,
+  SUBJECT_KNOWLEDGE_COURSE_NAME,
+  SUBJECT_KNOWLEDGE_EXAM_COUNT,
+  SUBJECT_KNOWLEDGE_QUESTIONS,
+} from '../data/subjectKnowledgeQuestions';
+import {
+  buildTeachingSubjectKnowledge1DiplomaBundle,
+  TEACHING_SUBJECT_KNOWLEDGE_1_COURSE_ID,
+  TEACHING_SUBJECT_KNOWLEDGE_1_COURSE_NAME,
+  TEACHING_SUBJECT_KNOWLEDGE_1_EXAM_COUNT,
+  TEACHING_SUBJECT_KNOWLEDGE_1_QUESTIONS,
+} from '../data/teachingSubjectKnowledge1Questions';
+import {
+  buildSocialPsychologyDiplomaBundle,
+  SOCIAL_PSYCHOLOGY_COURSE_ID,
+  SOCIAL_PSYCHOLOGY_COURSE_NAME,
+  SOCIAL_PSYCHOLOGY_EXAM_COUNT,
+  SOCIAL_PSYCHOLOGY_QUESTIONS,
+} from '../data/socialPsychologyQuestions';
+import {
+  buildActionResearchCurrDiplomaBundle,
+  ACTION_RESEARCH_CURR_COURSE_ID,
+  ACTION_RESEARCH_CURR_COURSE_NAME,
+  ACTION_RESEARCH_CURR_EXAM_COUNT,
+  ACTION_RESEARCH_CURR_QUESTIONS,
+} from '../data/actionResearchCurrQuestions';
+import {
+  buildAssessmentLearning1DiplomaBundle,
+  ASSESSMENT_LEARNING_1_COURSE_ID,
+  ASSESSMENT_LEARNING_1_COURSE_NAME,
+  ASSESSMENT_LEARNING_1_EXAM_COUNT,
+  ASSESSMENT_LEARNING_1_QUESTIONS,
+} from '../data/assessmentLearning1Questions';
 
 interface TeacherDiplomaHubViewProps {
   tracks?: DiplomaTrack[];
@@ -212,6 +286,7 @@ export const TeacherDiplomaHubView: React.FC<TeacherDiplomaHubViewProps> = ({
   const [activeWatchVideo, setActiveWatchVideo] = useState<VideoLesson | null>(null);
   const [activeViewBoard, setActiveViewBoard] = useState<SmartWhiteboard | null>(null);
   const [posterPrefill, setPosterPrefill] = useState<PosterLaunchPrefill | null>(null);
+  const [activeBookletCourseId, setActiveBookletCourseId] = useState<string>(LEARNING_TECH_COURSE_ID);
   const [previewAdminMemberId, setPreviewAdminMemberId] = useState<string>(
     () => initialPreviewMemberId || ''
   );
@@ -246,6 +321,10 @@ export const TeacherDiplomaHubView: React.FC<TeacherDiplomaHubViewProps> = ({
       poster_studio: 'poster_studio',
       exams: 'exams',
       bubble_exam: 'exams',
+      booklet_infographic: 'booklet_infographic',
+      booklet: 'booklet_infographic',
+      infographic: 'booklet_infographic',
+      paper_solver: 'paper_solver',
       tasks: 'tasks',
       community: 'community',
       competitions: 'competitions',
@@ -334,24 +413,388 @@ export const TeacherDiplomaHubView: React.FC<TeacherDiplomaHubViewProps> = ({
     });
   }, [effectiveDepartments, currentUserUid, currentUserName]);
 
+  // Built-in fallback bundle so المهارات الأساسية في التدريس (100Q T/F · 3 exams) is always visible & solvable
+  const btsPersistedStatus = useMemo(() => {
+    const courseSaved = rawCoursesList.some((c) => c.id === TEACHING_SKILLS_COURSE_ID);
+    const examsCount = exams.filter((e) => e.id.startsWith('dexm_bts_v1_')).length;
+    const questionsCount = questionBank.filter((q) => q.id.startsWith('dbkq_bts_')).length;
+    return {
+      courseSaved,
+      examsCount,
+      questionsCount,
+      totalExams: TEACHING_SKILLS_EXAM_COUNT,
+      totalQuestions: TEACHING_SKILLS_QUESTIONS.length,
+    };
+  }, [rawCoursesList, exams, questionBank]);
+
+  const btsPreviewBundle = useMemo(() => {
+    const allDeptIds = effectiveDepartments
+      .filter((d) => !d.isShared && !d.archived)
+      .map((d) => d.id);
+    return buildTeachingSkillsDiplomaBundle({
+      createdByUid: currentUserUid || 'system',
+      createdByName: currentUserName || 'بنك المنصة الجاهز',
+      isOwner: true,
+      allDepartmentIds: allDeptIds,
+      publishOfficially: true,
+    });
+  }, [effectiveDepartments, currentUserUid, currentUserName]);
+
+  // Built-in fallback bundle so أصول البحث الإجرائي والبحوث التشاركية (259Q T/F · 6 exams) is always visible & solvable
+  const arPersistedStatus = useMemo(() => {
+    const courseSaved = rawCoursesList.some((c) => c.id === ACTION_RESEARCH_COURSE_ID);
+    const examsCount = exams.filter((e) => e.id.startsWith('dexm_ar_v1_')).length;
+    const questionsCount = questionBank.filter((q) => q.id.startsWith('dbkq_ar_')).length;
+    return {
+      courseSaved,
+      examsCount,
+      questionsCount,
+      totalExams: ACTION_RESEARCH_EXAM_COUNT,
+      totalQuestions: ACTION_RESEARCH_QUESTIONS.length,
+    };
+  }, [rawCoursesList, exams, questionBank]);
+
+  const arPreviewBundle = useMemo(() => {
+    const allDeptIds = effectiveDepartments
+      .filter((d) => !d.isShared && !d.archived)
+      .map((d) => d.id);
+    return buildActionResearchDiplomaBundle({
+      createdByUid: currentUserUid || 'system',
+      createdByName: currentUserName || 'بنك المنصة الجاهز',
+      isOwner: true,
+      allDepartmentIds: allDeptIds,
+      publishOfficially: true,
+    });
+  }, [effectiveDepartments, currentUserUid, currentUserName]);
+
+  // Built-in fallback bundle so تصميم التعليم الشامل (239Q T/F & MCQ · 8 exams) is always visible & solvable
+  const iidPersistedStatus = useMemo(() => {
+    const courseSaved = rawCoursesList.some((c) => c.id === INCLUSIVE_DESIGN_COURSE_ID);
+    const examsCount = exams.filter((e) => e.id.startsWith('dexm_iid_v1_')).length;
+    const questionsCount = questionBank.filter((q) => q.id.startsWith('dbkq_iid_')).length;
+    return {
+      courseSaved,
+      examsCount,
+      questionsCount,
+      totalExams: INCLUSIVE_DESIGN_EXAM_COUNT,
+      totalQuestions: INCLUSIVE_DESIGN_QUESTIONS.length,
+    };
+  }, [rawCoursesList, exams, questionBank]);
+
+  const iidPreviewBundle = useMemo(() => {
+    const allDeptIds = effectiveDepartments
+      .filter((d) => !d.isShared && !d.archived)
+      .map((d) => d.id);
+    return buildInclusiveDesignDiplomaBundle({
+      createdByUid: currentUserUid || 'system',
+      createdByName: currentUserName || 'بنك المنصة الجاهز',
+      isOwner: true,
+      allDepartmentIds: allDeptIds,
+      publishOfficially: true,
+    });
+  }, [effectiveDepartments, currentUserUid, currentUserName]);
+
+  // Built-in fallback bundle so البحث التربوي وبحوث الفعل (90Q T/F & MCQ · 4 exams + 26 model essays) is always visible & solvable
+  const eraPersistedStatus = useMemo(() => {
+    const courseSaved = rawCoursesList.some((c) => c.id === EDU_RESEARCH_ACTION_COURSE_ID);
+    const examsCount = exams.filter((e) => e.id.startsWith('dexm_era_v1_')).length;
+    const questionsCount = questionBank.filter((q) => q.id.startsWith('dbkq_era_')).length;
+    return {
+      courseSaved,
+      examsCount,
+      questionsCount,
+      totalExams: EDU_RESEARCH_ACTION_EXAM_COUNT,
+      totalQuestions: EDU_RESEARCH_ACTION_QUESTIONS.length,
+    };
+  }, [rawCoursesList, exams, questionBank]);
+
+  const eraPreviewBundle = useMemo(() => {
+    const allDeptIds = effectiveDepartments
+      .filter((d) => !d.isShared && !d.archived)
+      .map((d) => d.id);
+    return buildEduResearchActionDiplomaBundle({
+      createdByUid: currentUserUid || 'system',
+      createdByName: currentUserName || 'بنك المنصة الجاهز',
+      isOwner: true,
+      allDepartmentIds: allDeptIds,
+      publishOfficially: true,
+    });
+  }, [effectiveDepartments, currentUserUid, currentUserName]);
+
+  // Built-in fallback bundle so تطبيقات الفكر التربوي (32 photos, 7 exams) is always visible & solvable
+  const etaPersistedStatus = useMemo(() => {
+    const courseSaved = rawCoursesList.some((c) => c.id === EDU_THOUGHT_APPS_COURSE_ID);
+    const examsCount = exams.filter((e) => e.id.startsWith('dexm_eta_v1_')).length;
+    const questionsCount = questionBank.filter((q) => q.id.startsWith('dbkq_eta_')).length;
+    return {
+      courseSaved,
+      examsCount,
+      questionsCount,
+      totalExams: EDU_THOUGHT_APPS_EXAM_COUNT,
+      totalQuestions: EDU_THOUGHT_APPS_QUESTIONS.length,
+    };
+  }, [rawCoursesList, exams, questionBank]);
+
+  const etaPreviewBundle = useMemo(() => {
+    const allDeptIds = effectiveDepartments
+      .filter((d) => !d.isShared && !d.archived)
+      .map((d) => d.id);
+    return buildEduThoughtAppsDiplomaBundle({
+      createdByUid: currentUserUid || 'system',
+      createdByName: currentUserName || 'بنك المنصة الجاهز',
+      isOwner: true,
+      allDepartmentIds: allDeptIds,
+      publishOfficially: true,
+    });
+  }, [effectiveDepartments, currentUserUid, currentUserName]);
+
+  // Built-in fallback bundle so معارف المادة ومهاراتها (16 photos, 8 exams) is always visible & solvable
+  const sksPersistedStatus = useMemo(() => {
+    const courseSaved = rawCoursesList.some((c) => c.id === SUBJECT_KNOWLEDGE_COURSE_ID);
+    const examsCount = exams.filter((e) => e.id.startsWith('dexm_sks_v1_')).length;
+    const questionsCount = questionBank.filter((q) => q.id.startsWith('dbkq_sks_')).length;
+    return {
+      courseSaved,
+      examsCount,
+      questionsCount,
+      totalExams: SUBJECT_KNOWLEDGE_EXAM_COUNT,
+      totalQuestions: SUBJECT_KNOWLEDGE_QUESTIONS.length,
+    };
+  }, [rawCoursesList, exams, questionBank]);
+
+  const sksPreviewBundle = useMemo(() => {
+    const allDeptIds = effectiveDepartments
+      .filter((d) => !d.isShared && !d.archived)
+      .map((d) => d.id);
+    return buildSubjectKnowledgeDiplomaBundle({
+      createdByUid: currentUserUid || 'system',
+      createdByName: currentUserName || 'بنك المنصة الجاهز',
+      isOwner: true,
+      allDepartmentIds: allDeptIds,
+      publishOfficially: true,
+    });
+  }, [effectiveDepartments, currentUserUid, currentUserName]);
+
+  // Built-in fallback bundle so تدريس معارف ومهارات المادة (1) (21 photos, 7 exams) is always visible & solvable
+  const tsk1PersistedStatus = useMemo(() => {
+    const courseSaved = rawCoursesList.some((c) => c.id === TEACHING_SUBJECT_KNOWLEDGE_1_COURSE_ID);
+    const examsCount = exams.filter((e) => e.id.startsWith('dexm_tsk1_v1_')).length;
+    const questionsCount = questionBank.filter((q) => q.id.startsWith('dbkq_tsk1_')).length;
+    return {
+      courseSaved,
+      examsCount,
+      questionsCount,
+      totalExams: TEACHING_SUBJECT_KNOWLEDGE_1_EXAM_COUNT,
+      totalQuestions: TEACHING_SUBJECT_KNOWLEDGE_1_QUESTIONS.length,
+    };
+  }, [rawCoursesList, exams, questionBank]);
+
+  const tsk1PreviewBundle = useMemo(() => {
+    const allDeptIds = effectiveDepartments
+      .filter((d) => !d.isShared && !d.archived)
+      .map((d) => d.id);
+    return buildTeachingSubjectKnowledge1DiplomaBundle({
+      createdByUid: currentUserUid || 'system',
+      createdByName: currentUserName || 'بنك المنصة الجاهز',
+      isOwner: true,
+      allDepartmentIds: allDeptIds,
+      publishOfficially: true,
+    });
+  }, [effectiveDepartments, currentUserUid, currentUserName]);
+
+  // Built-in fallback bundle so علم النفس الاجتماعي (26 photos, 9 exams) is always visible & solvable
+  const socPersistedStatus = useMemo(() => {
+    const courseSaved = rawCoursesList.some((c) => c.id === SOCIAL_PSYCHOLOGY_COURSE_ID);
+    const examsCount = exams.filter((e) => e.id.startsWith('dexm_soc_v1_')).length;
+    const questionsCount = questionBank.filter((q) => q.id.startsWith('dbkq_soc_')).length;
+    return {
+      courseSaved,
+      examsCount,
+      questionsCount,
+      totalExams: SOCIAL_PSYCHOLOGY_EXAM_COUNT,
+      totalQuestions: SOCIAL_PSYCHOLOGY_QUESTIONS.length,
+    };
+  }, [rawCoursesList, exams, questionBank]);
+
+  const socPreviewBundle = useMemo(() => {
+    const allDeptIds = effectiveDepartments
+      .filter((d) => !d.isShared && !d.archived)
+      .map((d) => d.id);
+    return buildSocialPsychologyDiplomaBundle({
+      createdByUid: currentUserUid || 'system',
+      createdByName: currentUserName || 'بنك المنصة الجاهز',
+      isOwner: true,
+      allDepartmentIds: allDeptIds,
+      publishOfficially: true,
+    });
+  }, [effectiveDepartments, currentUserUid, currentUserName]);
+
+  // Built-in fallback bundle so البحث الإجرائي (قسم المناهج) (13 photos, 6 exams) is always visible & solvable
+  const arcPersistedStatus = useMemo(() => {
+    const courseSaved = rawCoursesList.some((c) => c.id === ACTION_RESEARCH_CURR_COURSE_ID);
+    const examsCount = exams.filter((e) => e.id.startsWith('dexm_arc_v1_')).length;
+    const questionsCount = questionBank.filter((q) => q.id.startsWith('dbkq_arc_')).length;
+    return {
+      courseSaved,
+      examsCount,
+      questionsCount,
+      totalExams: ACTION_RESEARCH_CURR_EXAM_COUNT,
+      totalQuestions: ACTION_RESEARCH_CURR_QUESTIONS.length,
+    };
+  }, [rawCoursesList, exams, questionBank]);
+
+  const arcPreviewBundle = useMemo(() => {
+    const allDeptIds = effectiveDepartments
+      .filter((d) => !d.isShared && !d.archived)
+      .map((d) => d.id);
+    return buildActionResearchCurrDiplomaBundle({
+      createdByUid: currentUserUid || 'system',
+      createdByName: currentUserName || 'بنك المنصة الجاهز',
+      isOwner: true,
+      allDepartmentIds: allDeptIds,
+      publishOfficially: true,
+    });
+  }, [effectiveDepartments, currentUserUid, currentUserName]);
+
+  // Built-in fallback bundle so تقويم التعليم والتعلم 1 (16 photos, 9 exams) is always visible & solvable
+  const al1PersistedStatus = useMemo(() => {
+    const courseSaved = rawCoursesList.some((c) => c.id === ASSESSMENT_LEARNING_1_COURSE_ID);
+    const examsCount = exams.filter((e) => e.id.startsWith('dexm_al1_v1_')).length;
+    const questionsCount = questionBank.filter((q) => q.id.startsWith('dbkq_al1_')).length;
+    return {
+      courseSaved,
+      examsCount,
+      questionsCount,
+      totalExams: ASSESSMENT_LEARNING_1_EXAM_COUNT,
+      totalQuestions: ASSESSMENT_LEARNING_1_QUESTIONS.length,
+    };
+  }, [rawCoursesList, exams, questionBank]);
+
+  const al1PreviewBundle = useMemo(() => {
+    const allDeptIds = effectiveDepartments
+      .filter((d) => !d.isShared && !d.archived)
+      .map((d) => d.id);
+    return buildAssessmentLearning1DiplomaBundle({
+      createdByUid: currentUserUid || 'system',
+      createdByName: currentUserName || 'بنك المنصة الجاهز',
+      isOwner: true,
+      allDepartmentIds: allDeptIds,
+      publishOfficially: true,
+    });
+  }, [effectiveDepartments, currentUserUid, currentUserName]);
+
   const effectiveCourses = useMemo<DiplomaCourse[]>(() => {
-    if (baseEffectiveCourses.some((c) => c.id === LEARNING_TECH_COURSE_ID)) {
-      return baseEffectiveCourses;
+    const out = [...baseEffectiveCourses];
+    if (!out.some((c) => c.id === LEARNING_TECH_COURSE_ID)) {
+      out.push(ltaPreviewBundle.course);
     }
-    return [...baseEffectiveCourses, ltaPreviewBundle.course];
-  }, [baseEffectiveCourses, ltaPreviewBundle.course]);
+    if (!out.some((c) => c.id === TEACHING_SKILLS_COURSE_ID)) {
+      out.push(btsPreviewBundle.course);
+    }
+    if (!out.some((c) => c.id === ACTION_RESEARCH_COURSE_ID)) {
+      out.push(arPreviewBundle.course);
+    }
+    if (!out.some((c) => c.id === INCLUSIVE_DESIGN_COURSE_ID)) {
+      out.push(iidPreviewBundle.course);
+    }
+    if (!out.some((c) => c.id === EDU_RESEARCH_ACTION_COURSE_ID)) {
+      out.push(eraPreviewBundle.course);
+    }
+    if (!out.some((c) => c.id === EDU_THOUGHT_APPS_COURSE_ID)) {
+      out.push(etaPreviewBundle.course);
+    }
+    if (!out.some((c) => c.id === SUBJECT_KNOWLEDGE_COURSE_ID)) {
+      out.push(sksPreviewBundle.course);
+    }
+    if (!out.some((c) => c.id === TEACHING_SUBJECT_KNOWLEDGE_1_COURSE_ID)) {
+      out.push(tsk1PreviewBundle.course);
+    }
+    if (!out.some((c) => c.id === SOCIAL_PSYCHOLOGY_COURSE_ID)) {
+      out.push(socPreviewBundle.course);
+    }
+    if (!out.some((c) => c.id === ACTION_RESEARCH_CURR_COURSE_ID)) {
+      out.push(arcPreviewBundle.course);
+    }
+    if (!out.some((c) => c.id === ASSESSMENT_LEARNING_1_COURSE_ID)) {
+      out.push(al1PreviewBundle.course);
+    }
+    return out;
+  }, [
+    baseEffectiveCourses,
+    ltaPreviewBundle.course,
+    btsPreviewBundle.course,
+    arPreviewBundle.course,
+    iidPreviewBundle.course,
+    eraPreviewBundle.course,
+    etaPreviewBundle.course,
+    sksPreviewBundle.course,
+    tsk1PreviewBundle.course,
+    socPreviewBundle.course,
+    arcPreviewBundle.course,
+    al1PreviewBundle.course,
+  ]);
 
   const effectiveQuestionBank = useMemo<DiplomaBankQuestion[]>(() => {
     const existingIds = new Set(questionBank.map((q) => q.id));
-    const missing = ltaPreviewBundle.bankQuestions.filter((q) => !existingIds.has(q.id));
+    const missing = [
+      ...ltaPreviewBundle.bankQuestions,
+      ...btsPreviewBundle.bankQuestions,
+      ...arPreviewBundle.bankQuestions,
+      ...iidPreviewBundle.bankQuestions,
+      ...eraPreviewBundle.bankQuestions,
+      ...etaPreviewBundle.bankQuestions,
+      ...sksPreviewBundle.bankQuestions,
+      ...tsk1PreviewBundle.bankQuestions,
+      ...socPreviewBundle.bankQuestions,
+      ...arcPreviewBundle.bankQuestions,
+      ...al1PreviewBundle.bankQuestions,
+    ].filter((q) => !existingIds.has(q.id));
     return missing.length > 0 ? [...questionBank, ...missing] : questionBank;
-  }, [questionBank, ltaPreviewBundle.bankQuestions]);
+  }, [
+    questionBank,
+    ltaPreviewBundle.bankQuestions,
+    btsPreviewBundle.bankQuestions,
+    arPreviewBundle.bankQuestions,
+    iidPreviewBundle.bankQuestions,
+    eraPreviewBundle.bankQuestions,
+    etaPreviewBundle.bankQuestions,
+    sksPreviewBundle.bankQuestions,
+    tsk1PreviewBundle.bankQuestions,
+    socPreviewBundle.bankQuestions,
+    arcPreviewBundle.bankQuestions,
+    al1PreviewBundle.bankQuestions,
+  ]);
 
   const effectiveExams = useMemo<DiplomaExam[]>(() => {
     const existingIds = new Set(exams.map((e) => e.id));
-    const missing = ltaPreviewBundle.exams.filter((e) => !existingIds.has(e.id));
+    const missing = [
+      ...ltaPreviewBundle.exams,
+      ...btsPreviewBundle.exams,
+      ...arPreviewBundle.exams,
+      ...iidPreviewBundle.exams,
+      ...eraPreviewBundle.exams,
+      ...etaPreviewBundle.exams,
+      ...sksPreviewBundle.exams,
+      ...tsk1PreviewBundle.exams,
+      ...socPreviewBundle.exams,
+      ...arcPreviewBundle.exams,
+      ...al1PreviewBundle.exams,
+    ].filter((e) => !existingIds.has(e.id));
     return missing.length > 0 ? [...exams, ...missing] : exams;
-  }, [exams, ltaPreviewBundle.exams]);
+  }, [
+    exams,
+    ltaPreviewBundle.exams,
+    btsPreviewBundle.exams,
+    arPreviewBundle.exams,
+    iidPreviewBundle.exams,
+    eraPreviewBundle.exams,
+    etaPreviewBundle.exams,
+    sksPreviewBundle.exams,
+    tsk1PreviewBundle.exams,
+    socPreviewBundle.exams,
+    arcPreviewBundle.exams,
+    al1PreviewBundle.exams,
+  ]);
 
   const previewAdminMember = useMemo(
     () =>
@@ -496,6 +939,16 @@ export const TeacherDiplomaHubView: React.FC<TeacherDiplomaHubViewProps> = ({
     onRefresh,
     notify,
     ltaPersistedStatus,
+    btsPersistedStatus,
+    arPersistedStatus,
+    iidPersistedStatus,
+    eraPersistedStatus,
+    etaPersistedStatus,
+    sksPersistedStatus,
+    tsk1PersistedStatus,
+    socPersistedStatus,
+    arcPersistedStatus,
+    al1PersistedStatus,
     rawDiplomaCourses: rawCoursesList,
     rawDiplomaQuestionBank: questionBank,
     rawDiplomaExams: exams,
@@ -506,6 +959,90 @@ export const TeacherDiplomaHubView: React.FC<TeacherDiplomaHubViewProps> = ({
         nonce: Date.now(),
       });
       setSection('exams');
+    },
+    onOpenTeachingSkillsExams: () => {
+      setPreselectedExamScope({
+        courseId: TEACHING_SKILLS_COURSE_ID,
+        courseName: TEACHING_SKILLS_COURSE_NAME,
+        nonce: Date.now(),
+      });
+      setSection('exams');
+    },
+    onOpenActionResearchExams: () => {
+      setPreselectedExamScope({
+        courseId: ACTION_RESEARCH_COURSE_ID,
+        courseName: ACTION_RESEARCH_COURSE_NAME,
+        nonce: Date.now(),
+      });
+      setSection('exams');
+    },
+    onOpenInclusiveDesignExams: () => {
+      setPreselectedExamScope({
+        courseId: INCLUSIVE_DESIGN_COURSE_ID,
+        courseName: INCLUSIVE_DESIGN_COURSE_NAME,
+        nonce: Date.now(),
+      });
+      setSection('exams');
+    },
+    onOpenEduResearchActionExams: () => {
+      setPreselectedExamScope({
+        courseId: EDU_RESEARCH_ACTION_COURSE_ID,
+        courseName: EDU_RESEARCH_ACTION_COURSE_NAME,
+        nonce: Date.now(),
+      });
+      setSection('exams');
+    },
+    onOpenEduThoughtAppsExams: () => {
+      setPreselectedExamScope({
+        courseId: EDU_THOUGHT_APPS_COURSE_ID,
+        courseName: EDU_THOUGHT_APPS_COURSE_NAME,
+        nonce: Date.now(),
+      });
+      setSection('exams');
+    },
+    onOpenSubjectKnowledgeExams: () => {
+      setPreselectedExamScope({
+        courseId: SUBJECT_KNOWLEDGE_COURSE_ID,
+        courseName: SUBJECT_KNOWLEDGE_COURSE_NAME,
+        nonce: Date.now(),
+      });
+      setSection('exams');
+    },
+    onOpenTeachingSubjectKnowledge1Exams: () => {
+      setPreselectedExamScope({
+        courseId: TEACHING_SUBJECT_KNOWLEDGE_1_COURSE_ID,
+        courseName: TEACHING_SUBJECT_KNOWLEDGE_1_COURSE_NAME,
+        nonce: Date.now(),
+      });
+      setSection('exams');
+    },
+    onOpenSocialPsychologyExams: () => {
+      setPreselectedExamScope({
+        courseId: SOCIAL_PSYCHOLOGY_COURSE_ID,
+        courseName: SOCIAL_PSYCHOLOGY_COURSE_NAME,
+        nonce: Date.now(),
+      });
+      setSection('exams');
+    },
+    onOpenActionResearchCurrExams: () => {
+      setPreselectedExamScope({
+        courseId: ACTION_RESEARCH_CURR_COURSE_ID,
+        courseName: ACTION_RESEARCH_CURR_COURSE_NAME,
+        nonce: Date.now(),
+      });
+      setSection('exams');
+    },
+    onOpenAssessmentLearning1Exams: () => {
+      setPreselectedExamScope({
+        courseId: ASSESSMENT_LEARNING_1_COURSE_ID,
+        courseName: ASSESSMENT_LEARNING_1_COURSE_NAME,
+        nonce: Date.now(),
+      });
+      setSection('exams');
+    },
+    onOpenBookletCourse: (courseId: string) => {
+      setActiveBookletCourseId(courseId);
+      setSection('booklet_infographic');
     },
     openCourseWorkspace,
     navigateHubSection: setSection,
@@ -573,6 +1110,10 @@ export const TeacherDiplomaHubView: React.FC<TeacherDiplomaHubViewProps> = ({
         );
       case 'exams':
         return hasDiplomaPerm(ctx, 'exams');
+      case 'booklet_infographic':
+        return hasDiplomaPerm(ctx, 'exams') || hasDiplomaPerm(ctx, 'sources');
+      case 'paper_solver':
+        return hasDiplomaPerm(ctx, 'exams') || hasDiplomaPerm(ctx, 'sources');
       case 'tasks':
         return hasDiplomaPerm(ctx, 'tasks');
       case 'competitions':
@@ -615,6 +1156,8 @@ export const TeacherDiplomaHubView: React.FC<TeacherDiplomaHubViewProps> = ({
     { id: 'home', label: 'الرئيسية', icon: Home },
     { id: 'libraries', label: 'المكتبة: المواد والأقسام', icon: Library, feature: 'library' },
     { id: 'exams', label: 'الامتحانات', icon: FileSpreadsheet, feature: 'exams' },
+    { id: 'booklet_infographic', label: 'المذكرة والإنفوجرافيك', icon: BookOpenCheck, feature: 'exams' },
+    { id: 'paper_solver', label: 'حل ورقة من المذكرة', icon: Camera, feature: 'exams' },
     { id: 'tasks', label: 'الشيتات والتكليفات', icon: ClipboardList, feature: 'tasks' },
     ...(showAdminsStudentsTab
       ? [{ id: 'admins_students' as DiplomaHubSection, label: 'الطلاب والأدمن', icon: Users }]
@@ -1001,6 +1544,43 @@ export const TeacherDiplomaHubView: React.FC<TeacherDiplomaHubViewProps> = ({
         />
       )}
       {section === 'exams' && <DiplomaExamsEngineView ctx={ctx} />}
+      {section === 'booklet_infographic' && (
+        <LearningTechBookletAndInfographicView
+          ctx={ctx}
+          selectedCourseId={activeBookletCourseId}
+          onSelectCourseId={setActiveBookletCourseId}
+        />
+      )}
+      {section === 'paper_solver' && (
+        <ExamPaperSolverView
+          mode="diploma"
+          diplomaCourses={effectiveCourses}
+          diplomaSources={ctx.sources}
+          diplomaQuestionBank={effectiveQuestionBank}
+          currentUserUid={ctx.currentUserUid}
+          currentUserName={ctx.currentUserName}
+          canSaveToBank={hasFullDiplomaControl || hasDiplomaPerm(ctx, 'exams') || !isDiplomaAdminUser(ctx)}
+          onDiplomaBankQuestionsAdded={(items) => {
+            onPatchLocalState({
+              diplomaQuestionBank: [...items, ...questionBank],
+            });
+          }}
+          onDiplomaExamCreated={(newExam) => {
+            onPatchLocalState({
+              diplomaExams: [newExam, ...exams],
+            });
+            setPreselectedExamScope({
+              courseId: newExam.courseId,
+              courseName: newExam.courseName,
+              openSelfExam: true,
+              nonce: Date.now(),
+            });
+            setSection('exams');
+          }}
+          onRefresh={onRefresh}
+          notify={notify}
+        />
+      )}
       {section === 'tasks' && <DiplomaTasksCenterView ctx={ctx} />}
       {section === 'competitions' && <DiplomaCompetitionsView ctx={ctx} />}
       {section === 'community' && <DiplomaCommunityView ctx={ctx} />}

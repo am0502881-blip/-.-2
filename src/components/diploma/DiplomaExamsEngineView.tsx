@@ -1,10 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowRight,
   Award,
   BarChart3,
   BookOpen,
   CheckCircle2,
+  ChevronLeft,
   Clock,
   Copy,
   Eye,
@@ -14,6 +16,7 @@ import {
   FolderOpen,
   Image as ImageIcon,
   Layers,
+  Link2,
   Lock,
   MessageCircle,
   Pencil,
@@ -31,6 +34,7 @@ import type {
   DiplomaAnswerRevealPolicy,
   DiplomaAttempt,
   DiplomaBankQuestion,
+  DiplomaCourse,
   DiplomaExam,
   DiplomaMcqQuestion,
   DiplomaMistake,
@@ -62,8 +66,54 @@ import {
 } from '../../services/platformService';
 import {
   LEARNING_TECH_COURSE_ID,
+  LEARNING_TECH_ORDERED_QUESTIONS,
 } from '../../data/learningTechAppsQuestions';
+import {
+  TEACHING_SKILLS_COURSE_ID,
+  TEACHING_SKILLS_QUESTIONS,
+} from '../../data/teachingSkillsQuestions';
+import {
+  ACTION_RESEARCH_COURSE_ID,
+  ACTION_RESEARCH_QUESTIONS,
+} from '../../data/actionResearchQuestions';
+import {
+  INCLUSIVE_DESIGN_COURSE_ID,
+  INCLUSIVE_DESIGN_QUESTIONS,
+} from '../../data/inclusiveDesignQuestions';
+import {
+  EDU_RESEARCH_ACTION_COURSE_ID,
+  EDU_RESEARCH_ACTION_QUESTIONS,
+} from '../../data/eduResearchActionQuestions';
+import {
+  EDU_THOUGHT_APPS_COURSE_ID,
+  EDU_THOUGHT_APPS_QUESTIONS,
+} from '../../data/eduThoughtAppsQuestions';
+import {
+  SUBJECT_KNOWLEDGE_COURSE_ID,
+} from '../../data/subjectKnowledgeQuestions';
+import {
+  TEACHING_SUBJECT_KNOWLEDGE_1_COURSE_ID,
+} from '../../data/teachingSubjectKnowledge1Questions';
+import {
+  SOCIAL_PSYCHOLOGY_COURSE_ID,
+} from '../../data/socialPsychologyQuestions';
+import {
+  ACTION_RESEARCH_CURR_COURSE_ID,
+} from '../../data/actionResearchCurrQuestions';
+import {
+  ASSESSMENT_LEARNING_1_COURSE_ID,
+} from '../../data/assessmentLearning1Questions';
 import { LearningTechBundleBanner } from './LearningTechBundleBanner';
+import { TeachingSkillsBundleBanner } from './TeachingSkillsBundleBanner';
+import { ActionResearchBundleBanner } from './ActionResearchBundleBanner';
+import { InclusiveDesignBundleBanner } from './InclusiveDesignBundleBanner';
+import { EduResearchActionBundleBanner } from './EduResearchActionBundleBanner';
+import { EduThoughtAppsBundleBanner } from './EduThoughtAppsBundleBanner';
+import { SubjectKnowledgeBundleBanner } from './SubjectKnowledgeBundleBanner';
+import { TeachingSubjectKnowledge1BundleBanner } from './TeachingSubjectKnowledge1BundleBanner';
+import { SocialPsychologyBundleBanner } from './SocialPsychologyBundleBanner';
+import { ActionResearchCurrBundleBanner } from './ActionResearchCurrBundleBanner';
+import { AssessmentLearning1BundleBanner } from './AssessmentLearning1BundleBanner';
 import { copyTextSafely, getShareableAppOrigin } from '../../lib/clipboard';
 import {
   buildDiplomaExamAlertWhatsAppMessage,
@@ -73,6 +123,7 @@ import {
 import { DiplomaPrintTemplates, type DiplomaPrintPayload } from './DiplomaPrintTemplates';
 import { DiplomaAdminAnalyticsModal } from './DiplomaAdminAnalyticsModal';
 import { DiplomaBatchExamFactoryModal } from './DiplomaBatchExamFactoryModal';
+import { PublicDiplomaLinkManagerModal } from './PublicDiplomaLinkManagerModal';
 import {
   APPROVAL_STATUS_LABELS,
   canAccessCourse,
@@ -81,6 +132,7 @@ import {
   doesDiplomaSourceMatchCourse,
   hasDiplomaPerm,
   isSourceExamEligible,
+  normalizeArabicDiplomaText,
   QUESTION_TYPE_LABELS,
   type DiplomaSharedContext,
 } from './diplomaTypes';
@@ -141,6 +193,7 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
   const [pullCourseId, setPullCourseId] = useState<string>('');
   const [pullFolderSection, setPullFolderSection] = useState<string>('all');
   const [pullSelectedSourceIds, setPullSelectedSourceIds] = useState<string[]>([]);
+  const [showBundleBanners, setShowBundleBanners] = useState<boolean>(false);
 
   // Print, Analytics & Exam Alert WhatsApp Modal
   const [printPayload, setPrintPayload] = useState<DiplomaPrintPayload | null>(null);
@@ -199,6 +252,7 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
   const [genIncludeMistakes, setGenIncludeMistakes] = useState(true);
   const [generatingFromFiles, setGeneratingFromFiles] = useState(false);
   const [batchFactoryOpen, setBatchFactoryOpen] = useState(false);
+  const [publicLinkManagerOpen, setPublicLinkManagerOpen] = useState(false);
   const [bankVisibleLimit, setBankVisibleLimit] = useState(80);
   const [builderDirectText, setBuilderDirectText] = useState('');
   const [builderDirectFileName, setBuilderDirectFileName] = useState('');
@@ -252,6 +306,12 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
   const [selfDirectFileName, setSelfDirectFileName] = useState('');
   const [selfExtractingFile, setSelfExtractingFile] = useState(false);
   const [selfPreferExistingQs, setSelfPreferExistingQs] = useState(true);
+  // Mega Bank-Direct Self-Exam Builder (up to 1,200 unique ordered questions, zero AI delay)
+  const [bankBuildCount, setBankBuildCount] = useState<number>(100);
+  const [bankBuildOrder, setBankBuildOrder] = useState<'ordered' | 'shuffled'>('ordered');
+  const [bankBuildTypes, setBankBuildTypes] = useState<
+    Array<'true_false' | 'mcq' | 'fill_blank' | 'why' | 'results'>
+  >(['true_false', 'mcq', 'fill_blank', 'why', 'results']);
 
   // Mistake AI note
   const [reinforceMap, setReinforceMap] = useState<Record<string, string>>({});
@@ -1538,6 +1598,320 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
     }
   };
 
+  // Helper: collect deduplicated bank questions for the selected course in strict booklet order or shuffled
+  const buildCourseBankCandidates = (course: DiplomaCourse) => {
+    const isLta =
+      course.id === LEARNING_TECH_COURSE_ID ||
+      normalizeArabicDiplomaText(course.name).includes('تطبيقات تكنولوجيا التعلم');
+    const isBts =
+      course.id === TEACHING_SKILLS_COURSE_ID ||
+      normalizeArabicDiplomaText(course.name).includes('المهارات الاساسيه في التدريس');
+    const isAr =
+      course.id === ACTION_RESEARCH_COURSE_ID ||
+      normalizeArabicDiplomaText(course.name).includes('البحث الاجرائي');
+    const isIid =
+      course.id === INCLUSIVE_DESIGN_COURSE_ID ||
+      normalizeArabicDiplomaText(course.name).includes('تصميم التعليم الشامل');
+    const isEra =
+      course.id === EDU_RESEARCH_ACTION_COURSE_ID ||
+      normalizeArabicDiplomaText(course.name).includes('بحوث الفعل');
+    const isEta =
+      course.id === EDU_THOUGHT_APPS_COURSE_ID ||
+      normalizeArabicDiplomaText(course.name).includes('الفكر التربوي');
+    const seenIds = new Set<string>();
+    const seenPrompts = new Set<string>();
+    const results: Array<{
+      mcq: DiplomaMcqQuestion;
+      cat: 'true_false' | 'mcq' | 'fill_blank' | 'why' | 'results';
+      page: number;
+    }> = [];
+
+    const pushUnique = (
+      mcq: DiplomaMcqQuestion,
+      cat: 'true_false' | 'mcq' | 'fill_blank' | 'why' | 'results',
+      page: number
+    ) => {
+      const normPrompt = normalizeArabicDiplomaText(mcq.prompt);
+      if (!normPrompt || seenIds.has(mcq.id) || seenPrompts.has(normPrompt)) return;
+      seenIds.add(mcq.id);
+      seenPrompts.add(normPrompt);
+      results.push({ mcq, cat, page });
+    };
+
+    if (isLta) {
+      for (const q of LEARNING_TECH_ORDERED_QUESTIONS) {
+        const cat: 'true_false' | 'mcq' | 'fill_blank' | 'why' | 'results' =
+          q.subCategory === 'why'
+            ? 'why'
+            : q.subCategory === 'results'
+            ? 'results'
+            : q.type === 'fill_blank'
+            ? 'fill_blank'
+            : q.type === 'true_false'
+            ? 'true_false'
+            : 'mcq';
+        pushUnique(
+          {
+            id: q.id,
+            questionType: q.type,
+            prompt: q.prompt,
+            options: q.options,
+            correctIndex: q.correctIndex,
+            correctAnswer: q.correctAnswer,
+            explanation:
+              q.explanation ||
+              `الإجابة الصحيحة: ${q.correctAnswer} — (${q.topicLabel}، ص ${q.page}).`,
+            focusTip: `${q.topicLabel} (ص ${q.page}): ${q.correctAnswer}`,
+            rubric:
+              q.type === 'short_answer' || q.type === 'fill_blank'
+                ? `الإجابة النموذجية: ${q.correctAnswer}`
+                : undefined,
+            marks: 1,
+          },
+          cat,
+          q.page
+        );
+      }
+    }
+
+    if (isBts) {
+      for (const q of TEACHING_SKILLS_QUESTIONS) {
+        pushUnique(
+          {
+            id: q.id,
+            questionType: 'true_false',
+            prompt: q.prompt,
+            options: q.options,
+            correctIndex: q.correctIndex,
+            correctAnswer: q.correctAnswer,
+            explanation: q.explanation,
+            focusTip: q.focusTip || '',
+            marks: 1,
+          },
+          'true_false',
+          q.page
+        );
+      }
+    }
+
+    if (isAr) {
+      for (const q of ACTION_RESEARCH_QUESTIONS) {
+        pushUnique(
+          {
+            id: q.id,
+            questionType: 'true_false',
+            prompt: q.prompt,
+            options: q.options,
+            correctIndex: q.correctIndex,
+            correctAnswer: q.correctAnswer,
+            explanation: q.explanation,
+            focusTip: q.focusTip || '',
+            marks: 1,
+          },
+          'true_false',
+          q.page
+        );
+      }
+    }
+
+    if (isIid) {
+      for (const q of INCLUSIVE_DESIGN_QUESTIONS) {
+        const qType = q.type === 'true_false' ? 'true_false' : 'mcq';
+        pushUnique(
+          {
+            id: q.id,
+            questionType: qType,
+            prompt: q.prompt,
+            options: q.options,
+            correctIndex: q.correctIndex,
+            correctAnswer: q.correctAnswer,
+            explanation: q.explanation,
+            focusTip: q.focusTip || '',
+            marks: 1,
+          },
+          qType,
+          q.page
+        );
+      }
+    }
+
+    if (isEra) {
+      for (const q of EDU_RESEARCH_ACTION_QUESTIONS) {
+        const qType = q.type === 'true_false' ? 'true_false' : 'mcq';
+        pushUnique(
+          {
+            id: q.id,
+            questionType: qType,
+            prompt: q.prompt,
+            options: q.options,
+            correctIndex: q.correctIndex,
+            correctAnswer: q.correctAnswer,
+            explanation: q.explanation,
+            focusTip: q.focusTip || '',
+            marks: 1,
+          },
+          qType,
+          q.page
+        );
+      }
+    }
+
+    if (isEta) {
+      for (const q of EDU_THOUGHT_APPS_QUESTIONS) {
+        pushUnique(
+          {
+            id: q.id,
+            questionType: 'true_false',
+            prompt: q.prompt,
+            options: [...q.options],
+            correctIndex: q.correctIndex,
+            correctAnswer: q.correctAnswer,
+            explanation: q.explanation,
+            focusTip: q.focusTip || '',
+            marks: 1,
+          },
+          'true_false',
+          q.page
+        );
+      }
+    }
+
+    // Merge any additional approved questions stored inside the course question bank (strictly deduplicated)
+    const courseBankItems = ctx.questionBank.filter((q) =>
+      doesDiplomaSourceMatchCourse({ courseId: q.courseId, courseName: q.courseName }, course)
+    );
+    for (const q of courseBankItems) {
+      const qt = q.questionType || 'mcq';
+      const promptNorm = normalizeArabicDiplomaText(q.prompt);
+      const cat: 'true_false' | 'mcq' | 'fill_blank' | 'why' | 'results' =
+        qt === 'true_false'
+          ? 'true_false'
+          : qt === 'fill_blank'
+          ? 'fill_blank'
+          : qt === 'short_answer' || qt === 'essay'
+          ? promptNorm.includes('نتائج')
+            ? 'results'
+            : 'why'
+          : 'mcq';
+      pushUnique(
+        {
+          id: q.id,
+          questionType: qt === 'essay' ? 'short_answer' : qt,
+          prompt: q.prompt,
+          options: q.options || (qt === 'true_false' ? ['صح', 'خطأ'] : []),
+          correctIndex: typeof q.correctIndex === 'number' ? q.correctIndex : 0,
+          correctAnswer:
+            q.correctAnswer || (q.options && q.options[q.correctIndex ?? 0]) || '',
+          explanation: q.explanation || `الإجابة الصحيحة: ${q.correctAnswer || ''}`,
+          focusTip: q.focusTip || '',
+          rubric: q.rubric,
+          marks: q.marks || 1,
+        },
+        cat,
+        999
+      );
+    }
+
+    return results;
+  };
+
+  const handleStartMegaBankSelfExam = async (useAll = false) => {
+    const course =
+      accessibleCourses.find((c) => c.id === selfCourseId) || accessibleCourses[0];
+    if (!course) {
+      ctx.notify('error', 'اختر مقرراً دراسياً أولاً.');
+      return;
+    }
+    if (bankBuildTypes.length === 0) {
+      ctx.notify('error', 'اختر نوع سؤال واحد على الأقل.');
+      return;
+    }
+    const allCandidates = buildCourseBankCandidates(course);
+    const filtered = allCandidates.filter((item) => bankBuildTypes.includes(item.cat));
+    if (filtered.length === 0) {
+      ctx.notify('error', 'لا توجد أسئلة مطابقة للأنواع المحددة داخل بنك هذا المقرر.');
+      return;
+    }
+    const limit = Math.min(1200, filtered.length, useAll ? filtered.length : Math.max(1, bankBuildCount));
+    const orderedPool =
+      bankBuildOrder === 'shuffled' ? fisherYatesShuffle(filtered) : filtered;
+    const picked = orderedPool.slice(0, limit).map((x) => x.mcq);
+
+    const now = new Date().toISOString();
+    const isBtsCourse =
+      course.id === TEACHING_SKILLS_COURSE_ID ||
+      normalizeArabicDiplomaText(course.name).includes('المهارات الاساسيه في التدريس');
+    const isArCourse =
+      course.id === ACTION_RESEARCH_COURSE_ID ||
+      normalizeArabicDiplomaText(course.name).includes('البحث الاجرائي');
+    const isIidCourse =
+      course.id === INCLUSIVE_DESIGN_COURSE_ID ||
+      normalizeArabicDiplomaText(course.name).includes('تصميم التعليم الشامل');
+    const isEraCourse =
+      course.id === EDU_RESEARCH_ACTION_COURSE_ID ||
+      normalizeArabicDiplomaText(course.name).includes('بحوث الفعل');
+    const isEtaCourse =
+      course.id === EDU_THOUGHT_APPS_COURSE_ID ||
+      normalizeArabicDiplomaText(course.name).includes('الفكر التربوي');
+    const orderLabel =
+      bankBuildOrder === 'ordered'
+        ? isBtsCourse
+          ? 'بالترتيب من أول المذكرة لآخرها (ص 1 ← ص 8)'
+          : isArCourse
+          ? 'بالترتيب من أول المذكرة لآخرها (ص 1 ← ص 12)'
+          : isIidCourse
+          ? 'بالترتيب من أول المذكرة لآخرها (ص 1 + ص 6 ← ص 20)'
+          : isEraCourse
+          ? 'بالترتيب من أول المذكرة لآخرها (ص 1 ← ص 10)'
+          : isEtaCourse
+          ? 'بالترتيب من أول المذكرة لآخرها (ص 1 ← ص 21)'
+          : 'بالترتيب من أول المذكرة لآخرها (ص 1 ← ص 52)'
+        : 'عشوائي';
+    const qTypes = Array.from(new Set(picked.map((q) => q.questionType || 'mcq')));
+    const privateExam: DiplomaExam = {
+      id: makeId('dself_bank'),
+      title: `امتحان ذاتي شامل (${picked.length} سؤال بدون تكرار): ${course.name} — ${orderLabel}`,
+      courseId: course.id,
+      courseName: course.name,
+      departmentId: ctx.memberProfile?.departmentId,
+      departmentName: ctx.memberProfile?.departmentName,
+      durationMinutes: Math.max(15, Math.min(360, Math.round(picked.length * 0.45))),
+      questions: picked,
+      questionTypes: qTypes,
+      shuffleQuestions: bankBuildOrder === 'shuffled',
+      shuffleOptions: bankBuildOrder === 'shuffled',
+      includesMistakesCount: 0,
+      mode: 'standard',
+      examOrigin: 'student_self',
+      examKind: 'practice',
+      isPrivate: true,
+      publishedToDept: false,
+      totalMarks: picked.reduce((s, q) => s + (q.marks || 1), 0),
+      passingScorePct: 60,
+      answerRevealPolicy: 'immediate',
+      maxAttempts: 99,
+      createdByUid: ctx.currentUserUid,
+      createdByName: ctx.currentUserName,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    // Persist compact exams (<= 200Q) to Firestore; launch mega exams (up to 1,200Q) immediately with zero delay
+    if (picked.length <= 200) {
+      try {
+        await saveDiplomaExam(privateExam);
+      } catch {
+        // Proceed locally even if network/quota blocks saving practice exam
+      }
+    }
+    ctx.onPatchLocalState({ diplomaExams: [privateExam, ...ctx.exams] });
+    ctx.notify(
+      'success',
+      `تم تجهيز امتحان شامل فوري بدون أي تكرار: ${picked.length} سؤالاً (${orderLabel})!`
+    );
+    startExamRunner(privateExam);
+  };
+
   const formatTimer = (sec: number) => {
     const m = Math.floor(sec / 60);
     const s = sec % 60;
@@ -1613,17 +1987,170 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
         </div>
       </div>
 
-      {/* Ready-to-Import Complete Bundle: تطبيقات تكنولوجيا التعلم (ص 1–52 كاملة) */}
-      {!takingExam && (
-        <LearningTechBundleBanner
-          ctx={ctx}
-          showOpenExamsButton={examSubjectFilter !== LEARNING_TECH_COURSE_ID || activeTab !== 'official'}
-          onPublished={() => {
-            setExamSubjectFilter(LEARNING_TECH_COURSE_ID);
-            setActiveTab('official');
-          }}
-        />
-      )}
+      {/* Ready-to-Import Complete Bundles: scoped to active course, or collapsed into a single toggle bar at top level */}
+      {!takingExam && (() => {
+        const isInsideSingleCourse = activeTab === 'official' && examSubjectFilter !== 'all';
+        const showBanner = (courseId: string) =>
+          isInsideSingleCourse ? examSubjectFilter === courseId : showBundleBanners;
+        const hasVisibleSingleBanner =
+          isInsideSingleCourse &&
+          [
+            LEARNING_TECH_COURSE_ID,
+            TEACHING_SKILLS_COURSE_ID,
+            ACTION_RESEARCH_COURSE_ID,
+            INCLUSIVE_DESIGN_COURSE_ID,
+            EDU_RESEARCH_ACTION_COURSE_ID,
+            EDU_THOUGHT_APPS_COURSE_ID,
+            SUBJECT_KNOWLEDGE_COURSE_ID,
+            TEACHING_SUBJECT_KNOWLEDGE_1_COURSE_ID,
+            SOCIAL_PSYCHOLOGY_COURSE_ID,
+            ACTION_RESEARCH_CURR_COURSE_ID,
+            ASSESSMENT_LEARNING_1_COURSE_ID,
+          ].includes(examSubjectFilter);
+
+        return (
+          <div className="space-y-2.5">
+            {!isInsideSingleCourse && canManageExams && (
+              <button
+                type="button"
+                onClick={() => setShowBundleBanners((v) => !v)}
+                className="w-full rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1B30] px-4 py-3 flex items-center justify-between gap-2 text-xs font-extrabold text-[#0A192F] dark:text-[#F5DC8B] hover:border-[#C89B3C] transition-colors"
+              >
+                <span className="flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-[#C89B3C]" />
+                  <span>حالة ومزامنة حزم المواد الجاهزة (11 مقرراً)</span>
+                </span>
+                <span className="text-[11px] font-bold text-[#9A721C] dark:text-[#D4AF37]">
+                  {showBundleBanners ? 'إخفاء' : 'عرض الكل'}
+                </span>
+              </button>
+            )}
+
+            {(hasVisibleSingleBanner || showBundleBanners) && (
+              <div className="space-y-2.5">
+                {showBanner(LEARNING_TECH_COURSE_ID) && (
+                  <LearningTechBundleBanner
+                    ctx={ctx}
+                    showOpenExamsButton={examSubjectFilter !== LEARNING_TECH_COURSE_ID || activeTab !== 'official'}
+                    onPublished={() => {
+                      setExamSubjectFilter(LEARNING_TECH_COURSE_ID);
+                      setActiveTab('official');
+                    }}
+                  />
+                )}
+                {showBanner(TEACHING_SKILLS_COURSE_ID) && (
+                  <TeachingSkillsBundleBanner
+                    ctx={ctx}
+                    showOpenExamsButton={examSubjectFilter !== TEACHING_SKILLS_COURSE_ID || activeTab !== 'official'}
+                    onPublished={() => {
+                      setExamSubjectFilter(TEACHING_SKILLS_COURSE_ID);
+                      setActiveTab('official');
+                    }}
+                  />
+                )}
+                {showBanner(ACTION_RESEARCH_COURSE_ID) && (
+                  <ActionResearchBundleBanner
+                    ctx={ctx}
+                    showOpenExamsButton={examSubjectFilter !== ACTION_RESEARCH_COURSE_ID || activeTab !== 'official'}
+                    onPublished={() => {
+                      setExamSubjectFilter(ACTION_RESEARCH_COURSE_ID);
+                      setActiveTab('official');
+                    }}
+                  />
+                )}
+                {showBanner(INCLUSIVE_DESIGN_COURSE_ID) && (
+                  <InclusiveDesignBundleBanner
+                    ctx={ctx}
+                    showOpenExamsButton={examSubjectFilter !== INCLUSIVE_DESIGN_COURSE_ID || activeTab !== 'official'}
+                    onPublished={() => {
+                      setExamSubjectFilter(INCLUSIVE_DESIGN_COURSE_ID);
+                      setActiveTab('official');
+                    }}
+                  />
+                )}
+                {showBanner(EDU_RESEARCH_ACTION_COURSE_ID) && (
+                  <EduResearchActionBundleBanner
+                    ctx={ctx}
+                    showOpenExamsButton={examSubjectFilter !== EDU_RESEARCH_ACTION_COURSE_ID || activeTab !== 'official'}
+                    onPublished={() => {
+                      setExamSubjectFilter(EDU_RESEARCH_ACTION_COURSE_ID);
+                      setActiveTab('official');
+                    }}
+                  />
+                )}
+                {showBanner(EDU_THOUGHT_APPS_COURSE_ID) && (
+                  <EduThoughtAppsBundleBanner
+                    ctx={ctx}
+                    showOpenExamsButton={examSubjectFilter !== EDU_THOUGHT_APPS_COURSE_ID || activeTab !== 'official'}
+                    onPublished={() => {
+                      setExamSubjectFilter(EDU_THOUGHT_APPS_COURSE_ID);
+                      setActiveTab('official');
+                    }}
+                  />
+                )}
+                {showBanner(SUBJECT_KNOWLEDGE_COURSE_ID) && (
+                  <SubjectKnowledgeBundleBanner
+                    ctx={ctx}
+                    showOpenExamsButton={examSubjectFilter !== SUBJECT_KNOWLEDGE_COURSE_ID || activeTab !== 'official'}
+                    onPublished={() => {
+                      setExamSubjectFilter(SUBJECT_KNOWLEDGE_COURSE_ID);
+                      setActiveTab('official');
+                    }}
+                  />
+                )}
+                {showBanner(TEACHING_SUBJECT_KNOWLEDGE_1_COURSE_ID) && (
+                  <TeachingSubjectKnowledge1BundleBanner
+                    ctx={ctx}
+                    showOpenExamsButton={
+                      examSubjectFilter !== TEACHING_SUBJECT_KNOWLEDGE_1_COURSE_ID || activeTab !== 'official'
+                    }
+                    onPublished={() => {
+                      setExamSubjectFilter(TEACHING_SUBJECT_KNOWLEDGE_1_COURSE_ID);
+                      setActiveTab('official');
+                    }}
+                  />
+                )}
+                {showBanner(SOCIAL_PSYCHOLOGY_COURSE_ID) && (
+                  <SocialPsychologyBundleBanner
+                    ctx={ctx}
+                    showOpenExamsButton={
+                      examSubjectFilter !== SOCIAL_PSYCHOLOGY_COURSE_ID || activeTab !== 'official'
+                    }
+                    onPublished={() => {
+                      setExamSubjectFilter(SOCIAL_PSYCHOLOGY_COURSE_ID);
+                      setActiveTab('official');
+                    }}
+                  />
+                )}
+                {showBanner(ACTION_RESEARCH_CURR_COURSE_ID) && (
+                  <ActionResearchCurrBundleBanner
+                    ctx={ctx}
+                    showOpenExamsButton={
+                      examSubjectFilter !== ACTION_RESEARCH_CURR_COURSE_ID || activeTab !== 'official'
+                    }
+                    onPublished={() => {
+                      setExamSubjectFilter(ACTION_RESEARCH_CURR_COURSE_ID);
+                      setActiveTab('official');
+                    }}
+                  />
+                )}
+                {showBanner(ASSESSMENT_LEARNING_1_COURSE_ID) && (
+                  <AssessmentLearning1BundleBanner
+                    ctx={ctx}
+                    showOpenExamsButton={
+                      examSubjectFilter !== ASSESSMENT_LEARNING_1_COURSE_ID || activeTab !== 'official'
+                    }
+                    onPublished={() => {
+                      setExamSubjectFilter(ASSESSMENT_LEARNING_1_COURSE_ID);
+                      setActiveTab('official');
+                    }}
+                  />
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* Active Exam Runner — Distraction-Free Fullscreen Mode */}
       {takingExam && (() => {
@@ -2446,64 +2973,68 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
               </div>
 
               {canManageExams && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (!pullCourseId && accessibleCourses[0]) {
-                      setPullCourseId(accessibleCourses[0].id);
-                    }
-                    setLibraryPullOpen((v) => !v);
-                  }}
-                  className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-bold whitespace-nowrap shrink-0 transition-colors ${
-                    libraryPullOpen
-                      ? 'bg-[#0A192F] text-[#D4AF37]'
-                      : 'border border-[#C89B3C] text-[#9A721C] dark:text-[#D4AF37]'
-                  }`}
-                >
-                  <BookOpen className="w-4 h-4" />
-                  <span>سحب ملفات من مكتبة المادة لبناء امتحان</span>
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setPublicLinkManagerOpen(true)}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#0A192F] text-[#F5DC8B] border border-[#C89B3C]/60 px-3.5 py-2 text-xs font-extrabold whitespace-nowrap shrink-0 hover:bg-[#102A43] transition-colors"
+                  >
+                    <Link2 className="w-4 h-4 text-[#D4AF37]" />
+                    <span>رابط الامتحانات العام وترتيب الدفعة</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!pullCourseId && accessibleCourses[0]) {
+                        setPullCourseId(accessibleCourses[0].id);
+                      }
+                      setLibraryPullOpen((v) => !v);
+                    }}
+                    className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-bold whitespace-nowrap shrink-0 transition-colors ${
+                      libraryPullOpen
+                        ? 'bg-[#0A192F] text-[#D4AF37]'
+                        : 'border border-[#C89B3C] text-[#9A721C] dark:text-[#D4AF37]'
+                    }`}
+                  >
+                    <BookOpen className="w-4 h-4" />
+                    <span>سحب ملفات من مكتبة المادة لبناء امتحان</span>
+                  </button>
+                </div>
               )}
             </div>
 
-            {/* Per-Subject Isolation Tabs */}
-            <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
-              <button
-                type="button"
-                onClick={() => setExamSubjectFilter('all')}
-                className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-bold whitespace-nowrap shrink-0 ${
-                  examSubjectFilter === 'all'
-                    ? 'bg-[#C89B3C] text-[#0A192F]'
-                    : 'bg-slate-100 dark:bg-slate-900 text-slate-600 dark:text-slate-300'
-                }`}
-              >
-                <span>كل المواد ({baseOfficialExams.length})</span>
-              </button>
-              {accessibleCourses.map((c) => {
-                const count = baseOfficialExams.filter((ex) =>
-                  doesDiplomaSourceMatchCourse(ex, c)
-                ).length;
-                const active = examSubjectFilter === c.id;
-                return (
-                  <button
-                    key={c.id}
-                    type="button"
-                    onClick={() => {
-                      setExamSubjectFilter(c.id);
-                      setPullCourseId(c.id);
-                    }}
-                    className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-bold whitespace-nowrap shrink-0 ${
-                      active
-                        ? 'bg-[#C89B3C] text-[#0A192F]'
-                        : 'bg-slate-100 dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-800'
-                    }`}
-                  >
-                    <span>{c.icon || '📘'}</span>
-                    <span>{c.name} ({count})</span>
-                  </button>
-                );
-              })}
-            </div>
+            {examSubjectFilter !== 'all' && (
+              <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="text-lg shrink-0">
+                    {accessibleCourses.find((c) => c.id === examSubjectFilter)?.icon || '📘'}
+                  </span>
+                  <div className="min-w-0">
+                    <h3 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white truncate">
+                      {accessibleCourses.find((c) => c.id === examSubjectFilter)?.name || 'امتحانات المادة'}
+                    </h3>
+                    <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                      {visibleOfficialExams.length} امتحان ·{' '}
+                      {visibleOfficialExams
+                        .reduce((sum, ex) => sum + ex.questions.length, 0)
+                        .toLocaleString('ar-EG')}{' '}
+                      سؤال
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExamSubjectFilter('all');
+                    setExamKindFilter('all');
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#C89B3C] text-[#0A192F] px-3.5 py-2 text-xs font-extrabold hover:bg-[#D4AF37] transition-colors shrink-0"
+                >
+                  <ArrowRight className="w-4 h-4" />
+                  <span>العودة إلى قائمة المواد</span>
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Dedicated Standalone Library Pull Workspace Inside Exams */}
@@ -2649,13 +3180,116 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
             </div>
           )}
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {visibleOfficialExams.length === 0 ? (
-              <div className="md:col-span-2 rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 p-10 text-center text-xs text-slate-500">
-                لا يوجد منهج أو امتحانات منشورة خاصة بهذا المقرر أو الفلتر حالياً.
+          {examSubjectFilter === 'all' && examKindFilter === 'all' ? (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+                <div>
+                  <h3 className="text-base font-extrabold text-slate-900 dark:text-white flex items-center gap-2">
+                    <FolderOpen className="w-5 h-5 text-[#C89B3C]" />
+                    <span>أقسام المواد ({accessibleCourses.length} مواد)</span>
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                    اضغط على أي مادة للدخول إلى امتحاناتها الخاصة فقط.
+                  </p>
+                </div>
+                <span className="text-xs font-bold text-[#9A721C] dark:text-[#D4AF37]">
+                  إجمالي الامتحانات: {baseOfficialExams.length} امتحان
+                </span>
               </div>
-            ) : (
-              visibleOfficialExams.map((ex) => {
+
+              {accessibleCourses.length === 0 ? (
+                <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 p-10 text-center text-xs text-slate-500">
+                  لا توجد مواد متاحة حالياً.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                  {accessibleCourses.map((c) => {
+                    const courseExams = baseOfficialExams.filter((ex) =>
+                      doesDiplomaSourceMatchCourse(ex, c)
+                    );
+                    const totalQuestions = courseExams.reduce(
+                      (sum, ex) => sum + ex.questions.length,
+                      0
+                    );
+                    const solvedCount = courseExams.filter((ex) =>
+                      ctx.attempts.some(
+                        (a) => a.examId === ex.id && a.ownerUid === ctx.currentUserUid
+                      )
+                    ).length;
+                    const progressPct =
+                      courseExams.length > 0
+                        ? Math.round((solvedCount / courseExams.length) * 100)
+                        : 0;
+
+                    return (
+                      <button
+                        key={c.id}
+                        type="button"
+                        onClick={() => {
+                          setExamSubjectFilter(c.id);
+                          setPullCourseId(c.id);
+                        }}
+                        className="group text-right rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1B30] p-5 flex flex-col justify-between gap-4 hover:border-[#C89B3C] hover:shadow-md transition-all cursor-pointer"
+                      >
+                        <div className="space-y-3 w-full">
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="w-11 h-11 rounded-xl bg-[#0A192F] text-[#D4AF37] flex items-center justify-center text-xl shrink-0 group-hover:bg-[#C89B3C] group-hover:text-[#0A192F] transition-colors">
+                              <span>{c.icon || '📘'}</span>
+                            </div>
+                            <span className="rounded-lg bg-amber-50 dark:bg-amber-950/35 border border-[#C89B3C]/40 px-2.5 py-1 text-[11px] font-extrabold text-[#9A721C] dark:text-[#F5DC8B] whitespace-nowrap">
+                              {courseExams.length} امتحان
+                            </span>
+                          </div>
+
+                          <div className="space-y-1">
+                            <h4 className="text-sm sm:text-base font-extrabold leading-snug text-slate-900 dark:text-white group-hover:text-[#9A721C] dark:group-hover:text-[#D4AF37] transition-colors">
+                              {c.name}
+                            </h4>
+                            <p className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                              {totalQuestions.toLocaleString('ar-EG')} سؤال في المادة
+                            </p>
+                          </div>
+
+                          <div className="space-y-1.5 pt-1">
+                            <div className="flex items-center justify-between text-[11px] font-bold">
+                              <span className="text-slate-500 dark:text-slate-400">
+                                {solvedCount > 0
+                                  ? `حليت ${solvedCount} من ${courseExams.length}`
+                                  : 'لم تبدأ بعد'}
+                              </span>
+                              {solvedCount > 0 && (
+                                <span className="text-emerald-700 dark:text-emerald-400">
+                                  {progressPct}%
+                                </span>
+                              )}
+                            </div>
+                            <div className="w-full h-1.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                              <div
+                                className="h-full bg-gradient-to-l from-[#D4AF37] to-[#0A192F] dark:to-[#C89B3C] transition-all"
+                                style={{ width: `${progressPct}%` }}
+                              />
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="w-full pt-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs font-extrabold text-[#0A192F] dark:text-[#F5DC8B]">
+                          <span>دخول لامتحانات المادة</span>
+                          <ChevronLeft className="w-4 h-4 text-[#C89B3C] group-hover:-translate-x-1 transition-transform" />
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {visibleOfficialExams.length === 0 ? (
+                <div className="md:col-span-2 rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 p-10 text-center text-xs text-slate-500">
+                  لا يوجد منهج أو امتحانات منشورة خاصة بهذا المقرر أو الفلتر حالياً.
+                </div>
+              ) : (
+                visibleOfficialExams.map((ex) => {
               const myAtts = ctx.attempts.filter(
                 (a) => a.examId === ex.id && a.ownerUid === ctx.currentUserUid
               );
@@ -2879,6 +3513,7 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
             })
             )}
           </div>
+          )}
         </div>
       )}
 
@@ -3163,9 +3798,171 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
               </div>
             </div>
 
+            {/* Instant Mega Bank-Direct Self-Exam Builder (up to 1,200 unique questions, zero duplicates) */}
+            {(() => {
+              const activeSelfCourse =
+                accessibleCourses.find((c) => c.id === selfCourseId) || accessibleCourses[0];
+              const allCands = activeSelfCourse ? buildCourseBankCandidates(activeSelfCourse) : [];
+              const catCounts = {
+                true_false: allCands.filter((x) => x.cat === 'true_false').length,
+                mcq: allCands.filter((x) => x.cat === 'mcq').length,
+                fill_blank: allCands.filter((x) => x.cat === 'fill_blank').length,
+                why: allCands.filter((x) => x.cat === 'why').length,
+                results: allCands.filter((x) => x.cat === 'results').length,
+              };
+              const filteredCount = allCands.filter((x) => bankBuildTypes.includes(x.cat)).length;
+              const targetCount = Math.min(1200, filteredCount, Math.max(1, bankBuildCount));
+
+              if (allCands.length === 0) return null;
+              return (
+                <div className="rounded-2xl border-2 border-[#C89B3C] bg-[#0A192F] text-white p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <p className="text-xs sm:text-sm font-bold text-[#D4AF37]">
+                        امتحان ذاتي فوري من البنك بدون أي تكرار (حتى 1,200 سؤال)
+                      </p>
+                      <p className="text-[11px] text-slate-300 tabular-nums">
+                        متاح الآن داخل «{activeSelfCourse?.name}»: {allCands.length} سؤالاً فريداً بدون تكرار · اختر العدد والترتيب والأنواع وابدأ فوراً!
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Order Mode */}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setBankBuildOrder('ordered')}
+                      className={`px-3 py-1.5 rounded-lg text-[11px] font-bold border transition-colors ${
+                        bankBuildOrder === 'ordered'
+                          ? 'bg-[#C89B3C] text-[#0A192F] border-[#C89B3C]'
+                          : 'border-white/25 text-slate-200 hover:bg-white/10'
+                      }`}
+                    >
+                      {activeSelfCourse?.id === TEACHING_SKILLS_COURSE_ID
+                        ? 'بالترتيب من أول المذكرة لآخرها (ص 1 ← ص 8)'
+                        : activeSelfCourse?.id === ACTION_RESEARCH_COURSE_ID
+                        ? 'بالترتيب من أول المذكرة لآخرها (ص 1 ← ص 12)'
+                        : activeSelfCourse?.id === INCLUSIVE_DESIGN_COURSE_ID
+                        ? 'بالترتيب من أول المذكرة لآخرها (ص 1 + ص 6 ← ص 20)'
+                        : activeSelfCourse?.id === EDU_RESEARCH_ACTION_COURSE_ID
+                        ? 'بالترتيب من أول المذكرة لآخرها (ص 1 ← ص 10)'
+                        : activeSelfCourse?.id === EDU_THOUGHT_APPS_COURSE_ID
+                        ? 'بالترتيب من أول المذكرة لآخرها (ص 1 ← ص 21)'
+                        : 'بالترتيب من أول المذكرة لآخرها (ص 1 ← ص 52)'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setBankBuildOrder('shuffled')}
+                      className={`px-3 py-1.5 rounded-lg text-[11px] font-bold border transition-colors ${
+                        bankBuildOrder === 'shuffled'
+                          ? 'bg-[#C89B3C] text-[#0A192F] border-[#C89B3C]'
+                          : 'border-white/25 text-slate-200 hover:bg-white/10'
+                      }`}
+                    >
+                      عشوائي للمراجعة والتحدي
+                    </button>
+                  </div>
+
+                  {/* Question Type Selector */}
+                  <div className="flex flex-wrap gap-1.5">
+                    {(
+                      [
+                        ['true_false', `صح وغلط (${catCounts.true_false})`, catCounts.true_false],
+                        ['mcq', `اختر (${catCounts.mcq})`, catCounts.mcq],
+                        ['fill_blank', `أكمل الفراغ (${catCounts.fill_blank})`, catCounts.fill_blank],
+                        ['why', `بم تفسر / علل (${catCounts.why})`, catCounts.why],
+                        ['results', `ما النتائج (${catCounts.results})`, catCounts.results],
+                      ] as Array<['true_false' | 'mcq' | 'fill_blank' | 'why' | 'results', string, number]>
+                    )
+                      .filter(([, , count]) => count > 0)
+                      .map(([key, label]) => {
+                      const active = bankBuildTypes.includes(key);
+                      return (
+                        <button
+                          key={key}
+                          type="button"
+                          onClick={() =>
+                            setBankBuildTypes((prev) =>
+                              prev.includes(key) ? prev.filter((x) => x !== key) : [...prev, key]
+                            )
+                          }
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border tabular-nums transition-colors ${
+                            active
+                              ? 'bg-white text-[#0A192F] border-white'
+                              : 'border-white/20 text-slate-300 hover:bg-white/10'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Count Presets up to 1,200 + All */}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {[30, 50, 100, 200, 500, 820, 1000]
+                      .filter((n) => n <= Math.max(filteredCount, 100))
+                      .map((n) => (
+                        <button
+                          key={n}
+                          type="button"
+                          onClick={() => setBankBuildCount(n)}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border tabular-nums ${
+                            bankBuildCount === n
+                              ? 'bg-[#D4AF37] text-[#0A192F] border-[#D4AF37]'
+                              : 'border-white/25 text-slate-200 hover:bg-white/10'
+                          }`}
+                        >
+                          {n}
+                        </button>
+                      ))}
+                    <button
+                      type="button"
+                      onClick={() => setBankBuildCount(Math.min(1200, filteredCount))}
+                      className="px-2.5 py-1 rounded-lg text-[11px] font-bold border border-emerald-400/60 text-emerald-300 hover:bg-emerald-500/10 tabular-nums"
+                    >
+                      الكل ({filteredCount})
+                    </button>
+                    <input
+                      type="number"
+                      min={1}
+                      max={1200}
+                      value={bankBuildCount}
+                      aria-label="عدد أسئلة الامتحان الشامل"
+                      onChange={(e) =>
+                        setBankBuildCount(Math.min(1200, Math.max(1, Number(e.target.value) || 50)))
+                      }
+                      className="w-20 rounded-lg border border-white/25 bg-white/10 px-2 py-1 text-xs font-mono text-center text-white"
+                    />
+                  </div>
+
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    <button
+                      type="button"
+                      disabled={filteredCount === 0}
+                      onClick={() => void handleStartMegaBankSelfExam(false)}
+                      className="flex-1 min-w-[200px] rounded-xl bg-[#C89B3C] hover:bg-[#D4AF37] text-[#0A192F] py-2.5 px-4 text-xs font-bold tabular-nums disabled:opacity-50"
+                    >
+                      ابدأ الامتحان الشامل الآن ({targetCount} سؤالاً بدون تكرار)
+                    </button>
+                    <button
+                      type="button"
+                      disabled={filteredCount === 0}
+                      onClick={() => void handleStartMegaBankSelfExam(true)}
+                      className="rounded-xl border border-[#D4AF37]/60 hover:bg-white/10 text-[#D4AF37] py-2.5 px-4 text-xs font-bold tabular-nums disabled:opacity-50"
+                    >
+                      امتحان المنهج الكامل ({filteredCount})
+                    </button>
+                  </div>
+                </div>
+              );
+            })()}
+
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="space-y-1.5">
-                <label className="block text-xs font-semibold">عدد الأسئلة (حتى 150 سؤالاً)</label>
+                <label className="block text-xs font-semibold">
+                  عدد الأسئلة (توليد ذكاء اصطناعي من الملفات: حتى 150)
+                </label>
                 <div className="flex flex-wrap gap-1">
                   {[15, 30, 50, 100, 150].map((n) => (
                     <button
@@ -4472,6 +5269,12 @@ export const DiplomaExamsEngineView: React.FC<DiplomaExamsEngineViewProps> = ({ 
         canManageExams={canManageExams}
         canApproveContent={canApproveContent}
         defaultCourseId={exCourseId || selfCourseId || accessibleCourses[0]?.id}
+      />
+
+      <PublicDiplomaLinkManagerModal
+        open={publicLinkManagerOpen}
+        onClose={() => setPublicLinkManagerOpen(false)}
+        ctx={ctx}
       />
     </div>
   );

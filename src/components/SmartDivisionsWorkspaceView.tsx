@@ -889,14 +889,24 @@ export const SmartDivisionsWorkspaceView: React.FC<SmartDivisionsWorkspaceViewPr
             <h3 className="text-sm font-bold">
               امتحانات القسم ({divExams.length}) · أسئلة البنك المطابقة ({questionBank.filter((q) => !activeDiv.gradeFilter || q.grade === activeDiv.gradeFilter).length})
             </h3>
-            <button
-              type="button"
-              onClick={() => onNavigate('exams', 'factory')}
-              className="inline-flex items-center gap-1 rounded-lg bg-[#0A192F] text-white px-3 py-1.5 font-bold"
-            >
-              <Plus className="w-3.5 h-3.5 text-[#D4AF37]" />
-              <span>إنشاء امتحان جديد</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => onNavigate('exams', 'paper_solver')}
+                className="inline-flex items-center gap-1 rounded-lg border border-[#C89B3C] bg-amber-50 dark:bg-amber-950/30 text-amber-900 dark:text-[#D4AF37] px-3 py-1.5 font-bold"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>حل ورقة من المذكرة</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigate('exams', 'factory')}
+                className="inline-flex items-center gap-1 rounded-lg bg-[#0A192F] text-white px-3 py-1.5 font-bold"
+              >
+                <Plus className="w-3.5 h-3.5 text-[#D4AF37]" />
+                <span>إنشاء امتحان جديد</span>
+              </button>
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 p-3 rounded-xl bg-slate-50 dark:bg-slate-900/50 border border-slate-200 dark:border-slate-800">

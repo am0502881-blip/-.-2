@@ -51,6 +51,8 @@ export type DiplomaHubSection =
   | 'libraries'
   | 'videos_whiteboard'
   | 'exams'
+  | 'booklet_infographic'
+  | 'paper_solver'
   | 'tasks'
   | 'community'
   | 'competitions'
@@ -170,10 +172,91 @@ export interface DiplomaSharedContext {
     totalExams: number;
     totalQuestions: number;
   };
+  btsPersistedStatus?: {
+    courseSaved: boolean;
+    examsCount: number;
+    questionsCount: number;
+    totalExams: number;
+    totalQuestions: number;
+  };
+  arPersistedStatus?: {
+    courseSaved: boolean;
+    examsCount: number;
+    questionsCount: number;
+    totalExams: number;
+    totalQuestions: number;
+  };
+  iidPersistedStatus?: {
+    courseSaved: boolean;
+    examsCount: number;
+    questionsCount: number;
+    totalExams: number;
+    totalQuestions: number;
+  };
+  eraPersistedStatus?: {
+    courseSaved: boolean;
+    examsCount: number;
+    questionsCount: number;
+    totalExams: number;
+    totalQuestions: number;
+  };
+  etaPersistedStatus?: {
+    courseSaved: boolean;
+    examsCount: number;
+    questionsCount: number;
+    totalExams: number;
+    totalQuestions: number;
+  };
+  sksPersistedStatus?: {
+    courseSaved: boolean;
+    examsCount: number;
+    questionsCount: number;
+    totalExams: number;
+    totalQuestions: number;
+  };
+  tsk1PersistedStatus?: {
+    courseSaved: boolean;
+    examsCount: number;
+    questionsCount: number;
+    totalExams: number;
+    totalQuestions: number;
+  };
+  socPersistedStatus?: {
+    courseSaved: boolean;
+    examsCount: number;
+    questionsCount: number;
+    totalExams: number;
+    totalQuestions: number;
+  };
+  arcPersistedStatus?: {
+    courseSaved: boolean;
+    examsCount: number;
+    questionsCount: number;
+    totalExams: number;
+    totalQuestions: number;
+  };
+  al1PersistedStatus?: {
+    courseSaved: boolean;
+    examsCount: number;
+    questionsCount: number;
+    totalExams: number;
+    totalQuestions: number;
+  };
   rawDiplomaCourses?: DiplomaCourse[];
   rawDiplomaQuestionBank?: DiplomaBankQuestion[];
   rawDiplomaExams?: DiplomaExam[];
   onOpenLearningTechExams?: () => void;
+  onOpenTeachingSkillsExams?: () => void;
+  onOpenActionResearchExams?: () => void;
+  onOpenInclusiveDesignExams?: () => void;
+  onOpenEduResearchActionExams?: () => void;
+  onOpenEduThoughtAppsExams?: () => void;
+  onOpenSubjectKnowledgeExams?: () => void;
+  onOpenTeachingSubjectKnowledge1Exams?: () => void;
+  onOpenSocialPsychologyExams?: () => void;
+  onOpenActionResearchCurrExams?: () => void;
+  onOpenAssessmentLearning1Exams?: () => void;
+  onOpenBookletCourse?: (courseId: string) => void;
   openCourseWorkspace: (courseId: string) => void;
   navigateHubSection: (section: DiplomaHubSection) => void;
   launchScopedExam: (scope: Omit<DiplomaPreselectedExamScope, 'nonce'>) => void;

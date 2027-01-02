@@ -4,6 +4,7 @@ import {
   ArrowUp,
   Atom,
   BookmarkPlus,
+  Camera,
   Check,
   ChevronDown,
   ChevronUp,
@@ -66,6 +67,7 @@ import { ConfirmModal } from './TeacherBrand';
 import { PaperDesignStudio } from './PaperDesignStudio';
 import { GoogleAiAuditPanel, GoogleWebSearchModal } from './GoogleAIAssistantBar';
 import { ThreeLevelExamGeneratorModal } from './ThreeLevelExamGeneratorModal';
+import { ExamPaperSolverView } from './ExamPaperSolverView';
 
 export interface DraftQuestion extends QuestionItem {
   correctAnswer: string;
@@ -98,7 +100,7 @@ interface ExamBuilderViewProps {
   onClearPreselectedLibrary?: () => void;
   incomingDraft?: IncomingExamDraft | null;
   onClearIncomingDraft?: () => void;
-  initialTab?: 'factory' | 'exams' | 'studio';
+  initialTab?: 'factory' | 'exams' | 'studio' | 'paper_solver';
   subAction?: string;
   subActionNonce?: number;
   readOnlyDemo?: boolean;
@@ -134,7 +136,7 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
   onRefresh,
   notify,
 }) => {
-  const [subTab, setSubTab] = useState<'factory' | 'exams' | 'studio'>(initialTab);
+  const [subTab, setSubTab] = useState<'factory' | 'exams' | 'studio' | 'paper_solver'>(initialTab);
   const [examsListFilter, setExamsListFilter] = useState<'all' | 'published' | 'answer_keys'>('all');
 
   // Exam Factory Blueprint State
@@ -270,6 +272,8 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
     } else if (subAction === 'answer_keys') {
       setExamsListFilter('answer_keys');
       setSubTab('exams');
+    } else if (subAction === 'paper_solver') {
+      setSubTab('paper_solver');
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [subAction, subActionNonce]);
@@ -1117,6 +1121,18 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
           >
             استوديو تصميم الورقة A4
           </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('paper_solver')}
+            className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-semibold transition-colors whitespace-nowrap ${
+              subTab === 'paper_solver'
+                ? 'bg-[#0A192F] text-[#D4AF37] shadow-sm'
+                : 'text-slate-600 dark:text-slate-300'
+            }`}
+          >
+            <Camera className="w-4 h-4" />
+            <span>حل ورقة من المذكرة</span>
+          </button>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -1428,7 +1444,7 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
             {stage === 'الدبلومة التربوية (التربوي)' && (
               <div className="rounded-xl border border-[#C89B3C]/60 bg-[#0A192F] text-white px-3.5 py-2.5 text-xs leading-relaxed">
                 <strong className="text-[#D4AF37]">ملحوظة هامة لقسم التربوي:</strong>{' '}
-                بنك أسئلة <strong>تطبيقات تكنولوجيا التعلم</strong> الكامل (801 سؤالاً فريداً و26 امتحاناً جاهزاً للحل)، مع مصنع الامتحانات وتكرار الأخطاء، موجود داخل قائمة{' '}
+                بنك أسئلة <strong>تطبيقات تكنولوجيا التعلم</strong> الكامل (1,030 سؤالاً فريداً: صح وغلط + اختر + أكمل + بم تفسر + ما النتائج من ص 1–52)، مع امتحان شامل مرتب بدون تكرار وإنفوجرافيك بخط اليد، موجود داخل قائمة{' '}
                 <strong>«الدبلومة التربوية (خاص) ← الامتحانات»</strong>.
               </div>
             )}
@@ -2778,6 +2794,33 @@ export const ExamBuilderView: React.FC<ExamBuilderViewProps> = ({
             أنشئ امتحاناً أو اختر امتحاناً محفوظاً لفتحه في استوديو تصميم الورقة.
           </div>
         )
+      )}
+
+      {/* TAB 4: MULTIMODAL EXAM PAPER SOLVER (ALL SCHOOL STAGES) */}
+      {subTab === 'paper_solver' && (
+        <ExamPaperSolverView
+          mode="general"
+          libraryItems={libraryItems}
+          questionBank={questionBank}
+          curriculumEntries={curriculumEntries}
+          initialStage={stage}
+          initialGrade={grade}
+          initialSubject={subject}
+          canSaveToBank={!readOnlyDemo}
+          onSendToExamFactory={(draft) => {
+            setEditingExamId(null);
+            setExamTitle(draft.title);
+            setSubject(draft.subject || SUBJECTS[0]);
+            setGrade(draft.grade || GRADES_BY_STAGE['المرحلة الإعدادية'][0]);
+            setDraftQuestions(draft.questions);
+            const sumPts = draft.questions.reduce((acc, q) => acc + (Number(q.points) || 1), 0);
+            setTotalMarks(sumPts);
+            setQuestionCount(draft.questions.length);
+            setSubTab('factory');
+          }}
+          onRefresh={onRefresh}
+          notify={notify}
+        />
       )}
 
       <GoogleWebSearchModal

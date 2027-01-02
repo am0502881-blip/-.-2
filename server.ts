@@ -35,6 +35,16 @@ import {
   upsertPlatformRecord,
 } from './src/db/platformRepo.ts';
 import {
+  deleteAdminPublicDiplomaExam,
+  getAdminPublicDiplomaOverview,
+  getPublicDiplomaExamById,
+  getPublicDiplomaLeaderboard,
+  listPublicDiplomaCatalog,
+  lookupOrUpsertPublicStudent,
+  submitPublicDiplomaAttempt,
+  syncAdminPublicDiplomaExams,
+} from './src/db/publicDiplomaExamsRepo.ts';
+import {
   buildDeterministicContentManifest,
   composeMultiPagePosterBlueprint,
   regenerateSinglePosterPage,
@@ -2179,6 +2189,204 @@ async function startServer() {
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'تعذر استرجاع أحدث لقطة محفوظة.';
         res.status(500).json({ error: msg });
+      }
+    }
+  );
+
+  // ==================== Public Shareable Diploma Exams Portal (Exams Only) ====================
+  app.get(
+    '/api/public-diploma/catalog',
+    rateLimitApi('pub_dip_catalog', 60, 60_000),
+    async (_req: Request, res: Response) => {
+      try {
+        const catalog = await listPublicDiplomaCatalog();
+        res.json({ ok: true, ...catalog });
+      } catch (err) {
+        console.error('Public diploma catalog error:', err);
+        res.status(500).json({ error: 'تعذر تحميل قائمة امتحانات التربوي حالياً.' });
+      }
+    }
+  );
+
+  app.get(
+    '/api/public-diploma/exams/:examId',
+    rateLimitApi('pub_dip_exam_get', 60, 60_000),
+    async (req: Request, res: Response) => {
+      try {
+        const examId = String(req.params.examId || '').trim();
+        const found = await getPublicDiplomaExamById(examId);
+        if (!found) {
+          res.status(404).json({ error: 'لم يتم العثور على الامتحان المطلوب.' });
+          return;
+        }
+        res.json({ ok: true, ...found });
+      } catch (err) {
+        console.error('Public diploma exam fetch error:', err);
+        res.status(500).json({ error: 'تعذر فتح الامتحان حالياً.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/public-diploma/profile',
+    rateLimitApi('pub_dip_profile', 40, 60_000),
+    async (req: Request, res: Response) => {
+      try {
+        const body = (req.body || {}) as {
+          phone?: string;
+          fullName?: string;
+          trackId?: string;
+          trackName?: string;
+          departmentId?: string;
+          departmentName?: string;
+          mode?: 'lookup' | 'upsert';
+        };
+        const result = await lookupOrUpsertPublicStudent({
+          phone: String(body.phone || ''),
+          fullName: body.fullName ? String(body.fullName) : undefined,
+          trackId: body.trackId ? String(body.trackId) : undefined,
+          trackName: body.trackName ? String(body.trackName) : undefined,
+          departmentId: body.departmentId ? String(body.departmentId) : undefined,
+          departmentName: body.departmentName ? String(body.departmentName) : undefined,
+          mode: body.mode === 'lookup' ? 'lookup' : 'upsert',
+        });
+        if (!result.ok) {
+          res.status(result.status).json({ error: result.error });
+          return;
+        }
+        res.json(result);
+      } catch (err) {
+        console.error('Public diploma profile error:', err);
+        res.status(500).json({ error: 'تعذر حفظ أو استرجاع بيانات الطالب حالياً.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/public-diploma/submit-attempt',
+    rateLimitApi('pub_dip_submit', 30, 60_000),
+    async (req: Request, res: Response) => {
+      try {
+        const body = (req.body || {}) as {
+          phone?: string;
+          fullName?: string;
+          trackId?: string;
+          trackName?: string;
+          departmentId?: string;
+          departmentName?: string;
+          examId?: string;
+          answers?: Array<{ questionId: string; chosenIndex?: number | null; textAnswer?: string }>;
+          durationUsedSeconds?: number;
+        };
+        const result = await submitPublicDiplomaAttempt({
+          phone: String(body.phone || ''),
+          fullName: body.fullName ? String(body.fullName) : undefined,
+          trackId: body.trackId ? String(body.trackId) : undefined,
+          trackName: body.trackName ? String(body.trackName) : undefined,
+          departmentId: body.departmentId ? String(body.departmentId) : undefined,
+          departmentName: body.departmentName ? String(body.departmentName) : undefined,
+          examId: String(body.examId || ''),
+          answers: Array.isArray(body.answers) ? body.answers : [],
+          durationUsedSeconds: Number(body.durationUsedSeconds) || 0,
+        });
+        if (!result.ok) {
+          res.status(result.status).json({ error: result.error });
+          return;
+        }
+        res.json(result);
+      } catch (err) {
+        console.error('Public diploma submit error:', err);
+        res.status(500).json({ error: 'تعذر تصحيح وحفظ نتيجة الامتحان حالياً.' });
+      }
+    }
+  );
+
+  app.get(
+    '/api/public-diploma/leaderboard',
+    rateLimitApi('pub_dip_board', 60, 60_000),
+    async (req: Request, res: Response) => {
+      try {
+        const trackId = typeof req.query.trackId === 'string' ? req.query.trackId : undefined;
+        const departmentId =
+          typeof req.query.departmentId === 'string' ? req.query.departmentId : undefined;
+        const phone = typeof req.query.phone === 'string' ? req.query.phone : undefined;
+        const board = await getPublicDiplomaLeaderboard({ trackId, departmentId, phone });
+        res.json(board);
+      } catch (err) {
+        console.error('Public diploma leaderboard error:', err);
+        res.status(500).json({ error: 'تعذر تحميل ترتيب الدفعة حالياً.' });
+      }
+    }
+  );
+
+  app.get(
+    '/api/public-diploma/admin/overview',
+    verifyFirebaseBearer,
+    rateLimitApi('pub_dip_admin_get', 40, 60_000),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const token = req.headers.authorization!.slice(7).trim();
+        const allowed = await verifyTeacherViaFirestore(token, req.authUser!, 'exams');
+        if (!allowed) {
+          res.status(403).json({ error: 'عرض كشف طلاب بوابة التربوي مخصص للمعلم أو المالك فقط.' });
+          return;
+        }
+        const overview = await getAdminPublicDiplomaOverview();
+        res.json(overview);
+      } catch (err) {
+        console.error('Public diploma admin overview error:', err);
+        res.status(500).json({ error: 'تعذر تحميل كشف الطلاب والنتائج حالياً.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/public-diploma/admin/sync-exams',
+    verifyFirebaseBearer,
+    rateLimitApi('pub_dip_admin_sync', 20, 60_000),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const token = req.headers.authorization!.slice(7).trim();
+        const allowed = await verifyTeacherViaFirestore(token, req.authUser!, 'exams');
+        if (!allowed) {
+          res.status(403).json({ error: 'نشر ومزامنة الامتحانات للرابط العام مخصص للمعلم أو المالك فقط.' });
+          return;
+        }
+        const body = (req.body || {}) as { exams?: unknown[] };
+        const result = await syncAdminPublicDiplomaExams(Array.isArray(body.exams) ? body.exams : []);
+        if (!result.ok) {
+          res.status(result.status).json({ error: result.error });
+          return;
+        }
+        res.json(result);
+      } catch (err) {
+        console.error('Public diploma sync error:', err);
+        res.status(500).json({ error: 'تعذر مزامنة الامتحانات المخصصة حالياً.' });
+      }
+    }
+  );
+
+  app.delete(
+    '/api/public-diploma/admin/exams/:examId',
+    verifyFirebaseBearer,
+    rateLimitApi('pub_dip_admin_del', 40, 60_000),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const token = req.headers.authorization!.slice(7).trim();
+        const allowed = await verifyTeacherViaFirestore(token, req.authUser!, 'exams');
+        if (!allowed) {
+          res.status(403).json({ error: 'حذف امتحان من الرابط العام مخصص للمعلم أو المالك فقط.' });
+          return;
+        }
+        const result = await deleteAdminPublicDiplomaExam(String(req.params.examId || ''));
+        if (!result.ok) {
+          res.status(result.status).json({ error: result.error });
+          return;
+        }
+        res.json(result);
+      } catch (err) {
+        console.error('Public diploma delete exam error:', err);
+        res.status(500).json({ error: 'تعذر إزالة الامتحان من الرابط العام حالياً.' });
       }
     }
   );
@@ -6837,6 +7045,441 @@ ${styleRule}
       sendAiRouteError(res, err, 'تعذر إعادة صياغة أسئلة الامتحان');
     }
   });
+
+  // ── Multimodal Exam Paper Solver (Diploma + All School Stages) ──────────────
+  const ALLOWED_PAPER_IMAGE_MIMES = new Set([
+    'image/jpeg',
+    'image/jpg',
+    'image/png',
+    'image/webp',
+    'image/gif',
+  ]);
+
+  const verifyPaperSolverAccess = async (
+    token: string,
+    user: VerifiedUser,
+    scope: string
+  ): Promise<boolean> => {
+    if (scope === 'diploma') {
+      const okDip = await verifyDiplomaAccessViaFirestore(token, user);
+      if (okDip) return true;
+    }
+    const okTeacher = await verifyTeacherViaFirestore(token, user, 'exams');
+    if (okTeacher) return true;
+    return verifyDiplomaAccessViaFirestore(token, user);
+  };
+
+  app.post('/api/paper-solver/extract', verifyFirebaseBearer, rateLimitApi('paper_extract', 20, 60_000), async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const token = req.headers.authorization!.slice(7).trim();
+      const body = req.body as {
+        scope?: 'diploma' | 'general';
+        stage?: string;
+        grade?: string;
+        subject?: string;
+        courseName?: string;
+        images?: Array<{ base64?: string; mimeType?: string }>;
+      };
+      const scope = body.scope === 'diploma' ? 'diploma' : 'general';
+      const allowed = await verifyPaperSolverAccess(token, req.authUser!, scope);
+      if (!allowed) {
+        res.status(403).json({ error: 'هذه الميزة مخصصة للمعلم أو أعضاء الدبلومة التربوية المصرّح لهم فقط.' });
+        return;
+      }
+
+      const rawImages = Array.isArray(body.images) ? body.images.slice(0, 6) : [];
+      if (rawImages.length === 0) {
+        res.status(400).json({ error: 'يرجى تصوير أو رفع صورة واحدة على الأقل لورقة الامتحان.' });
+        return;
+      }
+
+      const imageBlocks: Array<{ type: 'image'; mime_type: string; data: string }> = [];
+      let totalB64Len = 0;
+      for (const img of rawImages) {
+        const mime = String(img?.mimeType || 'image/jpeg').trim().toLowerCase();
+        if (!ALLOWED_PAPER_IMAGE_MIMES.has(mime)) {
+          res.status(400).json({ error: 'صيغة الصورة غير مدعومة. استخدم JPG أو PNG أو WebP.' });
+          return;
+        }
+        const normalizedMime = mime === 'image/jpg' ? 'image/jpeg' : mime;
+        const rawB64 = String(img?.base64 || '').trim();
+        const cleanB64 = rawB64.includes(',') ? rawB64.split(',')[1].trim() : rawB64;
+        if (!cleanB64 || !/^[A-Za-z0-9+/=]+$/.test(cleanB64.slice(0, 128))) {
+          res.status(400).json({ error: 'بيانات إحدى الصور غير صالحة، أعد رفعها.' });
+          return;
+        }
+        totalB64Len += cleanB64.length;
+        if (totalB64Len > 14_000_000) {
+          res.status(400).json({ error: 'حجم الصور كبير جداً. ارفع صوراً أقل أو أصغر حجماً.' });
+          return;
+        }
+        imageBlocks.push({ type: 'image', mime_type: normalizedMime, data: cleanB64 });
+      }
+
+      const ai = getGeminiClient();
+      const contextLabel =
+        scope === 'diploma'
+          ? `قسم الدبلومة التربوية — المادة: ${String(body.courseName || 'عام').slice(0, 120)}`
+          : `المرحلة: ${String(body.stage || 'عام').slice(0, 80)} — الصف: ${String(body.grade || 'عام').slice(0, 80)} — المادة: ${String(body.subject || 'عام').slice(0, 80)}`;
+
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        store: false,
+        system_instruction: `أنت خبير قراءة وتحليل أوراق الامتحانات العربية بدقة عالية (مطبوعة وبخط اليد).
+مهمتك: استخرج كل الأسئلة الموجودة في صور ورقة الامتحان المرفقة بالترتيب الصحيح دون تخطّي أي سؤال أو فرع.
+
+قواعد إلزامية:
+1. استخرج نص كل سؤال بدقة كاملة باللغة العربية كما يظهر في الورقة، مع تصحيح الأخطاء المطبعية الناتجة عن جودة الصورة فقط إن كانت مؤكدة.
+2. حدد نوع السؤال questionType من القيم المسموحة فقط:
+   - "mcq" (اختيار من متعدد) — وأضف جميع الاختيارات في options بدون رموز أ/ب/ج/د المكررة في البداية إن أمكن، أو نظّمها بشكل واضح.
+   - "true_false" (صح أو خطأ) — ضع options دائماً ["صح", "خطأ"].
+   - "fill_blank" (أكمل الفراغ)
+   - "short_answer" (إجابة قصيرة / علل / بم تفسر / اذكر المصطلح / ماذا يحدث)
+   - "essay" (سؤال مقالي / قارن / اشرح / ناقش)
+   - "matching" (توصيل)
+   - "ordering" (ترتيب)
+3. إذا كانت هناك كلمة أو رقم غير واضح بسبب التصوير أو خط اليد، ضع needsReview: true واكتب السبب المختصر في reviewNote.
+4. احتفظ بترقيم الورقة في label (مثل: "1"، "2-أ"، "س3").
+5. لا تحل الأسئلة في هذه الخطوة — فقط استخرجها نظيفة ودقيقة.`,
+        input: [
+          ...imageBlocks,
+          {
+            type: 'text',
+            text: `استخرج جميع الأسئلة من هذه الورقة (${contextLabel}). عدد الصفحات المرفقة: ${imageBlocks.length}.`,
+          },
+        ],
+        generation_config: {
+          thinking_level: 'low',
+        },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              detectedTitle: { type: 'string' },
+              questions: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    label: { type: 'string' },
+                    questionType: {
+                      type: 'string',
+                      enum: ['mcq', 'true_false', 'fill_blank', 'short_answer', 'essay', 'matching', 'ordering'],
+                    },
+                    prompt: { type: 'string' },
+                    options: {
+                      type: 'array',
+                      items: { type: 'string' },
+                    },
+                    pageNumber: { type: 'integer' },
+                    needsReview: { type: 'boolean' },
+                    reviewNote: { type: 'string' },
+                  },
+                  required: ['label', 'questionType', 'prompt'],
+                },
+              },
+            },
+            required: ['questions'],
+          },
+        },
+      });
+
+      const rawJson = (interaction.output_text || '')
+        .trim()
+        .replace(/^```(?:json)?\s*/i, '')
+        .replace(/\s*```$/, '')
+        .trim();
+      if (!rawJson) {
+        throw new Error('لم يتمكن النظام من قراءة الأسئلة من الصورة. جرّب صورة أوضح وإضاءة أفضل.');
+      }
+      const parsed = JSON.parse(rawJson) as {
+        detectedTitle?: string;
+        questions?: Array<{
+          label?: string;
+          questionType?: string;
+          prompt?: string;
+          options?: string[];
+          pageNumber?: number;
+          needsReview?: boolean;
+          reviewNote?: string;
+        }>;
+      };
+      const validTypes = new Set(['mcq', 'true_false', 'fill_blank', 'short_answer', 'essay', 'matching', 'ordering']);
+      const cleanQuestions = (Array.isArray(parsed.questions) ? parsed.questions : [])
+        .map((q, idx) => {
+          const prompt = String(q?.prompt || '').trim().slice(0, 2000);
+          if (!prompt) return null;
+          const qType = validTypes.has(String(q?.questionType || ''))
+            ? String(q.questionType)
+            : 'short_answer';
+          const opts =
+            qType === 'true_false'
+              ? ['صح', 'خطأ']
+              : Array.isArray(q?.options)
+              ? q.options.map((o) => String(o || '').trim().slice(0, 400)).filter(Boolean).slice(0, 6)
+              : [];
+          return {
+            id: `ext_q_${Date.now()}_${idx}`,
+            label: String(q?.label || `${idx + 1}`).trim().slice(0, 32),
+            questionType: qType,
+            prompt,
+            options: opts,
+            pageNumber: Number.isFinite(Number(q?.pageNumber)) ? Math.max(1, Math.min(6, Math.round(Number(q.pageNumber)))) : 1,
+            needsReview: Boolean(q?.needsReview),
+            reviewNote: String(q?.reviewNote || '').trim().slice(0, 300),
+          };
+        })
+        .filter(Boolean);
+
+      res.json({
+        detectedTitle: String(parsed.detectedTitle || '').trim().slice(0, 180),
+        questions: cleanQuestions,
+        pagesCount: imageBlocks.length,
+      });
+    } catch (err) {
+      console.error('Paper solver extract error:', err);
+      sendAiRouteError(res, err, 'تعذر قراءة الأسئلة من صورة ورقة الامتحان');
+    }
+  });
+
+  app.post('/api/paper-solver/solve', verifyFirebaseBearer, rateLimitApi('paper_solve', 20, 60_000), async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const token = req.headers.authorization!.slice(7).trim();
+      const body = req.body as {
+        scope?: 'diploma' | 'general';
+        subjectLabel?: string;
+        missingPolicy?: 'warn_only' | 'solve_with_badge';
+        essayStyle?: 'concise_points' | 'full_model';
+        questions?: Array<{
+          id?: string;
+          label?: string;
+          questionType?: string;
+          prompt?: string;
+          options?: string[];
+          bankCandidates?: Array<{
+            id?: string;
+            prompt?: string;
+            correctAnswer?: string;
+            explanation?: string;
+            sourceLabel?: string;
+            score?: number;
+          }>;
+          noteExcerpts?: Array<{
+            sourceTitle?: string;
+            snippet?: string;
+          }>;
+        }>;
+      };
+      const scope = body.scope === 'diploma' ? 'diploma' : 'general';
+      const allowed = await verifyPaperSolverAccess(token, req.authUser!, scope);
+      if (!allowed) {
+        res.status(403).json({ error: 'هذه الميزة مخصصة للمعلم أو أعضاء الدبلومة التربوية المصرّح لهم فقط.' });
+        return;
+      }
+
+      const rawQuestions = Array.isArray(body.questions) ? body.questions.slice(0, 50) : [];
+      if (rawQuestions.length === 0) {
+        res.status(400).json({ error: 'لا توجد أسئلة لحلّها.' });
+        return;
+      }
+
+      const missingPolicy = body.missingPolicy === 'warn_only' ? 'warn_only' : 'solve_with_badge';
+      const essayStyle = body.essayStyle === 'full_model' ? 'full_model' : 'concise_points';
+      const ai = getGeminiClient();
+
+      const chunkSize = 8;
+      const chunks: Array<typeof rawQuestions> = [];
+      for (let i = 0; i < rawQuestions.length; i += chunkSize) {
+        chunks.push(rawQuestions.slice(i, i + chunkSize));
+      }
+
+      const solveChunk = async (chunk: typeof rawQuestions) => {
+        const inputPayload = {
+          subjectLabel: String(body.subjectLabel || 'المنهج الدراسي').slice(0, 140),
+          missingPolicy,
+          essayStyle,
+          questions: chunk.map((q, idx) => ({
+            idx,
+            label: String(q.label || `${idx + 1}`).slice(0, 32),
+            questionType: String(q.questionType || 'short_answer'),
+            prompt: String(q.prompt || '').trim().slice(0, 1600),
+            options: Array.isArray(q.options) ? q.options.slice(0, 6) : [],
+            bankCandidates: Array.isArray(q.bankCandidates)
+              ? q.bankCandidates.slice(0, 4).map((b) => ({
+                  id: String(b.id || '').slice(0, 120),
+                  prompt: String(b.prompt || '').slice(0, 500),
+                  correctAnswer: String(b.correctAnswer || '').slice(0, 500),
+                  explanation: String(b.explanation || '').slice(0, 400),
+                  sourceLabel: String(b.sourceLabel || 'بنك الأسئلة').slice(0, 120),
+                  matchScore: Number(b.score || 0),
+                }))
+              : [],
+            noteExcerpts: Array.isArray(q.noteExcerpts)
+              ? q.noteExcerpts.slice(0, 4).map((n) => ({
+                  sourceTitle: String(n.sourceTitle || 'المذكرة').slice(0, 140),
+                  snippet: String(n.snippet || '').slice(0, 900),
+                }))
+              : [],
+          })),
+        };
+
+        const interaction = await ai.interactions.create({
+          model: 'gemini-helium',
+          store: false,
+          system_instruction: `أنت مصحّح ومحقق أكاديمي دقيق في اللغة العربية والمناهج المصرية والدبلومة التربوية.
+مهمتك: حل كل سؤال في المصفوفة بالاعتماد الصارم على المصادر المرفقة لكل سؤال (bankCandidates أولاً، ثم noteExcerpts ثانياً).
+
+ترتيب الأولوية الصارم لكل سؤال:
+1. إذا تطابق السؤال مع أحد عناصر bankCandidates في المفهوم/المعنى (ولو بصياغة مختلفة قليلاً):
+   - ضع sourceType: "bank"
+   - اعتمد الإجابة الصحيحة من العنصر المطابق (مع ضبط correctIndex لو كان mcq أو true_false بدقة!)
+   - ضع matchedBankId قيمة id المطابقة
+   - ضع sourceTitle قيمة sourceLabel
+   - اكتب evidenceQuote مقتبساً قصيراً من السؤال المطابق في البنك
+2. إذا لم يوجد في البنك لكن توجد إجابته أو دليله في noteExcerpts:
+   - ضع sourceType: "notes"
+   - أجب بالاعتماد على المقتطف فقط دون تأليف حقائق غير مذكورة
+   - ضع sourceTitle اسم المذكرة من المقتطف الذي استندت إليه
+   - ضع evidenceQuote السطر أو العبارة الحقيقية من المقتطف (مختصرة، أقل من 260 حرفاً)
+3. إذا لم توجد الإجابة لا في bankCandidates ولا في noteExcerpts:
+   - ضع sourceType: "outside_notes"
+   - ضع evidenceQuote: "" و sourceTitle: ""
+   - إذا كان missingPolicy === "warn_only": اجعل answer: "غير موجود نصاً في المذكرة أو بنك الأسئلة المرفقين." و explanation يشرح ما المطلوب إضافته للمذكرة، و correctIndex: -1.
+   - إذا كان missingPolicy === "solve_with_badge": قدم إجابة علمية صحيحة وواضحة وموسومة أنها إجابة استرشادية خارج المذكرة، واضبط correctIndex بدقة للأسئلة الموضوعية.
+
+قواعد الصياغة:
+- إذا كان essayStyle === "concise_points": في الأسئلة المقالية والقصيرة اكتب نقاط تصحيح مختصرة ومركزة.
+- إذا كان essayStyle === "full_model": في الأسئلة المقالية والقصيرة اكتب إجابة نموذجية متكاملة جاهزة للكتابة.
+- للأسئلة true_false: options = ["صح", "خطأ"]، correctIndex = 0 لـ"صح" و 1 لـ"خطأ" (أو -1 لو warn_only وغير موجود).
+- للأسئلة mcq: اضبط correctIndex مطابقاً تماماً لترتيب الاختيار الصحيح داخل options المرفقة (0-based) (أو -1 لو warn_only وغير موجود).
+- حافظ على قيمة idx كما هي لكل سؤال وبنفس العدد.`,
+          input: JSON.stringify(inputPayload),
+          generation_config: {
+            thinking_level: 'medium',
+          },
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  idx: { type: 'integer' },
+                  answer: { type: 'string' },
+                  correctIndex: { type: 'integer' },
+                  sourceType: {
+                    type: 'string',
+                    enum: ['bank', 'notes', 'outside_notes'],
+                  },
+                  sourceTitle: { type: 'string' },
+                  matchedBankId: { type: 'string' },
+                  evidenceQuote: { type: 'string' },
+                  explanation: { type: 'string' },
+                  confidence: {
+                    type: 'string',
+                    enum: ['high', 'medium', 'low'],
+                  },
+                },
+                required: ['idx', 'answer', 'correctIndex', 'sourceType', 'explanation', 'confidence'],
+              },
+            },
+          },
+        });
+
+        const rawJson = (interaction.output_text || '')
+          .trim()
+          .replace(/^```(?:json)?\s*/i, '')
+          .replace(/\s*```$/, '')
+          .trim();
+        if (!rawJson) {
+          throw new Error('لم يصل رد من محرك الحل الموثّق.');
+        }
+        const parsed = JSON.parse(rawJson) as Array<{
+          idx?: number;
+          answer?: string;
+          correctIndex?: number;
+          sourceType?: 'bank' | 'notes' | 'outside_notes';
+          sourceTitle?: string;
+          matchedBankId?: string;
+          evidenceQuote?: string;
+          explanation?: string;
+          confidence?: 'high' | 'medium' | 'low';
+        }>;
+        if (!Array.isArray(parsed)) {
+          throw new Error('تنسيق استجابة الحل غير صالح.');
+        }
+        const byIdx = new Map(parsed.map((item) => [Number(item.idx), item]));
+
+        return chunk.map((orig, idx) => {
+          const item = byIdx.get(idx);
+          const qType = String(orig.questionType || 'short_answer');
+          const opts = qType === 'true_false' ? ['صح', 'خطأ'] : Array.isArray(orig.options) ? orig.options : [];
+          const srcType: 'bank' | 'notes' | 'outside_notes' =
+            item?.sourceType === 'bank' && Array.isArray(orig.bankCandidates) && orig.bankCandidates.length > 0
+              ? 'bank'
+              : item?.sourceType === 'notes' && Array.isArray(orig.noteExcerpts) && orig.noteExcerpts.length > 0
+              ? 'notes'
+              : 'outside_notes';
+
+          let cIdx = typeof item?.correctIndex === 'number' ? Math.round(item.correctIndex) : -1;
+          if (opts.length > 0 && cIdx >= opts.length) cIdx = -1;
+          if (srcType === 'outside_notes' && missingPolicy === 'warn_only') {
+            cIdx = -1;
+          }
+
+          return {
+            id: String(orig.id || `sol_${idx}`),
+            label: String(orig.label || `${idx + 1}`),
+            questionType: qType,
+            prompt: String(orig.prompt || ''),
+            options: opts,
+            answer:
+              String(item?.answer || '').trim() ||
+              (srcType === 'outside_notes' && missingPolicy === 'warn_only'
+                ? 'غير موجود نصاً في المذكرة أو بنك الأسئلة المرفقين.'
+                : opts[cIdx] || ''),
+            correctIndex: cIdx,
+            sourceType: srcType,
+            sourceTitle:
+              srcType === 'outside_notes' ? '' : String(item?.sourceTitle || '').trim().slice(0, 160),
+            matchedBankId:
+              srcType === 'bank' ? String(item?.matchedBankId || '').trim().slice(0, 128) : '',
+            evidenceQuote:
+              srcType === 'outside_notes' ? '' : String(item?.evidenceQuote || '').trim().slice(0, 320),
+            explanation: String(item?.explanation || '').trim().slice(0, 1200),
+            confidence:
+              item?.confidence === 'high' || item?.confidence === 'medium' || item?.confidence === 'low'
+                ? item.confidence
+                : srcType === 'bank'
+                ? 'high'
+                : srcType === 'notes'
+                ? 'medium'
+                : 'low',
+          };
+        });
+      };
+
+      const chunkResults = await Promise.all(chunks.map((c) => solveChunk(c)));
+      const solved = chunkResults.flat();
+
+      res.json({
+        results: solved,
+        summary: {
+          total: solved.length,
+          fromBank: solved.filter((r) => r.sourceType === 'bank').length,
+          fromNotes: solved.filter((r) => r.sourceType === 'notes').length,
+          outsideNotes: solved.filter((r) => r.sourceType === 'outside_notes').length,
+        },
+      });
+    } catch (err) {
+      console.error('Paper solver solve error:', err);
+      sendAiRouteError(res, err, 'تعذر حل ورقة الامتحان من المذكرة');
+    }
+  });
+
 
   app.post('/api/diploma/export-study-docx', verifyFirebaseBearer, async (req: AuthenticatedRequest, res: Response) => {
     try {
